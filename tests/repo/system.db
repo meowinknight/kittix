@@ -1,0 +1,13 @@
+KREPO 1
+generated=1797189330
+
+name=kittix
+version=9.9.9
+desc=test: the kernel offered as a newer version
+arch=i686
+depends=
+file=system/kittix-9.9.9.bin
+size=1060976
+sha256=523011718a3defd9066cc0736782ab4627f1e25b158181cfcbc65e2300f19a66
+
+sig=1e39f4520ffa6c10618c34018b353458d654a05e2a775df2bace8e8633f9ee4516371a0e0e524fc0a202ddde9d6bd48a02a3d29addeccf0d0d1eb2d1a255b47a
