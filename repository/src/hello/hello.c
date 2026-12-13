@@ -2,7 +2,7 @@
 #include "kittix.h"
 
 int main(int argc, char** argv) {
-    print("hello from a real kittix program!\n");
+    print("hello from a real kittix program! (version 1.1, from the kittix repository)\n");
     if (argc > 1) {
         print("you gave me:");
         for (int i = 1; i < argc; i++) { print(" "); print(argv[i]); }

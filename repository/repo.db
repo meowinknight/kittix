@@ -1,5 +1,5 @@
 KREPO 1
-generated=1797172456
+generated=1797172614
 
 name=catfact
 version=1.0
@@ -20,10 +20,10 @@ size=761
 sha256=0526b0987b73fdaeddbc02d8cfee6e109ba1ba8eddff77d8842065386114a02e
 
 name=hello
-version=1.0
+version=1.1
 desc=the smallest program: greets you and shows the words it was started with
 arch=i686
 depends=
-file=packages/hello-1.0.kpkg
-size=747
-sha256=daa18b66ff5f6b9a2f6d33c4094fb9b97ed1bb5df00fe6bba3c5b2b792b32377
+file=packages/hello-1.1.kpkg
+size=787
+sha256=5a03f265496568378a4b0016082c29f611293b99e7fab364c20a80ad89a53c61
