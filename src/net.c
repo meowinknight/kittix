@@ -271,8 +271,18 @@ static void arp_send(uint16_t op, const uint8_t* dst_mac, const uint8_t* tha, ui
 // what the waiting command is looking for
 static uint16_t ping_id, ping_seq; static int ping_got; static uint32_t ping_from;
 static uint32_t dhcp_xid; static int dhcp_type; static uint32_t dhcp_yiaddr, dhcp_server, dhcp_mask, dhcp_router, dhcp_dns;
-#define DNS_PORT 0xC4B5                               // our udp port for dns answers
-static uint16_t dns_id; static volatile int dns_done; static uint32_t dns_addr;
+static uint16_t dns_id, dns_port; static volatile int dns_done; static uint32_t dns_addr, dns_ttl, dns_from;
+
+// different for every dns query: the cpu's cycle counter, stirred. it makes forged answers hard to guess
+// and keeps routers from mixing up queries that would all share one port.
+// shortcut: not cryptographic (no rdrand here); fine for ids and ports, not for keys
+static uint32_t net_rand(void) {
+    static uint32_t x = 0x9E3779B9u;
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    x ^= lo + (hi << 7); x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return x;
+}
 
 // next name in a dns message (labels or a 2-byte compression pointer): returns the offset after it, -1 = bad
 static int dns_skip(const uint8_t* b, int len, int o) {
@@ -296,7 +306,11 @@ static void dns_parse(const uint8_t* b, int len) {
         int type = b[o] << 8 | b[o + 1], cls = b[o + 2] << 8 | b[o + 3], rdlen = b[o + 8] << 8 | b[o + 9];
         o += 10;
         if (o + rdlen > len) return;
-        if (type == 1 && cls == 1 && rdlen == 4) { memcpy(&dns_addr, b + o, 4); return; }   // a record (cnames come first)
+        if (type == 1 && cls == 1 && rdlen == 4) {    // a record (cnames come first)
+            memcpy(&dns_addr, b + o, 4);
+            dns_ttl = (uint32_t)b[o - 6] << 24 | (uint32_t)b[o - 5] << 16 | (uint32_t)b[o - 4] << 8 | b[o - 3];
+            return;
+        }
         o += rdlen;
     }
 }
@@ -404,7 +418,7 @@ static void handle(uint8_t* f, uint32_t len) {
     uint32_t src, dst; memcpy(&src, ip + 12, 4); memcpy(&dst, ip + 16, 4);
     uint8_t* p = ip + ihl; uint32_t plen = tot - ihl;
     if (ip[9] == 17 && plen >= 8 && p[2] == 0 && p[3] == 68) { dhcp_parse(p + 8, plen - 8); return; }   // udp to port 68
-    if (ip[9] == 17 && plen >= 8 && p[0] == 0 && p[1] == 53 && (p[2] << 8 | p[3]) == DNS_PORT) { dns_parse(p + 8, (int)plen - 8); return; }
+    if (ip[9] == 17 && plen >= 8 && p[0] == 0 && p[1] == 53 && (p[2] << 8 | p[3]) == dns_port && src == dns_from) { dns_parse(p + 8, (int)plen - 8); return; }
     if (ip[9] == 6 && my_ip && dst == my_ip && plen >= 4 && p[2] == 0 && p[3] == 80) { srv_in(src, f + 6, p, plen); return; }
     if (ip[9] == 6 && my_ip && dst == my_ip) { tcp_in(src, p, plen); return; }
     if (ip[9] != 1 || plen < 8 || !my_ip || dst != my_ip) return;
@@ -558,12 +572,13 @@ static const uint8_t* route(uint32_t dst, uint32_t* hop) {
     return arp_lookup(*hop);
 }
 
-// name -> address through the dns server dhcp gave us. 0 = failed (prints why)
+// name -> address through the dns server dhcp gave us (then 1.1.1.1 and 8.8.8.8 if it stays quiet).
+// answers are kept for as long as they say (30 s to 10 min), so a page's images ask only once. 0 = failed
+static struct { char name[64]; uint32_t ip, until; } dns_cache[16];
 static uint32_t resolve(const char* name) {
-    uint32_t hop;
-    const uint8_t* mac = route(dns_ip, &hop);
-    if (!mac) { net_err = "the router does not answer"; return 0; }
-    uint8_t to[6]; memcpy(to, mac, 6);
+    int nl = (int)strlen(name);
+    for (int i = 0; i < 16; i++)
+        if (dns_cache[i].ip && dns_cache[i].until - pit_ticks < 0x80000000u && !strcmp(dns_cache[i].name, name)) return dns_cache[i].ip;
     static uint8_t q[300];
     int n = 12;
     memset(q, 0, 12);
@@ -576,21 +591,38 @@ static uint32_t resolve(const char* name) {
         s += l; if (*s == '.') s++;
     }
     q[n++] = 0; q[n++] = 0; q[n++] = 1; q[n++] = 0; q[n++] = 1;   // type a, class in
-    for (int tries = 0; tries < 3; tries++) {
-        dns_id = (uint16_t)(pit_ticks * 2654435761u >> 16); dns_done = 0; dns_addr = 0;
+    const uint32_t servers[4] = { dns_ip, dns_ip, 0x01010101u, 0x08080808u };   // ours twice, then public ones
+    int routed = 0;
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t hop;
+        const uint8_t* mac = route(servers[tries], &hop);
+        if (!mac) continue;
+        routed = 1;
+        uint8_t to[6]; memcpy(to, mac, 6);
+        uint32_t r = net_rand();
+        dns_id = (uint16_t)r; dns_port = (uint16_t)(49152 + (r >> 16) % 16000);
+        dns_from = servers[tries]; dns_done = 0; dns_addr = 0; dns_ttl = 0;
         q[0] = (uint8_t)(dns_id >> 8); q[1] = (uint8_t)dns_id;
         uint32_t ulen = 8 + (uint32_t)n;
-        uint8_t* u = ip_header(to, my_ip, dns_ip, 17, ulen);
-        u[0] = DNS_PORT >> 8; u[1] = DNS_PORT & 0xFF; u[2] = 0; u[3] = 53;
+        uint8_t* u = ip_header(to, my_ip, dns_from, 17, ulen);
+        u[0] = (uint8_t)(dns_port >> 8); u[1] = (uint8_t)dns_port; u[2] = 0; u[3] = 53;
         u[4] = (uint8_t)(ulen >> 8); u[5] = (uint8_t)ulen; u[6] = u[7] = 0;   // udp checksum 0 = none
         memcpy(u + 8, q, (uint32_t)n);
         ip_send(ulen);
         if (poll_until(&dns_done, 2 * PIT_HZ)) {
-            if (!dns_addr) net_err = "unknown host name";
+            dns_port = 0;                             // late answers to this query are ignored
+            if (!dns_addr) { net_err = "unknown host name"; return 0; }
+            if (nl < 64) {
+                static int next;
+                uint32_t ttl = dns_ttl < 30 ? 30 : dns_ttl > 600 ? 600 : dns_ttl;
+                strcpy(dns_cache[next].name, name); dns_cache[next].ip = dns_addr; dns_cache[next].until = pit_ticks + ttl * PIT_HZ;
+                next = (next + 1) % 16;
+            }
             return dns_addr;
         }
     }
-    net_err = "the dns server did not answer";
+    dns_port = 0;
+    net_err = routed ? "the dns server did not answer" : "the router does not answer";
     return 0;
 }
 
@@ -1024,8 +1056,11 @@ static void srv_in(uint32_t src, const uint8_t* mac, uint8_t* t, uint32_t n) {
 
 // the desktop calls this every loop. 1 = busy (don't sleep)
 int net_serve(void) {
-    if (!srv_on || !net_ready) return 0;
+    if (!net_ready) return 0;
+    // read what arrived even when nothing waits for it: kittix answers the router's arp checks, so the
+    // router keeps knowing where kittix is, and stale broadcasts don't fill the receive ring
     for (int k = 0; k < 64 && rx_one(); k++) {}
+    if (!srv_on) return 0;
     int busy = 0;
     static uint8_t seg[SRV_MSS];
     for (int i = 0; i < SRV_N; i++) {

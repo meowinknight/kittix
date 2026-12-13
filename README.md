@@ -160,8 +160,10 @@ keeps the previous save. passwords are stored as salted sha-256 hashes, never as
 ### networking (`ping`, web browser)
 
 `ping <ip or name> [count]`, e.g. `ping 1.1.1.1` or `ping google.com`. the first network use brings
-the card up and gets an address and dns server by dhcp; while kittix waits for an answer it also
-answers arp and pings sent to it. needs a wired intel e1000-family card (qemu's default, the onboard
+the card up and gets an address and dns server by dhcp. in the desktop kittix keeps answering arp and
+pings sent to it the whole time (in the text shell only while it waits for an answer). names are looked
+up with a random port and id each time, kept for as long as the answer allows (30 s to 10 min), and if
+the router's dns server stays quiet kittix asks 1.1.1.1, then 8.8.8.8. needs a wired intel e1000-family card (qemu's default, the onboard
 ethernet of many laptops) or a realtek rtl8125 (2.5 gbe on many desktop boards). no wi-fi.
 
 the desktop has a **web browser** (desktop icon, the dock, or the applications menu): type an address or words to search

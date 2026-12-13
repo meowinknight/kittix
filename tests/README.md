@@ -93,6 +93,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | test | result |
 |---|---|
 | dhcp, ping the router, ping a name, unknown name | pass |
+| dns after 75 s idle; random port and id per query; repeated name from the cache; router's dns server silent (qemu `dns=` pointing nowhere) falls back to 1.1.1.1 | pass (1.0.4). answering the router's arp checks while idle could not be tested: qemu's network never sends them |
 | https://example.com | pass, no script error (bug found: top-level script functions weren't on `window`, so `element.addEventListener` was undefined and every page using it failed; fixed). other scripts show as `???` |
 | expired and self-signed certificates | refused with a clear message |
 | stylesheets (`tests/web/css.html`: tag, class, id, comma lists, comments, later rule wins, inline wins, skipped combinators and @media) | 12 of 12 lines as described (1.0.2) |
