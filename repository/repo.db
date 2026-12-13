@@ -1,0 +1,29 @@
+KREPO 1
+generated=1797172456
+
+name=catfact
+version=1.0
+desc=prints a random cat fact
+arch=i686
+depends=catfacts
+file=packages/catfact-1.0.kpkg
+size=927
+sha256=caccfe752f4e475f6defb75c2f4af2ef56fcb883d1e17a6817a3ba12caff3f45
+
+name=catfacts
+version=1.0
+desc=a collection of cat facts (data for catfact)
+arch=any
+depends=
+file=packages/catfacts-1.0.kpkg
+size=761
+sha256=0526b0987b73fdaeddbc02d8cfee6e109ba1ba8eddff77d8842065386114a02e
+
+name=hello
+version=1.0
+desc=the smallest program: greets you and shows the words it was started with
+arch=i686
+depends=
+file=packages/hello-1.0.kpkg
+size=747
+sha256=daa18b66ff5f6b9a2f6d33c4094fb9b97ed1bb5df00fe6bba3c5b2b792b32377

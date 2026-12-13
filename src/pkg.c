@@ -22,6 +22,7 @@
 // part way, every file goes back to how it was. nothing reaches the disk until the end (kfs_save),
 // so a power cut mid-install leaves the last save, from before it.
 #include "kernel.h"
+#include <bearssl.h>
 
 void sha256(const void* data, uint32_t len, uint8_t out[32]);
 long long js_host_now_ms(void);
@@ -36,6 +37,7 @@ struct pkg {
     struct pfile files[files_max];
 };
 static struct pkg P;                                  // the package being installed (big: kept out of the stack)
+static int as_dep;                                    // the next install is only there because something needs it
 
 static void say(const char* a, const char* b, const char* c) { print(a); if (b) print(b); if (c) print(c); print("\n"); }
 
@@ -69,6 +71,19 @@ static int path_ok(const char* p) {
         if (*s == '/') { s++; if (!*s) return 0; }
     }
     return parts >= 3 && parts <= 8;                  // /usr/<dir>/<file> at least
+}
+// compares versions part by part, numbers as numbers: <0, 0, >0
+static int vercmp(const char* a, const char* b) {
+    while (*a || *b) {
+        uint32_t x = 0, y = 0;
+        while (*a >= '0' && *a <= '9') x = x * 10 + (uint32_t)(*a++ - '0');
+        while (*b >= '0' && *b <= '9') y = y * 10 + (uint32_t)(*b++ - '0');
+        if (x != y) return x < y ? -1 : 1;
+        if (*a != *b) return (unsigned char)*a < (unsigned char)*b ? -1 : 1;
+        if (*a) a++;
+        if (*b) b++;
+    }
+    return 0;
 }
 // the word list `list` (space separated) contains `w`
 static int has_word(const char* list, const char* w) {
@@ -320,6 +335,7 @@ static int install_buf(const char* t, uint32_t len, const char* origin) {
         for (int j = 0; j < k; j++) num[j] = rev[k - 1 - j];
         num[k] = 0;
         cat(entry, "\ninstalled="); cat(entry, num); cat(entry, "\norigin="); cat(entry, origin);
+        if (as_dep) cat(entry, "\nreason=dependency");
         for (int i = 0; i < P.nfiles; i++) {
             char h[65], len_s[12]; int m = 0; uint32_t x = P.files[i].len;
             do { rev[m++] = (char)('0' + x % 10); x /= 10; } while (x);
@@ -360,6 +376,10 @@ static int install_buf(const char* t, uint32_t len, const char* origin) {
 }
 
 // ---- commands
+struct rent { char name[32], version[32], arch[16], desc[line_max], depends[line_max], file[96]; uint32_t size; uint8_t sum[32]; };
+static int index_load(int quiet);
+static struct rent* index_find(const char* name);
+static void install_from_repo(const char* name);
 static int need_root(void) {
     if (users[current_user].is_superuser) return 1;
     print("pkg: changing installed software needs a superuser: use sudo pkg ...\n");
@@ -368,9 +388,8 @@ static int need_root(void) {
 static void cmd_install(const char* arg) {
     if (!need_root()) return;
     struct FSNode* f = vfs_lookup(arg);
-    if (!f || f->is_dir) {
-        say("pkg: no such file: ", arg, "");
-        print("     (installing from a repository comes with pkg refresh; for now give a .kpkg file)\n");
+    if (!f || f->is_dir) {                            // not a file: a package from the repository
+        if (name_ok(arg)) install_from_repo(arg); else say("pkg: no such file or package: ", arg, "");
         return;
     }
     uint32_t len = f->size ? f->size : (uint32_t)strlen(f->data);
@@ -402,6 +421,17 @@ static void cmd_remove(const char* args) {
     struct FSNode* e = db_entry(P.name);
     if (e) vfs_delete(e);
     print("pkg: removed "); print(P.name); print(" ("); print_uint((uint32_t)gone); print(" files)\n");
+    char deps[line_max]; strcpy(deps, P.depends);     // what was only there for it
+    for (const char* s = deps; *s; ) {
+        while (*s == ' ') s++;
+        char w[32]; int k = 0;
+        while (s[k] && s[k] != ' ') { if (k < 31) w[k] = s[k]; k++; }
+        w[k < 31 ? k : 31] = 0; s += k;
+        struct FSNode* de = w[0] ? db_entry(w) : 0;
+        int dep_only = 0;
+        for (const char* l = de ? de->data : ""; *l; ) { if (!strncmp(l, "reason=dependency", 17)) dep_only = 1; while (*l && *l != '\n') l++; if (*l) l++; }
+        if (dep_only && !dependents(w, 0)) say("pkg: no longer needed: ", w, " (sudo pkg remove it too)");
+    }
     (void)changed;
     if (!kfs_save(0)) say("pkg: warning: saving to kittix storage failed", 0, 0);
 }
@@ -420,7 +450,14 @@ static void cmd_info(const char* arg) {
     if (!installed) {                                 // a package file?
         const char* err;
         f = vfs_lookup(arg);
-        if (!f || f->is_dir || parse(f->data, f->size ? f->size : (uint32_t)strlen(f->data), 0, &err) < 0) { say("pkg: not installed, and not a package file: ", arg, ""); return; }
+        if (!f || f->is_dir || parse(f->data, f->size ? f->size : (uint32_t)strlen(f->data), 0, &err) < 0) {
+            struct rent* e = index_load(1) ? index_find(arg) : 0;
+            if (!e) { say("pkg: not installed, not in the repository, and not a package file: ", arg, ""); return; }
+            say("name:         ", e->name, ""); say("version:      ", e->version, ""); say("description:  ", e->desc, "");
+            say("architecture: ", e->arch, ""); say("depends on:   ", e->depends[0] ? e->depends : "nothing", "");
+            print("size:         "); print_uint(e->size / 1024 + 1); print(" kb\n(not installed: sudo pkg install "); print(e->name); print(")\n");
+            return;
+        }
     }
     say("name:         ", P.name, "");
     say("version:      ", P.version, "");
@@ -513,6 +550,278 @@ static void cmd_make(const char* args) {
     say("pkg: made ", out, prog ? " (installs to /usr/bin)" : " (installs to /usr/share)");
 }
 
+// ---- the online repository
+// /etc/pkg.conf names it (repo=<address>). its repo.db lists every package with its size and sha-256,
+// and repo.db.sig is an ecdsa p-256 signature of repo.db by the kittix repository key, whose public
+// half is below. so: the signature proves the index is the official one (authenticity), and the
+// index's checksum proves each downloaded package is exactly the one it lists (integrity). an index
+// that fails the signature is never used, and a package that fails its checksum is never installed.
+// the public half of the repository key (uncompressed p-256 point). the private half signs repo.db
+// on the maintainer's pc (build.py --repo) and is never in the source.
+static const unsigned char repo_key[65] = { 0x04,0xcf,0x9d,0x5e,0xe0,0x87,0x3c,0x14,0x24,0xc9,0x30,0x3f,0x7a,0x9a,0xe7,0x7c,0x99,0x2f,0x5c,0xb2,0xf3,0x21,0x66,0x86,0x06,0xf7,0x24,0x00,0x7c,0x40,0x04,0x2f,0xaf,0x01,0xfd,0x76,0x60,0x3a,0xc3,0xff,0x38,0xc2,0x64,0x5a,0x7e,0xa0,0x63,0xd4,0x80,0x0a,0x24,0xf5,0xb0,0x03,0xd4,0x00,0x07,0xc1,0x43,0x08,0x18,0x2d,0x51,0xc6,0x53 };
+// "04cf9d5ee0873c1424c9303f7a9ae77c992f5cb2f321668606f724007c40042faf01fd76603ac3ff38c2645a7ea063d4800a24f5b003d40007c14308182d51c653"
+
+enum { rents_max = 512 };
+static struct rent R[rents_max];
+static int nR = -1;                                   // -1: not loaded
+
+static void repo_url(char* out) {                     // from /etc/pkg.conf (made with the official one if missing)
+    static const char def[] = "repo=https://raw.githubusercontent.com/meowinknight/kittix/main/repository\n";
+    struct FSNode* c = vfs_lookup("/etc/pkg.conf");
+    if (!c) { struct FSNode* e = ensure_path("/etc", 0); c = e ? vfs_mk_child(e, "pkg.conf", 0) : 0; if (c) vfs_write(c, def, sizeof def - 1); }
+    const char* t = c ? c->data : def;
+    out[0] = 0;
+    for (const char* l = t; *l; ) {
+        if (!strncmp(l, "repo=", 5)) { int k = 0; l += 5; while (l[k] && l[k] != '\n' && l[k] != '\r' && k < 200) { out[k] = l[k]; k++; } while (k && out[k - 1] == '/') k--; out[k] = 0; return; }
+        while (*l && *l != '\n') l++;
+        if (*l) l++;
+    }
+}
+// downloads url. 0 = failed (said why); else the bytes (kfree them), *len set. expect: the size the
+// index promises (0: unknown, up to 4 mb)
+static char* fetch(const char* url, uint32_t expect, int* len) {
+    char u[256];
+    int n = (int)strlen(url);
+    if (n > 255) { say("pkg: address too long", 0, 0); return 0; }
+    memcpy(u, url, (uint32_t)n + 1);
+    int https = !strncmp(u, "https://", 8);
+    uint32_t max = (expect ? expect : (4u << 20)) * 2 + 65536;   // https needs twice the room (see http_get)
+    if (max > heap_size - heap_offset) { say("pkg: not enough file memory to download ", url, ""); return 0; }
+    char* buf = (char*)kmalloc(max + 1);
+    if (!buf) { say("pkg: not enough file memory to download ", url, ""); return 0; }
+    const char* err = "";
+    *len = http_get(u, buf, (int)max, &err);
+    if (*len >= 0 && https && strncmp(u, "https://", 8)) err = "the server redirected to plain http (refused)";
+    if (*len < 0 || err[0]) {
+        print("pkg: download failed: "); print(url); print("\n     "); print(err[0] ? err : "no answer"); print("\n");
+        kfree(buf); return 0;
+    }
+    return buf;
+}
+static int unhex(const char* h, uint8_t* out, int n) {
+    for (int i = 0; i < n; i++) { int x = hexval(h[2 * i]), y = hexval(h[2 * i + 1]); if (x < 0 || y < 0) return 0; out[i] = (uint8_t)(x << 4 | y); }
+    return 1;
+}
+static int sig_ok(const char* db, uint32_t len, const char* sighex) {
+    uint8_t sig[64], h[32];
+    if (!unhex(sighex, sig, 64)) return 0;
+    sha256(db, len, h);
+    br_ec_public_key pk = { BR_EC_secp256r1, (unsigned char*)repo_key, sizeof repo_key };
+    return br_ecdsa_i31_vrfy_raw(&br_ec_p256_m31, h, 32, &pk, sig, 64) == 1;
+}
+// reads an index into R. 0 = malformed
+static int index_parse(const char* t, uint32_t len) {
+    if (len < 8 || memcmp(t, "KREPO 1\n", 8)) return 0;
+    nR = 0;
+    struct rent* e = 0;
+    for (uint32_t i = 8; i < len; ) {
+        uint32_t j = i;
+        while (j < len && t[j] != '\n') j++;
+        const char* l = t + i; int n = (int)(j - i);
+        i = j + 1;
+        if (!n) { e = 0; continue; }
+        int k = 0; while (k < n && l[k] != '=') k++;
+        if (k == n) { nR = -1; return 0; }
+        const char* v = l + k + 1; int vn = n - k - 1;
+        if (k == 4 && !memcmp(l, "name", 4)) {
+            if (nR >= rents_max) break;
+            e = &R[nR++]; memset(e, 0, sizeof *e);
+            if (!copy_to(e->name, sizeof e->name, v, vn) || !name_ok(e->name)) { nR = -1; return 0; }
+            continue;
+        }
+        if (!e) continue;                             // generated= and other index-wide lines
+        int ok = 1;
+        if (k == 7 && !memcmp(l, "version", 7)) ok = copy_to(e->version, sizeof e->version, v, vn);
+        else if (k == 4 && !memcmp(l, "desc", 4)) ok = copy_to(e->desc, sizeof e->desc, v, vn);
+        else if (k == 4 && !memcmp(l, "arch", 4)) ok = copy_to(e->arch, sizeof e->arch, v, vn);
+        else if (k == 7 && !memcmp(l, "depends", 7)) ok = copy_to(e->depends, sizeof e->depends, v, vn);
+        else if (k == 4 && !memcmp(l, "file", 4)) ok = copy_to(e->file, sizeof e->file, v, vn);
+        else if (k == 4 && !memcmp(l, "size", 4)) { uint32_t x = 0; for (int a = 0; a < vn; a++) { if (v[a] < '0' || v[a] > '9' || x > 0x0FFFFFFFu) ok = 0; x = x * 10 + (uint32_t)(v[a] - '0'); } e->size = x; }
+        else if (k == 6 && !memcmp(l, "sha256", 6)) ok = vn == 64 && unhex(v, e->sum, 32);
+        if (!ok) { nR = -1; return 0; }
+    }
+    for (int a = 0; a < nR; a++) {                    // a file name can't climb out of the repository
+        const char* f = R[a].file;
+        if (!f[0] || !R[a].version[0] || !R[a].size || f[0] == '/') { nR = -1; return 0; }
+        for (int b = 0; f[b]; b++) if ((f[b] == '.' && f[b + 1] == '.') || f[b] == ':' || f[b] == '?' || f[b] == '#' || f[b] == ' ') { nR = -1; return 0; }
+    }
+    return 1;
+}
+static struct FSNode* cache_dir(void) { return ensure_path("/var/cache/pkg", 0); }
+static struct FSNode* cache_file(const char* name, int make) {
+    struct FSNode* d = cache_dir();
+    if (!d) return 0;
+    for (struct FSNode* c = d->first_child; c; c = c->next_sibling) if (!strcmp(c->name, name)) return c->is_dir ? 0 : c;
+    return make ? vfs_mk_child(d, name, 0) : 0;
+}
+// the saved index, checked again (a file on disk is only as trustworthy as its signature). quiet: no advice
+static int index_load(int quiet) {
+    struct FSNode* db = cache_file("repo.db", 0), *sig = cache_file("repo.db.sig", 0);
+    if (!db || !sig) { if (!quiet) print("pkg: no package list yet: run pkg refresh first\n"); return 0; }
+    uint32_t len = db->size ? db->size : (uint32_t)strlen(db->data);
+    if (!sig_ok(db->data, len, sig->data) || !index_parse(db->data, len)) { print("pkg: the saved package list fails its signature check: run pkg refresh\n"); nR = -1; return 0; }
+    return 1;
+}
+static struct rent* index_find(const char* name) { for (int i = 0; i < nR; i++) if (!strcmp(R[i].name, name)) return &R[i]; return 0; }
+
+static void cmd_refresh(void) {
+    if (!need_root()) return;
+    char base[256], url[300];
+    repo_url(base);
+    if (strncmp(base, "https://", 8)) { print("pkg: /etc/pkg.conf: the repository must be an https:// address\n"); return; }
+    print("pkg: getting the package list from "); print(base); print("\n");
+    url[0] = 0; cat(url, base); cat(url, "/repo.db");
+    int dl, sl;
+    char* db = fetch(url, 0, &dl);
+    if (!db) return;
+    url[0] = 0; cat(url, base); cat(url, "/repo.db.sig");
+    char* sig = fetch(url, 4096, &sl);
+    if (!sig) { kfree(db); return; }
+    int ok = sl >= 128 && sig_ok(db, (uint32_t)dl, sig);
+    if (!ok) print("pkg: the package list's SIGNATURE IS WRONG: it is not from the kittix repository or was\n     changed on the way. ignored; the list you had is kept.\n");
+    else if (!index_parse(db, (uint32_t)dl)) { print("pkg: the package list is signed but malformed; ignored\n"); ok = 0; }
+    if (ok) {
+        struct FSNode* f = cache_file("repo.db", 1), *g = cache_file("repo.db.sig", 1);
+        if (!f || !g || !vfs_write(f, db, (uint32_t)dl) || !vfs_write(g, sig, 128)) { print("pkg: out of file memory\n"); ok = 0; }
+        else { print("pkg: "); print_uint((uint32_t)nR); print(" packages available (signature checked)\n"); kfs_save(0); }
+    }
+    kfree(db); kfree(sig);
+    if (!ok) nR = -1;
+}
+
+// what installing `name` takes, dependencies first, into order[]. skips what is installed (unless it
+// is `name` itself and top is set). 0 = can't (said why)
+static char order[64][32];
+static int norder;
+static int plan(const char* name, int top, char stack[][32], int depth) {
+    for (int i = 0; i < depth; i++) if (!strcmp(stack[i], name)) {
+        print("pkg: circular dependencies:"); for (int j = i; j < depth; j++) { print(" "); print(stack[j]); print(" ->"); } print(" "); print(name); print("\n");
+        return 0;
+    }
+    for (int i = 0; i < norder; i++) if (!strcmp(order[i], name)) return 1;
+    if (!top && db_entry(name)) return 1;
+    struct rent* e = index_find(name);
+    if (!e) { say("pkg: no package called ", name, " in the repository (pkg search to look)"); return 0; }
+    if (depth >= 16 || norder >= 64) { print("pkg: dependencies too deep\n"); return 0; }
+    strcpy(stack[depth], name);
+    char deps[line_max]; strcpy(deps, e->depends);
+    for (const char* s = deps; *s; ) {
+        while (*s == ' ') s++;
+        char w[32]; int k = 0;
+        while (s[k] && s[k] != ' ') { if (k < 31) w[k] = s[k]; k++; }
+        w[k < 31 ? k : 31] = 0; s += k;
+        if (w[0] && !plan(w, 0, stack, depth + 1)) return 0;
+    }
+    strcpy(order[norder++], name);
+    return 1;
+}
+// downloads, checks and installs order[] (top: the package asked for, not just needed)
+static int run_order(const char* top) {
+    char base[256];
+    repo_url(base);
+    for (int i = 0; i < norder; i++) {
+        struct rent* e = index_find(order[i]);
+        char url[400]; url[0] = 0; cat(url, base); cat(url, "/"); cat(url, e->file);
+        print("pkg: downloading "); print(e->name); print(" "); print(e->version); print(" ("); print_uint(e->size / 1024 + 1); print(" kb)\n");
+        int len;
+        char* buf = fetch(url, e->size, &len);
+        if (!buf) return 0;
+        uint8_t sum[32];
+        sha256(buf, (uint32_t)len, sum);
+        if ((uint32_t)len != e->size || memcmp(sum, e->sum, 32)) {
+            say("pkg: ", e->name, ": the download doesn't match the signed package list (incomplete or tampered); not installed");
+            kfree(buf); return 0;
+        }
+        const char* leaf = e->file;                   // keep it in the cache: /var/cache/pkg/<file name>
+        for (const char* c = e->file; *c; c++) if (*c == '/') leaf = c + 1;
+        char cname[32]; int cn = 0; while (leaf[cn] && cn < 31) { cname[cn] = leaf[cn]; cn++; } cname[cn] = 0;
+        struct FSNode* cf = cache_file(cname, 1);
+        if (cf && vfs_write(cf, buf, (uint32_t)len)) cf->size = (uint32_t)len;
+        char origin[300]; origin[0] = 0; cat(origin, "repo:"); cat(origin, base);
+        as_dep = strcmp(e->name, top) != 0;
+        if (db_entry(e->name)) {                      // an upgrade keeps why it was installed
+            struct FSNode* old = db_entry(e->name);
+            for (const char* l = old->data; *l; ) { if (!strncmp(l, "reason=dependency", 17)) as_dep = 1; while (*l && *l != '\n') l++; if (*l) l++; }
+        }
+        // the downloaded name must be what the index said it is
+        int ok = 0;
+        const char* perr;
+        if (parse(buf, (uint32_t)len, 0, &perr) >= 0 && !strcmp(P.name, e->name) && !strcmp(P.version, e->version)) ok = install_buf(buf, (uint32_t)len, origin);
+        else say("pkg: ", e->name, ": the package inside isn't the one the list names; not installed");
+        as_dep = 0;
+        kfree(buf);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+static void install_from_repo(const char* name) {
+    if (!index_load(0)) return;
+    char stack[16][32];
+    norder = 0;
+    if (!plan(name, 1, stack, 0)) return;
+    if (norder > 1) { print("pkg: also installing what it needs:"); for (int i = 0; i < norder - 1; i++) { print(" "); print(order[i]); } print("\n"); }
+    run_order(name);
+}
+// what has a newer version in the repository: printed; how many
+static int upgradable(int show) {
+    struct FSNode* d = db_dir();
+    int n = 0;
+    for (struct FSNode* c = d ? d->first_child : 0; c; c = c->next_sibling) {
+        if (c->is_dir || !db_load(c->name)) continue;
+        struct rent* e = index_find(P.name);
+        if (!e || vercmp(e->version, P.version) <= 0) continue;
+        if (show) { print("  "); print(P.name); print(" "); print(P.version); print(" -> "); print(e->version); print("\n"); }
+        n++;
+    }
+    return n;
+}
+static void cmd_upgrade(void) {
+    if (!need_root() || !index_load(0)) return;
+    if (!upgradable(1)) { print("pkg: everything is up to date\n"); return; }
+    struct FSNode* d = db_dir();
+    static char names[128][32];
+    int nn = 0;
+    for (struct FSNode* c = d->first_child; c && nn < 128; c = c->next_sibling) {
+        if (c->is_dir || !db_load(c->name)) continue;
+        struct rent* e = index_find(P.name);
+        if (e && vercmp(e->version, P.version) > 0) strcpy(names[nn++], P.name);
+    }
+    int done = 0;
+    for (int i = 0; i < nn; i++) {                    // each one is all or nothing: a failure leaves it as it was
+        char stack[16][32];
+        norder = 0;
+        if (plan(names[i], 1, stack, 0) && run_order(names[i])) done++;
+    }
+    print("pkg: upgraded "); print_uint((uint32_t)done); print(" of "); print_uint((uint32_t)nn); print("\n");
+}
+static void cmd_search(const char* q) {
+    if (!index_load(0)) return;
+    int found = 0;
+    for (int i = 0; i < nR; i++) {
+        int hit = !q[0];
+        for (int a = 0; !hit && R[i].name[a]; a++) if (!strncmp(R[i].name + a, q, strlen(q))) hit = 1;
+        for (int a = 0; !hit && R[i].desc[a]; a++) if (!strncmp(R[i].desc + a, q, strlen(q))) hit = 1;
+        if (!hit) continue;
+        print(R[i].name); print(" "); print(R[i].version);
+        if (db_load(R[i].name)) { print(vercmp(R[i].version, P.version) > 0 ? " [installed: " : " [installed"); if (vercmp(R[i].version, P.version) > 0) { print(P.version); print(", update available"); } print("]"); }
+        print("\n    "); print(R[i].desc); print("\n");
+        found++;
+    }
+    if (!found) say("pkg: nothing matches ", q, "");
+}
+static void cmd_clean(void) {
+    if (!need_root()) return;
+    struct FSNode* d = cache_dir();
+    int n = 0;
+    for (struct FSNode* c = d ? d->first_child : 0; c; ) {
+        struct FSNode* next = c->next_sibling;
+        if (!c->is_dir && strcmp(c->name, "repo.db") && strcmp(c->name, "repo.db.sig") && vfs_delete(c)) n++;
+        c = next;
+    }
+    print("pkg: removed "); print_uint((uint32_t)n); print(" downloaded packages from /var/cache/pkg\n");
+    kfs_save(0);
+}
+
 void cmd_pkg(const char* args) {
     while (*args == ' ') args++;
     char sub[16]; int k = 0;
@@ -526,8 +835,12 @@ void cmd_pkg(const char* args) {
     else if (!strcmp(sub, "info") && rest[0]) cmd_info(rest);
     else if (!strcmp(sub, "verify")) cmd_verify(rest);
     else if (!strcmp(sub, "make")) cmd_make(rest);
-    else if (!strcmp(sub, "refresh") || !strcmp(sub, "update") || !strcmp(sub, "upgrade") || !strcmp(sub, "search") || !strcmp(sub, "clean"))
-        print("pkg: the online repository isn't built yet (it is the next step)\n");
-    else print("usage: pkg install <file.kpkg> | remove [-f] <name> | list | info <name or file> | verify [name]\n"
+    else if (!strcmp(sub, "refresh")) cmd_refresh();
+    else if (!strcmp(sub, "update")) { cmd_refresh(); if (nR >= 0) { int n = upgradable(1); if (n) print("pkg: sudo pkg upgrade installs them\n"); else print("pkg: everything is up to date\n"); } }
+    else if (!strcmp(sub, "upgrade")) cmd_upgrade();
+    else if (!strcmp(sub, "search")) cmd_search(rest);
+    else if (!strcmp(sub, "clean")) cmd_clean();
+    else print("usage: pkg refresh | update | search <words> | install <name or file.kpkg> | upgrade\n"
+               "       pkg remove [-f] <name> | list | info <name or file> | verify [name] | clean\n"
                "       pkg make <name> <version> <program> [description]   (packages a program you built)\n");
 }

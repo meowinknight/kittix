@@ -939,6 +939,13 @@ void install_programs(void) {
     struct FSNode* d = ensure_path("/bin", 0);
     if (!d) return;
     d->sys = 1;
+    for (struct FSNode* c = d->first_child; c; ) {   // programs that are no longer built in (moved to packages)
+        struct FSNode* next = c->next_sibling;
+        int known = !strcmp(c->name, "README");
+        for (int i = 0; !known && programs_blob[i].name; i++) known = !strcmp(c->name, programs_blob[i].name);
+        if (!known && !c->is_dir) { node_unlink(c); node_free_tree(c); }
+        c = next;
+    }
     for (int i = 0; programs_blob[i].name; i++) {
         struct FSNode* f = child_named(d, programs_blob[i].name);
         if (!f) f = vfs_mk_child(d, programs_blob[i].name, 0);

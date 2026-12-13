@@ -1,0 +1,20 @@
+KPKG 1
+name=catfacts
+version=1.0
+desc=a collection of cat facts (data for catfact)
+arch=any
+maintainer=kittix
+depends=
+optdepends=
+file=/usr/share/catfacts/facts.txt 525 f90987e2351da2d38de83f54ecaddadd513c666cded78dd384d09e80fe67b0aa
+
+cats sleep for around 13 to 16 hours a day.
+a group of cats is called a clowder.
+cats have five toes on their front paws and four on the back ones.
+a cat's nose print is unique, like a human fingerprint.
+cats can rotate their ears 180 degrees.
+the oldest known pet cat was found in a 9,500 year old grave on cyprus.
+cats walk like camels and giraffes: both right feet, then both left feet.
+a house cat shares about 95 percent of its dna with a tiger.
+cats can't taste sweetness.
+kittens start dreaming at about one week old.
