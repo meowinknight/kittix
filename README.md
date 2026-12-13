@@ -221,7 +221,7 @@ see `CODE_KEY.md` for a map of the source files and what each part does.
 
 ### programs
 
-Programs are separate executables that run on top of Kittix. Each one is a single C file in `programs/`. `build.py` compiles it, and Kittix copies the result into `/bin` at every boot. To run one, type its name in a terminal, for example `hello`, `guess` or `stopwatch`. A path such as `/home/me/thing` works too.
+Programs are separate executables that run on top of Kittix. Each one is a single C file in `programs/`. `build.py` compiles it, and Kittix copies the result into `/bin` at every boot. To run one, type its name in a terminal, for example `guess` or `stopwatch` (`hello` is now a package: `sudo pkg install hello`). A path such as `/home/me/thing` works too.
 
 - In the desktop, up to 4 programs run at the same time, each started from its own terminal window. Typing in a program's window goes to that program, and closing the window ends it.
 - Protection: programs run in user mode (ring 3) with paging on. Each one gets its own 16 MB of memory and can't reach the kernel, the hardware or another program. Try `crash`, `crash ports` or `crash zero`: Kittix stops the program and keeps running.
@@ -233,11 +233,18 @@ Programs are separate executables that run on top of Kittix. Each one is a singl
 
 ### packages (`pkg`)
 
-software you add lives in packages: `.kpkg` files that `pkg` checks, installs into `/usr/bin` (programs)
+software you add lives in packages: `.kpkg` files that `pkg` downloads from the kittix repository (or
+takes from a file you have), checks, installs into `/usr/bin` (programs)
 or `/usr/share` (data), and can remove again. what is installed is listed in `/var/lib/pkg/` and saved
 with your files by kittix storage.
 
 ```
+sudo pkg refresh                             get the list of packages (its signature is checked)
+pkg search cat                               find packages
+sudo pkg install catfact                     download and install it, and what it needs (catfacts)
+sudo pkg update                              refresh, then show what has a newer version
+sudo pkg upgrade                             install every newer version
+sudo pkg clean                               delete downloaded packages from /var/cache/pkg
 cc hello.c -o greet                          compile a program
 pkg make greet 1.0 greet says hello          package it: greet-1.0.kpkg
 sudo pkg install greet-1.0.kpkg              install it (then just type greet)
@@ -253,8 +260,23 @@ installing is all or nothing: the format, paths (only under `/usr`, no `..`), si
 architecture (`i686` or `any`), dependencies, conflicts with other packages or existing files and
 free memory are all checked before anything is written, and if memory runs out part way every file
 goes back to how it was. a program can't take the name of a built-in one in `/bin`. removing a package
-deletes only its own files, and keeps any you changed since. installing from an online repository
-(`pkg refresh`, `search`, `upgrade`) is not done yet.
+deletes only its own files, and keeps any you changed since, and says which dependencies nothing
+needs any more.
+
+**the repository.** `/etc/pkg.conf` names it (`repo=https://...`, made with the official one on first
+use; it must be https). its `repo.db` lists each package with its size and sha-256 and ends with a
+`sig=` line: an ecdsa p-256 signature of the rest by the kittix repository key. the public half is
+built into kittix (`src/pkg.c`), so pkg knows the list is the official one (authenticity) and that
+each download is exactly the package it lists (integrity). a list with a wrong signature is never
+used, a download that doesn't match is never installed, and an https address that redirects to
+plain http is refused. downloads are kept in `/var/cache/pkg/`.
+
+**publishing packages** (maintainer): a package's source is a folder `repository/src/<name>/` with a
+`PKGINFO` (`version=`, `desc=`, optional `depends=` and `optdepends=`), a `<name>.c` (built into
+`/usr/bin/<name>`) and/or a `share/` folder (installed into `/usr/share/<name>/`). `python build.py
+--repo` builds every package, writes `repository/repo.db` and signs it with the private key in
+`~/.kittix/repo-signing-key.txt`, which never goes into git. commit and push `repository/` and every
+kittix sees it (github's cdn can take a few minutes). raise `version=` to publish an update.
 
 ### the c compiler
 
