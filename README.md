@@ -267,8 +267,9 @@ with your files by kittix storage.
 sudo pkg refresh                             get the list of packages (its signature is checked)
 pkg search cat                               find packages
 sudo pkg install catfact                     download and install it, and what it needs (catfacts)
+sudo update                                  update everything: packages and kittix itself
 sudo pkg update                              refresh, then show what has a newer version
-sudo pkg upgrade                             install every newer version
+sudo pkg upgrade                             install every newer version (and a newer kittix)
 sudo pkg clean                               delete downloaded packages from /var/cache/pkg
 cc hello.c -o greet                          compile a program
 pkg make greet 1.0 greet says hello          package it: greet-1.0.kpkg
@@ -323,10 +324,16 @@ kittix sees it (github's cdn can take a few minutes). raise `version=` to publis
 
 ### updating
 
-`sudo pkg update` shows newer packages, `sudo pkg upgrade` installs them, and the desktop tells you at
-login when updates are waiting. the system itself (kernel, desktop, `/bin`) is not a package: to
-update it, build or download a newer `kittix.iso` and boot or install that. your kittix storage, and
-the packages saved in it, carry over.
+`sudo update` does it all: it gets the package list, upgrades your packages, and if there is a newer
+kittix it puts it in place for the next restart. `sudo pkg update` only shows what is new; the desktop
+also tells you at login when package updates are waiting.
+
+kittix itself (one file, `kittix.bin`, with the kernel, desktop and `/bin`) comes from the repository's
+`system.db`, signed with the same key as the package list. its checksum is checked, then it is written to
+free space on the efi partition and read back, and only then does `\EFI\limine\kittix.bin` switch to it,
+so a power cut part way leaves the old kittix bootable. this only works for kittix installed next to
+windows (`tools/install-windows.ps1`); on a usb stick or cd, download the new `kittix.iso` instead. your
+kittix storage, and the packages saved in it, carry over.
 
 ### supported hardware
 

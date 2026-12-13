@@ -791,7 +791,7 @@ static int upgradable(int show) {
 }
 static void cmd_upgrade(void) {
     if (!need_root() || !index_load(0)) return;
-    if (!upgradable(1)) { print("pkg: everything is up to date\n"); return; }
+    if (!upgradable(1)) { print("pkg: every package is up to date\n"); return; }
     struct FSNode* d = db_dir();
     static char names[128][32];
     int nn = 0;
@@ -807,6 +807,47 @@ static void cmd_upgrade(void) {
         if (plan(names[i], 1, stack, 0) && run_order(names[i])) done++;
     }
     print("pkg: upgraded "); print_uint((uint32_t)done); print(" of "); print_uint((uint32_t)nn); print("\n");
+}
+// kittix itself: <repo>/system.db, signed like repo.db, holds one entry, name=kittix, for the kernel.
+// apply: if it is newer than the one running, it replaces \EFI\limine\kittix.bin on the efi partition
+// (where install-windows.ps1 put it) for the next boot. uses R, so the package list is reloaded after.
+// shortcut: only an install made by install-windows.ps1 updates (not a usb stick or installtod disk),
+// and only the first one found; handle those if kittix gets other install routes.
+static void sys_update(int apply) {
+    char base[256], url[400];
+    repo_url(base);
+    if (strncmp(base, "https://", 8)) return;         // refresh already said why
+    url[0] = 0; cat(url, base); cat(url, "/system.db");
+    int dl;
+    uint32_t body;
+    char* db = fetch(url, 0, &dl);
+    if (!db) return;
+    int ok = sig_ok(db, (uint32_t)dl, &body) && index_parse(db, body) && nR == 1 && !strcmp(R[0].name, "kittix");
+    struct rent e;
+    if (ok) e = R[0];
+    nR = -1; kfree(db);
+    if (!ok) { print("pkg: the kittix update list fails its signature check; ignored\n"); return; }
+    if (vercmp(e.version, KITTIX_VERSION) <= 0) { print("pkg: kittix " KITTIX_VERSION " is the newest version\n"); return; }
+    print("pkg: kittix "); print(e.version); print(" is out (this is " KITTIX_VERSION ")\n");
+    if (!apply) return;
+    static const char path[] = "efi/limine/kittix.bin";
+    struct Pic f;
+    int part = 0;
+    while (part < part_count && !fat_find(part, path, &f)) part++;
+    if (part == part_count) { print("pkg: kittix isn't installed on this pc's efi partition (running from a usb stick or cd?):\n     get the new kittix.iso from github instead\n"); return; }
+    url[0] = 0; cat(url, base); cat(url, "/"); cat(url, e.file);
+    char* k = fetch(url, e.size, &dl);
+    if (!k) return;
+    uint8_t h[32];
+    sha256(k, (uint32_t)dl, h);
+    int mb = 0;                                       // a multiboot kernel: the magic in its first 8 kb
+    for (int i = 0; i + 4 <= dl && i < 8192 && !mb; i += 4) mb = *(uint32_t*)(k + i) == 0x1BADB002;
+    const char* err = "";
+    if ((uint32_t)dl != e.size || memcmp(h, e.sum, 32)) print("pkg: the downloaded kittix doesn't match its checksum; nothing changed\n");
+    else if (!mb) print("pkg: the downloaded file isn't a kittix kernel; nothing changed\n");
+    else if (!fat_replace(part, path, (const uint8_t*)k, (uint32_t)dl, &err)) { print("pkg: kittix update failed: "); print(err); print("\n     the old kittix is kept\n"); }
+    else { print("pkg: kittix "); print(e.version); print(" installed: restart to use it\n"); }
+    kfree(k);
 }
 static void cmd_search(const char* q) {
     if (!index_load(0)) return;
@@ -879,6 +920,13 @@ void pkg_run(const char* args, char* out, int max) {
     out[n] = 0;
 }
 
+void cmd_update(const char* args) {
+    (void)args;
+    if (!users[current_user].is_superuser) { print("update: needs a superuser: sudo update\n"); return; }
+    cmd_refresh();
+    if (nR >= 0) cmd_pkg("upgrade");
+}
+
 void cmd_pkg(const char* args) {
     while (*args == ' ') args++;
     char sub[16]; int k = 0;
@@ -893,8 +941,8 @@ void cmd_pkg(const char* args) {
     else if (!strcmp(sub, "verify")) cmd_verify(rest);
     else if (!strcmp(sub, "make")) cmd_make(rest);
     else if (!strcmp(sub, "refresh")) cmd_refresh();
-    else if (!strcmp(sub, "update")) { cmd_refresh(); if (nR >= 0) { int n = upgradable(1); if (n) print("pkg: sudo pkg upgrade installs them\n"); else print("pkg: everything is up to date\n"); } }
-    else if (!strcmp(sub, "upgrade")) cmd_upgrade();
+    else if (!strcmp(sub, "update")) { cmd_refresh(); if (nR >= 0) { int n = upgradable(1); print(n ? "pkg: sudo pkg upgrade installs them\n" : "pkg: every package is up to date\n"); sys_update(0); } }
+    else if (!strcmp(sub, "upgrade")) { cmd_upgrade(); if (users[current_user].is_superuser) sys_update(1); }
     else if (!strcmp(sub, "search")) cmd_search(rest);
     else if (!strcmp(sub, "clean")) cmd_clean();
     else print("usage: pkg refresh | update | search <words> | install <name or file.kpkg> | upgrade\n"

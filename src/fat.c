@@ -2,11 +2,12 @@
 // .jpg / .jpeg / .png files in the top folder, in /pictures, and in /efi/limine/pictures (where
 // build.bat puts the project's pictures folder). read-only,
 // long file names understood. the photos app in wm.c lists and loads them through this.
+// fat_replace (the system update) is the one writer: it swaps one file's contents for new ones.
 #include "kernel.h"
 
 struct fatv {
     int disk;
-    uint32_t start, bps, spc, fat, data, root_clus, root_sec, root_n, bits;   // fat/data/root_sec: in sectors of the volume
+    uint32_t start, bps, spc, fat, data, root_clus, root_sec, root_n, bits, nf, fsz, clusters, fsinfo;   // fat/data/root_sec: in sectors of the volume
 };
 
 static uint8_t fblk[4096];
@@ -34,13 +35,15 @@ static int fat_open(int part, struct fatv* v) {
     uint32_t bps = rd16(b + 11), spc = b[13], res = rd16(b + 14), nf = b[16], rootent = rd16(b + 17);
     uint32_t tot = rd16(b + 19) ? rd16(b + 19) : rd32(b + 32), fsz = rd16(b + 22) ? rd16(b + 22) : rd32(b + 36);
     if ((bps != 512 && bps != 4096) || !spc || (spc & (spc - 1)) || !res || !nf || !fsz || !tot) return 0;
-    v->bps = bps; v->spc = spc; v->fat = res;
+    v->bps = bps; v->spc = spc; v->fat = res; v->nf = nf; v->fsz = fsz;
     v->root_sec = res + nf * fsz;
     v->root_n = (rootent * 32 + bps - 1) / bps;
     v->data = v->root_sec + v->root_n;
     uint32_t clusters = (tot - v->data) / spc;
     if (clusters < 4085) return 0;                    // fat12: floppies, not worth it
     v->bits = clusters < 65525 ? 16 : 32;
+    v->clusters = clusters;
+    v->fsinfo = v->bits == 32 ? rd16(b + 48) : 0;
     v->root_clus = v->bits == 32 ? rd32(b + 44) : 0;
     return 1;
 }
@@ -64,6 +67,8 @@ static int pic_ext(const char* n) {
 }
 
 // walks one directory (clus 0 = fat16's fixed root), adding pictures to out (if given); *sub gets the folder called want
+static uint32_t ent_sn, ent_off, ent_size;          // where scan_dir found `want`
+static int want_files;                                // fat_find: `want` may be a file too
 static void scan_dir(const struct fatv* v, int part, uint32_t clus, struct Pic* out, int max, int* n, uint32_t* sub, const char* want) {
     char lfn[64]; int have_lfn = 0;
     uint32_t s = 0, c = clus, left = clus ? 0 : v->root_n;
@@ -101,12 +106,10 @@ static void scan_dir(const struct fatv* v, int part, uint32_t clus, struct Pic* 
             have_lfn = 0;
             if (e[11] & 0x08) continue;               // the volume label
             uint32_t fc = rd16(e + 26) | (v->bits == 32 ? rd16(e + 20) << 16 : 0);
-            if (e[11] & 0x10) {
-                char low[16] = { 0 };
-                for (int i = 0; i < 15 && name[i]; i++) low[i] = (char)(name[i] | 32);
-                if (sub && want && !strcmp(low, want)) *sub = fc;
-                continue;
-            }
+            char low[16] = { 0 };
+            for (int i = 0; i < 15 && name[i]; i++) low[i] = (char)(name[i] | 32);
+            if (sub && want && !strcmp(low, want) && (want_files || (e[11] & 0x10))) { *sub = fc; ent_sn = sn; ent_off = o; ent_size = rd32(e + 28); }
+            if (e[11] & 0x10) continue;
             if (out && *n < max && pic_ext(name) && rd32(e + 28)) {
                 struct Pic* p = &out[(*n)++];
                 strcpy(p->name, name); p->part = part; p->clus = fc; p->size = rd32(e + 28);
@@ -147,4 +150,110 @@ int pic_read(const struct Pic* p, uint8_t* buf, uint32_t max) {
         c = fat_next(&v, c);
     }
     return (int)got;
+}
+
+// ---- writing (the system update)
+// puts n bytes at byte `at` of volume sector s, writing its whole 4 kb block back
+static int sec_put(const struct fatv* v, uint32_t s, uint32_t at, const void* src, uint32_t n) {
+    uint8_t* p = (uint8_t*)sec(v, s);
+    if (!p) return 0;
+    memcpy(p + at, src, n);
+    if (!disk_rw(v->disk, fblk_no, fblk, 1)) { fblk_disk = -1; return 0; }
+    return 1;
+}
+static int fat_set(const struct fatv* v, uint32_t c, uint32_t val) {     // in every copy of the fat
+    uint32_t w = v->bits / 8, off = c * w;
+    for (uint32_t k = 0; k < v->nf; k++) {
+        uint32_t s = v->fat + k * v->fsz + off / v->bps;
+        const uint8_t* p = sec(v, s);
+        if (!p) return 0;
+        uint32_t x = w == 4 ? (rd32(p + off % v->bps) & 0xF0000000u) | (val & 0x0FFFFFFF) : val & 0xFFFF;
+        uint8_t b[4] = { (uint8_t)x, (uint8_t)(x >> 8), (uint8_t)(x >> 16), (uint8_t)(x >> 24) };
+        if (!sec_put(v, s, off % v->bps, b, w)) return 0;
+    }
+    return 1;
+}
+static uint32_t raw_next(const struct fatv* v, uint32_t c) {             // 0 = free
+    uint32_t off = c * (v->bits / 8);
+    const uint8_t* p = sec(v, v->fat + off / v->bps);
+    return !p ? 1 : v->bits == 32 ? rd32(p + off % v->bps) & 0x0FFFFFFF : rd16(p + off % v->bps);
+}
+
+// finds folder/folder/file (lower case) on fat partition part: 1 = there, *pic set to read it with pic_read
+int fat_find(int part, const char* path, struct Pic* pic) {
+    struct fatv v;
+    if (part >= part_count || !fat_open(part, &v)) return 0;
+    uint32_t dir = v.root_clus;
+    char want[16];
+    for (const char* p = path; ; ) {
+        int k = 0;
+        while (*p && *p != '/' && k < 15) want[k++] = *p++;
+        want[k] = 0;
+        uint32_t found = 0xFFFFFFFF;
+        want_files = !*p;
+        scan_dir(&v, part, dir, 0, 0, 0, &found, want);
+        want_files = 0;
+        if (found == 0xFFFFFFFF) return 0;
+        if (!*p) { strcpy(pic->name, want); pic->part = part; pic->clus = found; pic->size = ent_size; return 1; }
+        dir = found; p++;
+    }
+}
+
+// makes the file at path (fat_find's form) hold data instead. the new contents go into free clusters
+// first and are read back and checked; only then does the file's 32-byte entry switch to them (one
+// sector write), and the old clusters are freed. a power cut before the switch leaves the old file
+// whole; after it, the new one (at worst, unfreed clusters that chkdsk gives back). 0 = failed, err set
+int fat_replace(int part, const char* path, const uint8_t* data, uint32_t len, const char** err) {
+    struct fatv v;
+    struct Pic old;
+    *err = "the file isn't there";
+    if (!fat_find(part, path, &old) || !fat_open(part, &v)) return 0;
+    uint32_t sn = ent_sn, so = ent_off, cb = v.bps * v.spc;
+    uint32_t need = (len + cb - 1) / cb, first = 0, prev = 0, hint = 2, got = 0;
+    if (!need) need = 1;
+    *err = "the disk couldn't be written";
+    for (uint32_t i = 0; i < need; i++) {
+        while (hint < v.clusters + 2 && raw_next(&v, hint)) hint++;
+        if (hint >= v.clusters + 2) { *err = "the partition is full"; goto undo; }
+        uint32_t c = hint++;
+        if (!fat_set(&v, c, 0x0FFFFFFF) || (prev && !fat_set(&v, prev, c))) goto undo;
+        if (!prev) first = c;
+        prev = c; got++;
+        for (uint32_t s = 0; s < v.spc; s++) {
+            uint32_t at = i * cb + s * v.bps, n = at < len ? (len - at < v.bps ? len - at : v.bps) : 0;
+            static uint8_t pad[4096];
+            memset(pad, 0, v.bps);
+            if (n) memcpy(pad, data + at, n);
+            if (!sec_put(&v, v.data + (c - 2) * v.spc + s, 0, pad, v.bps)) goto undo;
+        }
+    }
+    {   // read it back before switching
+        struct Pic nw = old;
+        nw.clus = first; nw.size = len;
+        uint8_t* chk = (uint8_t*)kmalloc(len + 1);
+        if (!chk) { *err = "not enough memory to check the copy"; goto undo; }
+        int same = pic_read(&nw, chk, len) == (int)len && !memcmp(chk, data, len);
+        kfree(chk);
+        if (!same) { *err = "the copy read back wrong"; goto undo; }
+    }
+    uint8_t e[32];
+    const uint8_t* ep = sec(&v, sn);
+    if (!ep) goto undo;
+    memcpy(e, ep + so, 32);
+    e[20] = (uint8_t)(first >> 16); e[21] = (uint8_t)(first >> 24);
+    e[26] = (uint8_t)first; e[27] = (uint8_t)(first >> 8);
+    e[28] = (uint8_t)len; e[29] = (uint8_t)(len >> 8); e[30] = (uint8_t)(len >> 16); e[31] = (uint8_t)(len >> 24);
+    if (!sec_put(&v, sn, so, e, 32)) goto undo;
+    for (uint32_t c = old.clus, guard = 0; !clus_end(c) && guard < v.clusters; guard++) {   // free the old ones
+        uint32_t n = fat_next(&v, c);
+        fat_set(&v, c, 0);
+        c = n;
+    }
+    if (v.fsinfo) { uint8_t u[4] = { 0xFF, 0xFF, 0xFF, 0xFF }; sec_put(&v, v.fsinfo, 488, u, 4); }   // free count: unknown
+    disk_flush(v.disk);
+    return 1;
+undo:                                                 // give back what was taken; the old file is untouched
+    for (uint32_t c = first, k = 0; c && k < got; k++) { uint32_t n = k + 1 < got ? fat_next(&v, c) : 0; fat_set(&v, c, 0); c = n; }
+    disk_flush(v.disk);
+    return 0;
 }

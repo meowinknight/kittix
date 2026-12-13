@@ -1539,7 +1539,7 @@ struct Command {
     int requires_sudo;
     void (*handler)(const char* args);
 };
-#define COMMAND_COUNT 31
+#define COMMAND_COUNT 32
 extern struct Command command_table[COMMAND_COUNT];
 
 // Holds the text piped in from the previous pipeline stage (e.g. `ls | grep foo`).
@@ -2119,6 +2119,11 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                                     "<name or file>, pkg verify [name] checks installed files against their checksums.\n"
                                                                                     "pkg make <name> <version> <program> [description] packages a program you built.",
                                                                                     0, cmd_pkg },
+                                                                                { "update", "update kittix and its packages from the internet",
+                                                                                    "update - gets the newest package list, upgrades installed packages, and installs\n"
+                                                                                    "a newer kittix if there is one (signed and checked; it starts on the next restart).\n"
+                                                                                    "needs sudo. pkg update only says what is new.",
+                                                                                    0, cmd_update },
                                                                                 { "sync", "save files to kittix storage now",
                                                                                     "sync - saves every file, folder and user to kittix storage right away and says how\n"
                                                                                     "much was written. Saving also happens automatically; see mkkfs.",

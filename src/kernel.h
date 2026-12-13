@@ -94,6 +94,8 @@ void cmd_lsblk(const char* args);
 struct Pic { char name[64]; int part; uint32_t clus, size; };
 int  pics_find(struct Pic* out, int max);    // .jpg/.jpeg/.png in the top folder and /pictures of every fat partition
 int  pic_read(const struct Pic* p, uint8_t* buf, uint32_t max);   // the whole file: its size, or -1
+int  fat_find(int part, const char* path, struct Pic* f);   // "efi/limine/kittix.bin" on a fat partition
+int  fat_replace(int part, const char* path, const uint8_t* data, uint32_t len, const char** err);
 
 // --- persistent storage (kfs.c) ---
 int  kfs_mount(void);              // at boot: 1 = the tree and users came from disk
@@ -101,11 +103,12 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.0.4"
+#define KITTIX_VERSION "1.0.5"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command
 void cmd_pkg(const char* args);                 // pkg.c: the package manager
+void cmd_update(const char* args);              // pkg.c: refresh, upgrade packages and kittix
 struct pkg_row { char name[32], inst[32], avail[32], desc[96]; };   // inst / avail: "" = not installed / not in the repository
 int  pkg_rows(struct pkg_row* r, int max);      // installed and available packages, by name
 int  pkg_newer(const char* avail, const char* inst);   // avail is a newer version than inst

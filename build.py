@@ -238,6 +238,23 @@ run([ld, "-m", "elf_i386", "-z", "max-page-size=0x1000", "--gc-sections", "-T", 
      "-o", "kittix.bin", *objs, *ssl_objs])
 print("kernel built: kittix.bin")
 
+# --repo: kittix itself, for `update` (src/pkg.c, sys_update): repository/system/kittix-<version>.bin and
+# system.db, signed like repo.db. shortcut: the kernel is committed to git (~1 mb a release, older ones
+# deleted here but kept in history); move it to release assets if the repository gets too big
+if "--repo" in args:
+    import re
+    ver = re.search(r'KITTIX_VERSION "([^"]+)"', Path("src/kernel.h").read_text()).group(1)
+    kb = Path("kittix.bin").read_bytes()
+    sysdir = Path("repository/system"); sysdir.mkdir(exist_ok=True)
+    for old in sysdir.glob("kittix-*.bin"): old.unlink()
+    (sysdir / f"kittix-{ver}.bin").write_bytes(kb)
+    sdb = (f"KREPO 1\ngenerated={int(time.time())}\n\nname=kittix\nversion={ver}\ndesc=the kittix kernel\narch=i686\n"
+           f"depends=\nfile=system/kittix-{ver}.bin\nsize={len(kb)}\nsha256={hashlib.sha256(kb).hexdigest()}\n").encode()
+    sig = ecdsa_p256.sign(key, sdb)
+    assert ecdsa_p256.verify(bytes.fromhex(pub), sdb, sig)
+    Path("repository/system.db").write_bytes(sdb + b"\nsig=" + sig.hex().encode() + b"\n")
+    print(f"repository: kittix {ver} signed for update")
+
 # qemu's own multiboot loader (-kernel) refuses kernels that ask for a framebuffer, so give
 # it a copy with that header flag (bit 2) cleared. the iso and installtod use kittix.bin.
 img = bytearray(Path("kittix.bin").read_bytes())
