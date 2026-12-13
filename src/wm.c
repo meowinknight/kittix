@@ -15,6 +15,7 @@
 // drawn with the 8x16 bitmap font. the control center draws itself with pixels.
 #include "gfx.h"
 #include "jpeg.h"
+#include "js.h"
 #include "png.h"
 #include "input.h"
 #include "kernel.h"
@@ -2078,7 +2079,7 @@ static int cursor_shape(void) {
 // pages load in the background (net_fetch_* in net.c) and every buffer is carved out of the free ram
 // the bootloader reported, so page size is limited only by memory.
 // https goes through tls (src/tls.c, bearssl). searches use frogfind.com, a search page for old computers.
-// shortcut: no scripts
+// pages run their javascript (src/js.c): see "javascript" after the browser.
 enum { web_bar_h = 30, web_status_h = 20, web_sb_w = 14 };
 #define col_link 0x1A4FB0
 struct web_link { int a, b, h; };                     // text range [a, b) and the href's offset in web_hrefs
@@ -2089,7 +2090,7 @@ static struct web_link* web_links; static int web_links_max;
 static char* web_hrefs;  static int web_hrefs_cap;
 static int web_tlen, web_nlinks, web_hlen;
 static int web_nlines, web_lines_cols = -1;           // -1: rebuild the line index
-static int web_loading = 0;                           // fetching in the background: 1 a page, 2 an image
+static int web_loading = 0;                           // fetching in the background: 1 a page, 2 an image, 3 a script
 // images: a '\1' line in web_text, loaded one by one after the page, decoded into web_pool
 // shortcut: jpeg and png only; gif, webp and svg show their alt text
 enum { web_imgs_max = 512 };
@@ -2125,13 +2126,49 @@ static uint32_t web_cur_rgb;                          // 0: default black
 // shortcut: textareas are one line, the caret sits at the end of a field, no file uploads or reset
 enum { f_text, f_pass, f_area, f_check, f_radio, f_select, f_submit, f_button, f_hidden };
 enum { web_ctls_max = 256, web_forms_max = 64, web_fval_len = 200 };
-static struct { int a, b, type, form, name, val, nopt, opt0, sel, checked; } web_ctls[web_ctls_max];
+static struct { int a, b, type, form, name, val, nopt, opt0, sel, checked, src; } web_ctls[web_ctls_max];   // src: its tag in web_doc
 static int web_nctls, web_focus = -1;                 // web_focus: the control typed into, -1 = address bar
-static struct { int action, post; } web_forms[web_forms_max];
+static struct { int action, post, src; } web_forms[web_forms_max];
 static int web_nforms, web_form_cur = -1;
 static char web_fval[web_ctls_max][web_fval_len];
 static char web_body[1024];                           // a form post waiting to be sent
 static int web_body_on;
+
+// javascript state that rendering fills in (the rest is with the javascript code, after the browser)
+static int web_js_on, web_js_dirty, web_again, web_tag_at = -1;   // web_tag_at: the tag being rendered (its '<' in web_doc)
+enum { web_scr_max = 256, web_spans_max = 4096, web_el_max = 2048, web_timers_max = 128, web_log_cap = 16384, web_ls_cap = 32768 };
+struct web_js_tables {                                // carved from free ram with the other browser buffers
+    struct { int tag, a, b, end, src; } scr[web_scr_max];    // scripts not run yet, in page order: content [a, b)
+    struct { int tag, a, b; } spans[web_spans_max];          // elements with an id: their text [a, b), for clicks
+    struct { char nm[16]; int span; } ostk[256];             // tags open while rendering
+    char el_id[web_el_max][48];                              // element handles: the id that finds their element
+    JsVal el_obj[web_el_max];
+    struct { int id; uint32_t due, every; JsVal fn, arg; } timers[web_timers_max];
+    struct { uint32_t hash; int st, w, h; uint32_t* px; } img_keep[web_imgs_max];   // kept over a new render
+    struct { char name[48]; int type, checked, sel; char val[web_fval_len]; } ctl_keep[web_ctls_max];
+    char log[web_log_cap];                                   // console output, for about:console
+    char ls[web_ls_cap];                                     // localStorage: "key\0value\0" pairs
+    char scratch[64 * 1024];
+};
+static struct web_js_tables* wj;
+static int web_nscr, web_nspans, web_nostk, web_void_span = -1;
+static char* web_doc; static int web_doc_cap, web_doc_len;   // the page's html, as scripts changed it
+static uint8_t* web_jsmem; static uint32_t web_jsmem_size;
+void* memmove(void* d, const void* s, size_t n);
+static int web_flag(const char* a, int n, const char* name);
+static int web_has(const char* s, const char* x) {    // x somewhere in s
+    for (int l = (int)strlen(x); *s; s++) if (!memcmp(s, x, (uint32_t)l)) return 1;
+    return 0;
+}
+static void web_rerender(void);
+static void web_js_after(void);
+static void web_js_run(void);
+static void web_js_start(int len);
+static void web_js_timers(void);
+static void web_js_err(void);
+static void web_log(const char* s, int n);
+static void web_show_console(void);
+static const char* const web_void_tags[] = { "br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "param", "source", "track", "wbr", 0 };
 
 static int web_last(void) { return web_tlen ? web_text[web_tlen - 1] : '\n'; }
 static void web_raw(char c) {
@@ -2317,6 +2354,57 @@ static int web_is(const char* t, const char* const* list) {
 }
 
 // skips to just after "</name" ... ">" (case-insensitive)
+// pages with scripts: elements with an id get a span of text (what a click on them hits)
+static void web_el_open(const char* t, const char* a, int an) {
+    char id[4];
+    int sp = -1;
+    if (web_attr(a, an, "id", id, sizeof id) && web_nspans < web_spans_max) {
+        sp = web_nspans++;
+        wj->spans[sp].tag = web_tag_at; wj->spans[sp].a = wj->spans[sp].b = web_tlen;
+    }
+    if (web_is(t, web_void_tags) || web_is(t, (const char* const[]){ "textarea", "button", "select", 0 })) { web_void_span = sp; return; }
+    if (web_nostk < 256) {
+        int k = 0;
+        while (t[k] && k < 15) { wj->ostk[web_nostk].nm[k] = t[k]; k++; }
+        wj->ostk[web_nostk].nm[k] = 0;
+        wj->ostk[web_nostk++].span = sp;
+    }
+}
+static void web_el_void(void) { if (web_void_span >= 0) wj->spans[web_void_span].b = web_tlen; web_void_span = -1; }
+static void web_el_close(const char* t) {
+    for (int i = web_nostk - 1; i >= 0; i--) {
+        if (strcmp(wj->ostk[i].nm, t)) continue;
+        while (web_nostk > i) { int sp = wj->ostk[--web_nostk].span; if (sp >= 0) wj->spans[sp].b = web_tlen; }
+        return;
+    }
+}
+// hidden by its attributes: hidden, style="display: none" or "visibility: hidden"
+static int web_hidden(const char* a, int an) {
+    char v[160];
+    if (web_flag(a, an, "hidden")) return 1;
+    if (!web_attr(a, an, "style", v, sizeof v)) return 0;
+    int k = 0;
+    for (int i = 0; v[i]; i++) if (v[i] != ' ') v[k++] = (char)lc(v[i]);
+    v[k] = 0;
+    for (int i = 0; v[i]; i++) if (!memcmp(v + i, "display:none", 12) || !memcmp(v + i, "visibility:hidden", 17)) return 1;
+    return 0;
+}
+static int web_skip_to_end(const char* s, int n, int i, const char* name);
+// just past the close tag that ends the element whose start tag ended at i (same-name tags nest); i if none
+static int web_match_close(const char* s, int n, int i, const char* t) {
+    int tl = (int)strlen(t), depth = 1;
+    for (int j = i; j + tl + 2 < n; j++) {
+        if (s[j] != '<') continue;
+        int c = s[j + 1] == '/', k = 0;
+        while (k < tl && lc(s[j + 1 + c + k]) == t[k]) k++;
+        char after = s[j + 1 + c + tl];
+        if (k < tl || (after >= 'a' && after <= 'z') || (after >= 'A' && after <= 'Z') || (after >= '0' && after <= '9')) continue;
+        if (!c) depth++;
+        else if (--depth == 0) { while (j < n && s[j] != '>') j++; return j + 1; }
+    }
+    return i;
+}
+
 static int web_skip_to_end(const char* s, int n, int i, const char* name) {
     int nl = (int)strlen(name);
     for (; i + nl + 2 < n; i++) {
@@ -2357,6 +2445,7 @@ static int web_ctl_add(int type, const char* name, const char* val, int width) {
     web_ctls[k].type = type; web_ctls[k].form = web_form_cur; web_ctls[k].name = nm;
     web_ctls[k].val = k; web_ctls[k].nopt = web_ctls[k].sel = web_ctls[k].checked = 0;
     web_ctls[k].opt0 = -1;                            // a <button>'s label, or a select's options
+    web_ctls[k].src = web_tag_at;
     int i = 0;
     while (val[i] && i < web_fval_len - 1) { web_fval[k][i] = val[i]; i++; }
     web_fval[k][i] = 0;
@@ -2398,6 +2487,7 @@ static int web_form_tag(const char* t, int close, const char* s, int n, int as, 
         if (!web_attr(a, an, "method", ty, sizeof ty)) ty[0] = 0;
         web_forms[web_nforms].action = web_hstr(act);
         web_forms[web_nforms].post = lc(ty[0]) == 'p';
+        web_forms[web_nforms].src = web_tag_at;
         web_form_cur = web_nforms++;
         return i;
     }
@@ -2489,8 +2579,9 @@ static void web_html(const char* s, int n) {
                                              "main", "aside", "figure", "caption", "address", "li", "br", "hr", 0 };
     web_tlen = web_nlinks = web_hlen = web_nimgs = web_img_next = web_ncolr = web_nstk = 0;
     web_nctls = web_nforms = 0; web_form_cur = web_focus = -1;
+    web_nscr = web_nspans = web_nostk = 0;
     web_cur_sty = 0; web_cur_rgb = 0;
-    web_pool_used = 0;
+    if (!web_again) web_pool_used = 0;                // a script's change keeps the images already loaded
     web_title[0] = 0;
     int pre = 0, open_link = -1, plain = 1;
     for (int i = 0; i < n && i < 2048; i++) if (s[i] == '<') { plain = 0; break; }   // no tags at all: plain text
@@ -2498,6 +2589,7 @@ static void web_html(const char* s, int n) {
         char c = s[i];
         if (plain) { web_raw(c == '\t' ? ' ' : c); i++; continue; }
         if (c == '<') {
+            web_tag_at = i;
             if (i + 3 < n && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {   // comment
                 i += 4;
                 while (i + 2 < n && !(s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '>')) i++;
@@ -2519,7 +2611,26 @@ static void web_html(const char* s, int n) {
             int an = j - as;
             i = j + 1;
             if (!tn) { web_put('<'); i = as; continue; }  // a lone "<" in text
-            if (!close && (!strcmp(t, "script") || !strcmp(t, "style"))) { i = web_skip_to_end(s, n, i, t); continue; }
+            if (!close && (!strcmp(t, "script") || !strcmp(t, "xcript"))) {   // xcript: a script that already ran
+                int e = web_skip_to_end(s, n, i, "script"), b = e;
+                while (b > i && s[b - 1] != '<') b--;
+                char ty[40], src[256];
+                if (!web_attr(s + as, an, "type", ty, sizeof ty)) ty[0] = 0;
+                for (int k = 0; ty[k]; k++) ty[k] = (char)lc(ty[k]);
+                int js = !ty[0] || web_has(ty, "javascript") || !strcmp(ty, "module") || !strcmp(ty, "text/jscript");
+                if (t[0] == 's' && web_js_on && js && web_nscr < web_scr_max) {
+                    int k = web_nscr++;
+                    wj->scr[k].tag = web_tag_at; wj->scr[k].a = i; wj->scr[k].b = b > i ? b - 1 : i; wj->scr[k].end = e;
+                    wj->scr[k].src = web_attr(s + as, an, "src", src, sizeof src) && src[0] ? web_hstr(src) : -1;
+                }
+                i = e;
+                continue;
+            }
+            if (!close && (!strcmp(t, "style") || !strcmp(t, "xlimbo") || (web_js_on && !strcmp(t, "noscript")))) { i = web_skip_to_end(s, n, i, t); continue; }
+            if (!close && web_hidden(s + as, an)) {   // display: none
+                if (!web_is(t, web_void_tags)) i = web_match_close(s, n, i, t);
+                continue;
+            }
             if (!close && !strcmp(t, "title")) {
                 int e = web_skip_to_end(s, n, i, "title"), k = 0;
                 for (int m = i; m < e && s[m] != '<' && k < 31; m++) if (s[m] >= 32 && s[m] < 127) web_title[k++] = s[m];
@@ -2530,7 +2641,8 @@ static void web_html(const char* s, int n) {
             if (web_is(t, blank_tags)) web_nl(1);
             else if (web_is(t, line_tags)) web_nl(0);
             web_style_tag(t, close, s + as, an);
-            if (web_is(t, (const char* const[]){ "form", "input", "textarea", "button", "select", 0 })) { i = web_form_tag(t, close, s, n, as, an, i); continue; }
+            if (web_js_on) { if (close) web_el_close(t); else web_el_open(t, s + as, an); }
+            if (web_is(t, (const char* const[]){ "form", "input", "textarea", "button", "select", 0 })) { i = web_form_tag(t, close, s, n, as, an, i); web_el_void(); continue; }
             if (!strcmp(t, "pre")) pre = !close;
             if (!close && !strcmp(t, "li")) web_puts("* ");
             if (!close && !strcmp(t, "hr")) { web_puts("--------------------------------"); web_nl(0); }
@@ -2550,6 +2662,7 @@ static void web_html(const char* s, int n) {
                     web_raw('\1'); web_raw('\n');
                 } else if (alt[0]) { web_put('['); web_puts(alt); web_put(']'); }
             }
+            web_el_void();
             if (!strcmp(t, "a")) {
                 if (open_link >= 0) {                // close the previous link
                     web_links[open_link].b = web_tlen;
@@ -2588,6 +2701,7 @@ static void web_html(const char* s, int n) {
         i++;
     }
     if (open_link >= 0) { web_links[open_link].b = web_tlen; if (web_links[open_link].b > web_links[open_link].a) web_nlinks++; }
+    while (web_nostk) { int sp = wj->ostk[--web_nostk].span; if (sp >= 0) wj->spans[sp].b = web_tlen; }
     web_text[web_tlen] = 0;
     if (web_ncolr && web_colr[web_ncolr - 1].b == -1) web_colr[web_ncolr - 1].b = web_tlen;
     web_lines_cols = -1;
@@ -2663,6 +2777,12 @@ static void web_title_set(struct Win* w);
 static void web_init(struct Win* w) {
     if (!web_page) {                                  // first time: split the free ram between the buffers
         uint32_t b = ram_free_base, n = ram_free_size > 0x7FFF0000u ? 0x7FFF0000u : ram_free_size;
+        if (n >= 192u << 20) {                        // room for scripts: their memory, the page's html, their tables
+            web_jsmem_size = 48u << 20; web_jsmem = (uint8_t*)b; b += web_jsmem_size;
+            web_doc_cap = 8 << 20;      web_doc = (char*)b;      b += (uint32_t)web_doc_cap;
+            wj = (struct web_js_tables*)b;                      b += ((uint32_t)sizeof *wj + 15) & ~15u;
+            n -= b - ram_free_base;
+        }
         web_page_cap = (int)(n / 100 * 25);                         web_page = (char*)b;  b += (uint32_t)web_page_cap;
         web_text_max = (int)(n / 100 * 15);                         web_text = (char*)b;  b += (uint32_t)web_text_max;
         web_sty = (uint8_t*)b;                                                            b += (uint32_t)web_text_max;
@@ -2677,6 +2797,7 @@ static void web_init(struct Win* w) {
 }
 
 static void web_show_start(void) {
+    web_js_on = 0;
     web_html(web_start, (int)sizeof web_start - 1);
     web_cur[0] = 0; web_set_addr(""); web_scroll = 0;
     strcpy(web_status, "ready");
@@ -2689,6 +2810,10 @@ static void web_go(struct Win* w, const char* url, int push) {
     while (url[n] && n < 255) { u[n] = url[n]; n++; }
     u[n] = 0;
     if (!u[0]) return;
+    if (!strcmp(u, "about:console") && wj) {
+        if (push && web_cur[0] && web_hn < 16) strcpy(web_hist[web_hn++], web_cur);
+        web_show_console(); web_title_set(w); inv_all(); return;
+    }
     if (push && web_cur[0]) {
         if (web_hn == 16) { for (int i = 1; i < 16; i++) strcpy(web_hist[i - 1], web_hist[i]); web_hn--; }
         strcpy(web_hist[web_hn++], web_cur);
@@ -2726,17 +2851,19 @@ static void web_done(struct Win* w, int len, const char* err) {
     strcpy(web_cur, u);
     web_set_addr(u);
     web_sel = 1;                                      // typing replaces the address: the bar is the only text field
+    web_js_on = 0;                                    // the last page's scripts stop
     if (len < 0) {
         static char msg[200];
         strcpy(msg, "<title>error</title><h2>could not load the page</h2><p>"); web_cat(msg, err); web_cat(msg, "</p>");
         web_html(msg, (int)strlen(msg));
         n = 0; web_status[0] = '\0'; sb_str(web_status, &n, "failed: "); sb_str(web_status, &n, err);
     } else {
-        web_html(web_page, len);
         n = 0; web_status[0] = '\0';
         if (err[0]) { sb_str(web_status, &n, err); sb_str(web_status, &n, ", "); }
         sb_num(web_status, &n, (uint32_t)len); sb_str(web_status, &n, " bytes");
         if (len >= web_page_cap - 1) sb_str(web_status, &n, " (page cut short: out of memory)");
+        web_scroll = 0;
+        web_js_start(len);                            // renders it, then runs its scripts
     }
     web_scroll = 0;
     if (w) web_title_set(w);
@@ -2748,6 +2875,7 @@ static void web_poll(void) {
     int len; const char* err; uint32_t got;
     struct Win* w = (struct Win*)0;
     for (int i = 0; i < win_max; i++) if (wins[i].used && wins[i].type == win_web) w = &wins[i];
+    if (web_js_on) web_js_timers();
     if (!web_loading) {
         if (web_pending[0]) {                         // a page was asked for while an image loaded
             strcpy(web_fetch_url, web_pending); web_pending[0] = 0;
@@ -2756,6 +2884,7 @@ static void web_poll(void) {
             web_last_got = 0; web_last_shown = pit_ticks;
             return;
         }
+        while (web_img_next < web_nimgs && web_imgs[web_img_next].state) web_img_next++;   // loaded before a script's change
         if (!w || web_img_next >= web_nimgs) return;
         web_resolve(web_hrefs + web_imgs[web_img_next].src, web_img_url);
         if (!web_img_url[0]) {                        // a kind of address we can't load
@@ -2776,6 +2905,14 @@ static void web_poll(void) {
     int kind = web_loading;
     web_loading = 0;
     if (kind == 1) { web_done(w, len, err); return; }
+    if (kind == 3) {                                  // a page's <script src>
+        if (!web_js_on) return;
+        JsVal r;
+        if (len <= 0) { char m[200]; int n = 0; m[0] = 0; sb_str(m, &n, "couldn't load script: "); sb_str(m, &n, err); web_log(m, n); }
+        else if (js_eval(web_page, len, &r)) web_js_err();
+        web_js_run();
+        return;
+    }
     if (web_img_next < web_nimgs) {                   // not cancelled by a new page
         web_img_done(web_img_next++, len);
         int n = 0; web_status[0] = '\0';
@@ -2886,7 +3023,7 @@ static void draw_web(struct Win* w) {
     int fit = (aw - 12) / 8, from = web_alen > fit ? web_alen - fit : 0;
     if (web_sel && web_alen) gfx_fill(ax + 4, oy + 7, (web_alen - from) * 8, 16, col_sel);
     gfx_text_mono(ax + 4, oy + 7, web_addr + from, web_sel ? col_white : col_black, gfx_none);
-    if (web_focus < 0 && ((pit_ticks / 50) & 1) == 0) gfx_fill(ax + 4 + (web_alen - from) * 8, oy + 7, 2, 16, col_black);
+    if (web_focus == -1 && ((pit_ticks / 50) & 1) == 0) gfx_fill(ax + 4 + (web_alen - from) * 8, oy + 7, 2, 16, col_black);
 
     // the page
     int py = oy + web_bar_h, ph = ch - web_bar_h - web_status_h;
@@ -3035,6 +3172,1339 @@ static void web_submit(struct Win* w, int f, int btn) {
     web_go(w, to, 1);
 }
 
+// ---------------------------------------------------------------- javascript
+// pages run their scripts (src/js.c). the page's html stays in web_doc: scripts find, read and change
+// elements there, and every change renders the page again from web_doc, keeping the scroll position,
+// what was typed into forms and the images already loaded. an element a script holds on to is found
+// again by its id: one without an id gets id="__jsN". elements made with createElement wait in an
+// <xlimbo> at the end of web_doc, which is never shown. events reach handlers through a few lines of
+// javascript (web_prelude), which also fills in what pages expect (navigator, Promise, localStorage).
+// shortcut: no layout engine behind the dom: sizes and positions read as 0, css only changes colour,
+//           display and bold / italic, there is no canvas, and scripts can't fetch (fetch rejects).
+enum { el_doc = 1, el_el, el_style, el_cls, el_loc };
+static int web_js_loaded, web_js_wpos = -1, web_js_ids, web_nel, web_render_gen;
+static char web_js_nav[256];                          // an address a script asked for: opened when it returns
+static JsVal web_docv, web_locv;
+static int web_log_len, web_ls_len;
+
+static struct Win* web_win(void) {
+    for (int i = 0; i < win_max; i++) if (wins[i].used && wins[i].type == win_web) return &wins[i];
+    return (struct Win*)0;
+}
+
+// ---- the console: what scripts log, and their errors (about:console shows it)
+static void web_log(const char* s, int n) {
+    if (!wj) return;
+    if (n > web_log_cap / 2) n = web_log_cap / 2;
+    if (web_log_len + n + 1 > web_log_cap) {          // full: drop the older half
+        int keep = web_log_len / 2;
+        memmove(wj->log, wj->log + web_log_len - keep, (uint32_t)keep);
+        web_log_len = keep;
+    }
+    memcpy(wj->log + web_log_len, s, (uint32_t)n);
+    web_log_len += n;
+    wj->log[web_log_len++] = '\n';
+}
+void js_host_log(const char* s, int n) { web_log(s, n); }
+static void web_js_err(void) {
+    const char* m = js_errmsg();
+    char b[200]; int n = 0; b[0] = 0;
+    sb_str(b, &n, "error: "); sb_str(b, &n, m);
+    web_log(b, n);
+    n = 0; web_status[0] = 0;
+    sb_str(web_status, &n, "script error: "); sb_str(web_status, &n, m);
+    web_status[sizeof web_status - 1] = 0;
+}
+
+// milliseconds since 1970: the cmos clock once, then the timer
+long long js_host_now_ms(void) {
+    static long long base; static uint32_t base_ticks;
+    if (!base) {
+        for (int spin = 0; (cmos_read(0x0A) & 0x80) && spin < 20000; spin++) { }
+        int bin = cmos_read(0x0B) & 4;
+        int v[6] = { cmos_read(0x09), cmos_read(0x08), cmos_read(0x07), cmos_read(0x04) & 0x7F, cmos_read(0x02), cmos_read(0x00) };
+        if (!bin) for (int i = 0; i < 6; i++) v[i] = bcd2bin(v[i]);
+        int y = 2000 + v[0], m = v[1] < 1 || v[1] > 12 ? 1 : v[1];   // ints: no 64-bit division in the kernel
+        y -= m <= 2;                                  // days from civil (h. hinnant), 1970-01-01 = 0
+        int era = y / 400, yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + v[2] - 1;
+        int days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+        base = (((long long)days * 24 + v[3]) * 60 + v[4]) * 60000 + v[5] * 1000LL;
+        base_ticks = pit_ticks;
+    }
+    return base + (long long)(pit_ticks - base_ticks) * (1000 / PIT_HZ);
+}
+
+// ---- web_doc: tags, attributes and elements
+static int d_alnum(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'; }
+static int doc_name(int p, char* t) {                 // the tag at p ('<'): its name, lowercase; returns where its attributes start
+    int j = p + 1, k = 0;
+    if (j < web_doc_len && web_doc[j] == '/') j++;
+    while (j < web_doc_len && d_alnum(web_doc[j])) { if (k < 15) t[k++] = (char)lc(web_doc[j]); j++; }
+    t[k] = 0;
+    return j;
+}
+static int doc_tag_end(int p) {                       // just past the tag's '>'
+    char q = 0; int j = p + 1;
+    while (j < web_doc_len && (q || web_doc[j] != '>')) { if (web_doc[j] == '"' || web_doc[j] == '\'') q = q == web_doc[j] ? 0 : (q ? q : web_doc[j]); j++; }
+    return j < web_doc_len ? j + 1 : web_doc_len;
+}
+// the attribute `name` of the tag at p: [*as, *ae) the whole attribute, [*vs, *ve) its value. 0 = none
+static int doc_attr_at(int p, const char* name, int* as, int* ae, int* vs, int* ve) {
+    char t[16];
+    int i = doc_name(p, t), e = doc_tag_end(p) - 1, nl = (int)strlen(name);
+    while (i < e) {
+        while (i < e && (web_doc[i] == ' ' || web_doc[i] == '\t' || web_doc[i] == '\n' || web_doc[i] == '\r' || web_doc[i] == '/')) i++;
+        int s0 = i;
+        while (i < e && web_doc[i] != '=' && web_doc[i] != ' ' && web_doc[i] != '>' && web_doc[i] != '\t' && web_doc[i] != '\n' && web_doc[i] != '/') i++;
+        int ne = i, v0 = i, v1 = i;
+        while (i < e && (web_doc[i] == ' ' || web_doc[i] == '\n')) i++;
+        if (i < e && web_doc[i] == '=') {
+            i++;
+            while (i < e && (web_doc[i] == ' ' || web_doc[i] == '\n')) i++;
+            char q = web_doc[i] == '"' || web_doc[i] == '\'' ? web_doc[i++] : 0;
+            v0 = i;
+            while (i < e && (q ? web_doc[i] != q : (web_doc[i] != ' ' && web_doc[i] != '\t' && web_doc[i] != '\n'))) i++;
+            v1 = i;
+            if (q && i < e) i++;
+        } else i = ne;
+        if (ne == s0) { i++; continue; }
+        int k = 0;
+        while (k < nl && s0 + k < ne && lc(web_doc[s0 + k]) == name[k]) k++;
+        if (k == nl && ne - s0 == nl) { *as = s0; *ae = i; *vs = v0; *ve = v1; return 1; }
+    }
+    return 0;
+}
+// the attribute's value, its &entities decoded (utf-8 kept). 0 = no such attribute
+static int doc_attr(int p, const char* name, char* out, int max) {
+    int as, ae, vs, ve, o = 0;
+    if (!doc_attr_at(p, name, &as, &ae, &vs, &ve)) return 0;
+    for (int j = vs; j < ve && o < max - 4; ) {
+        int used, cp = web_doc[j] == '&' ? web_entity(web_doc + j, ve - j, &used) : -1;
+        if (cp >= 0) {
+            if (cp < 0x80) out[o++] = (char)cp;
+            else if (cp < 0x800) { out[o++] = (char)(0xC0 | cp >> 6); out[o++] = (char)(0x80 | (cp & 63)); }
+            else { out[o++] = (char)(0xE0 | cp >> 12); out[o++] = (char)(0x80 | ((cp >> 6) & 63)); out[o++] = (char)(0x80 | (cp & 63)); }
+            j += used;
+        } else out[o++] = web_doc[j++];
+    }
+    out[o] = 0;
+    return 1;
+}
+// replaces [a, b) of web_doc with s (s may be 0: just makes room). 0 = no room
+static int doc_splice(int a, int b, const char* s, int n) {
+    if (web_doc_len - (b - a) + n > web_doc_cap - 1) { js_throw("the page grew too big"); return 0; }
+    memmove(web_doc + a + n, web_doc + b, (uint32_t)(web_doc_len - b));
+    if (s) memcpy(web_doc + a, s, (uint32_t)n);
+    web_doc_len += n - (b - a);
+    web_doc[web_doc_len] = 0;
+    web_js_dirty = 1;
+    if (web_js_wpos >= b) web_js_wpos += n - (b - a);   // document.write's place moves with the text before it
+    else if (web_js_wpos > a) web_js_wpos = a + n;
+    return 1;
+}
+static void doc_set_attr(int p, const char* name, const char* v) {   // v = 0: removes the attribute
+    int as, ae, vs, ve;
+    char* b = wj->scratch;
+    int n = 0, cap = (int)sizeof wj->scratch - 8;
+    if (v) {
+        char q = '"';
+        for (const char* c = v; *c; c++) if (*c == '"') q = '\'';
+        b[n++] = ' ';
+        for (const char* c = name; *c && n < 64; c++) b[n++] = *c;
+        b[n++] = '='; b[n++] = q;
+        for (const char* c = v; *c && n < cap; c++) b[n++] = *c == q ? '`' : *c;   // shortcut: a value with both quote kinds loses one
+        b[n++] = q;
+    }
+    if (doc_attr_at(p, name, &as, &ae, &vs, &ve)) { doc_splice(as - 1, ae, b, n); return; }
+    if (!v) return;
+    int e = doc_tag_end(p) - 1;
+    if (e > p && web_doc[e - 1] == '/') e--;
+    doc_splice(e, e, b, n);
+}
+
+static int doc_next(int i) {                          // the next tag (start or end) at or after i: its '<', or -1
+    for (; i + 2 < web_doc_len; i++) {
+        if (web_doc[i] != '<') continue;
+        char c = web_doc[i + 1];
+        if (c == '!' && web_doc[i + 2] == '-') {      // a comment
+            i += 3;
+            while (i + 2 < web_doc_len && !(web_doc[i] == '-' && web_doc[i + 1] == '-' && web_doc[i + 2] == '>')) i++;
+            continue;
+        }
+        if ((lc(c) >= 'a' && lc(c) <= 'z') || (c == '/' && lc(web_doc[i + 2]) >= 'a' && lc(web_doc[i + 2]) <= 'z')) return i;
+    }
+    return -1;
+}
+static int doc_raw(const char* t) { return web_is(t, (const char* const[]){ "script", "xcript", "style", "textarea", "title", "noscript", 0 }); }
+// where scanning goes on after the start tag at p: past the text of a script, style, ... (and xlimbo, if asked)
+static int doc_skip(int p, const char* t, int skip_limbo) {
+    int e = doc_tag_end(p);
+    if (doc_raw(t) || (skip_limbo && !strcmp(t, "xlimbo"))) return web_skip_to_end(web_doc, web_doc_len, e, t[0] == 'x' && t[1] == 'c' ? "script" : t);
+    return e;
+}
+static int doc_implicit(const char* t) { return web_is(t, (const char* const[]){ "p", "li", "td", "th", "tr", "option", "dt", "dd", 0 }); }
+static int doc_limbo(void) {                          // where the limbo starts (or the end)
+    for (int i = web_doc_len - 8; i >= 0; i--) if (web_doc[i] == '<' && !memcmp(web_doc + i + 1, "xlimbo", 6)) return i;
+    return web_doc_len;
+}
+// the end of the content of the element at p: its "</name" (or the sibling that ends an unclosed <li>).
+// -1: a void element, or one never closed
+static int doc_close(int p) {
+    char t[16], u[16];
+    doc_name(p, t);
+    if (web_is(t, web_void_tags)) return -1;
+    int i = doc_tag_end(p), depth = 1, imp = doc_implicit(t);
+    if (doc_raw(t) || !strcmp(t, "xlimbo")) {
+        int e = web_skip_to_end(web_doc, web_doc_len, i, t[0] == 'x' && t[1] == 'c' ? "script" : t);
+        if (e >= web_doc_len && (e <= 0 || web_doc[e - 1] != '>')) return -1;
+        while (e > i && web_doc[e - 1] != '<') e--;
+        return e - 1;
+    }
+    while ((i = doc_next(i)) >= 0) {
+        int close = web_doc[i + 1] == '/';
+        doc_name(i, u);
+        if (!strcmp(u, t)) {
+            if (close) { if (--depth == 0) return i; }
+            else if (imp && depth == 1) return i;     // <li>a<li>b: the second ends the first
+            else depth++;
+        } else if (close && imp && depth == 1 && !web_is(u, (const char* const[]){ "b", "i", "a", "span", "em", "strong", "font", "u", 0 })) return i;   // </ul> ends an open <li>
+        i = close ? doc_tag_end(i) : doc_skip(i, u, 0);
+    }
+    if (!strcmp(t, "body") || !strcmp(t, "html")) return doc_limbo();
+    return -1;
+}
+static int doc_content(int p, int* a) { int c = doc_close(p); *a = doc_tag_end(p); return c < 0 ? *a : c; }   // [*a, return)
+static int doc_outer(int p) {                         // just past the element at p
+    int c = doc_close(p);
+    if (c < 0) return doc_tag_end(p);
+    if (web_doc[c + 1] != '/') return c;              // ended by a sibling (or the limbo, for an unclosed <body>)
+    return doc_tag_end(c);
+}
+
+// all elements around position p, outermost first: their '<'. returns how many
+static int doc_ancestors(int p, int* out, int max) {
+    int n = 0;
+    char t[16], u[16];
+    for (int i = doc_next(0); i >= 0 && i < p; ) {
+        int close = web_doc[i + 1] == '/';
+        doc_name(i, t);
+        if (close) {
+            for (int k = n - 1; k >= 0; k--) { doc_name(out[k], u); if (!strcmp(u, t)) { n = k; break; } }
+            i = doc_next(doc_tag_end(i));
+            continue;
+        }
+        int e = doc_skip(i, t, 0);
+        if (e > p) { if (n < max) out[n++] = i; break; }   // inside this one's raw text
+        if (!web_is(t, web_void_tags)) {
+            if (doc_implicit(t) && n) { doc_name(out[n - 1], u); if (!strcmp(u, t)) n--; }
+            if (n < max) out[n++] = i;
+        }
+        i = doc_next(e);
+    }
+    return n;
+}
+
+static int doc_find_id(const char* id, int skip_limbo) {   // the element with this id: its '<', or -1
+    char t[16], v[64];
+    for (int i = doc_next(0); i >= 0; ) {
+        if (web_doc[i + 1] == '/') { i = doc_next(doc_tag_end(i)); continue; }
+        doc_name(i, t);
+        if (doc_attr(i, "id", v, sizeof v) && !strcmp(v, id)) return i;
+        i = doc_next(doc_skip(i, t, skip_limbo));
+    }
+    return -1;
+}
+static int doc_find_tag(const char* name) {
+    char t[16];
+    for (int i = doc_next(0); i >= 0; i = doc_next(i + 1)) if (web_doc[i + 1] != '/') { doc_name(i, t); if (!strcmp(t, name)) return i; }
+    return -1;
+}
+
+// ---- element handles
+static JsVal el_val(int p) {                          // the handle of the element at p (it gets an id if it has none)
+    char id[48];
+    if (p < 0) return js_null();
+    if (!doc_attr(p, "id", id, sizeof id) || !id[0]) {
+        int n = 0; id[0] = 0;
+        sb_str(id, &n, "__js"); sb_num(id, &n, (uint32_t)web_js_ids++);
+        doc_set_attr(p, "id", id);
+    }
+    for (int k = 0; k < web_nel; k++) if (!strcmp(wj->el_id[k], id)) return wj->el_obj[k];
+    if (web_nel >= web_el_max) { js_throw("too many elements"); return js_null(); }
+    strcpy(wj->el_id[web_nel], id);
+    wj->el_obj[web_nel] = js_host(el_el, web_nel);
+    return wj->el_obj[web_nel++];
+}
+static int el_pos(JsVal v) {                          // a handle's element in web_doc: its '<' (-1: none)
+    int h = js_host_id(v, el_el);
+    if (h < 0) h = js_host_id(v, el_style);
+    if (h < 0) h = js_host_id(v, el_cls);
+    return h < 0 ? -1 : doc_find_id(wj->el_id[h], 0);
+}
+static int doc_body(void) {                           // <body>, made if the page has none
+    int p = doc_find_tag("body");
+    if (p >= 0) return p;
+    int at = 0;
+    for (int i = doc_next(0); i >= 0; i = doc_next(i + 1)) {
+        char t[16]; doc_name(i, t);
+        if (!strcmp(t, "head") && web_doc[i + 1] == '/') { at = doc_tag_end(i); break; }
+    }
+    doc_splice(at, at, "<body>", 6);
+    return at;
+}
+static void doc_ensure_limbo(void) {
+    if (doc_limbo() >= web_doc_len) doc_splice(web_doc_len, web_doc_len, "<xlimbo></xlimbo>", 17);
+}
+
+// element text: tags dropped, entities decoded, scripts left out. into scratch (cut to fit)
+static JsVal doc_text(int a, int b) {
+    char* o = wj->scratch;
+    int n = 0, cap = (int)sizeof wj->scratch - 4;
+    char t[16];
+    for (int i = a; i < b && n < cap; ) {
+        char c = web_doc[i];
+        if (c == '<') {
+            int e = doc_tag_end(i);
+            if (web_doc[i + 1] != '/') { doc_name(i, t); if (!strcmp(t, "script") || !strcmp(t, "xcript") || !strcmp(t, "style")) e = doc_skip(i, t, 0); }
+            i = e;
+            continue;
+        }
+        if (c == '&') { int used, cp = web_entity(web_doc + i, b - i, &used); if (cp >= 0) { if (cp == 0xA0) cp = ' '; if (cp < 0x80) o[n++] = (char)cp; else if (cp < 0x800) { o[n++] = (char)(0xC0 | cp >> 6); o[n++] = (char)(0x80 | (cp & 63)); } else { o[n++] = (char)(0xE0 | cp >> 12); o[n++] = (char)(0x80 | ((cp >> 6) & 63)); o[n++] = (char)(0x80 | (cp & 63)); } i += used; continue; } }
+        o[n++] = c; i++;
+    }
+    return js_str(o, n);
+}
+static int doc_put_text(int a, int b, const char* s, int n) {   // replaces [a, b) with s as text (escaped)
+    int m = 0;
+    for (int i = 0; i < n; i++) m += s[i] == '<' || s[i] == '>' ? 4 : s[i] == '&' ? 5 : 1;
+    if (!doc_splice(a, b, 0, m)) return 0;
+    char* o = web_doc + a;
+    for (int i = 0; i < n; i++) {
+        if (s[i] == '<') { memcpy(o, "&lt;", 4); o += 4; }
+        else if (s[i] == '>') { memcpy(o, "&gt;", 4); o += 4; }
+        else if (s[i] == '&') { memcpy(o, "&amp;", 5); o += 5; }
+        else *o++ = s[i];
+    }
+    return 1;
+}
+static JsVal doc_slice(int a, int b) { return js_str(web_doc + a, b - a); }
+
+// moves the element at p to `to` (p's own text is taken out first). returns where it went
+static int doc_move(int p, int to) {
+    int e = doc_outer(p), n = e - p;
+    if (to > p && to < e) return p;                   // into itself
+    JsVal copy = js_str(web_doc + p, n);              // the text, kept in script memory while it moves
+    int len; const char* c = js_chars(copy, &len);
+    doc_splice(p, e, 0, 0);
+    if (to >= e) to -= n;
+    doc_splice(to, to, c, len);
+    return to;
+}
+static int doc_limbo_end(void) { doc_ensure_limbo(); int l = doc_limbo(); return doc_close(l) < 0 ? web_doc_len : doc_close(l); }
+
+// ---- selectors: tag, #id, .class, [attr], [attr=value], combined, with spaces between (descendants) and
+// commas. shortcut: '>' counts as a space and :pseudo-classes are ignored
+static int sel_one(int p, const char* s, int n) {
+    char t[16], v[256], w[64];
+    doc_name(p, t);
+    int i = 0;
+    if (i < n && (d_alnum(s[i]) || s[i] == '*')) {
+        int k = 0;
+        while (i < n && (d_alnum(s[i]) || s[i] == '*')) { if (k < 15) w[k++] = (char)lc(s[i]); i++; }
+        w[k] = 0;
+        if (strcmp(w, "*") && strcmp(w, t)) return 0;
+    }
+    while (i < n) {
+        char k = s[i++];
+        int j = i, wl = 0;
+        if (k == '[') {
+            char an[32], av[64]; int al = 0, hv = 0; av[0] = 0;
+            while (i < n && s[i] != '=' && s[i] != ']' && s[i] != '~' && s[i] != '^' && s[i] != '$' && s[i] != '*') { if (al < 31) an[al++] = (char)lc(s[i]); i++; }
+            an[al] = 0;
+            char op = i < n && s[i] != '=' && s[i] != ']' ? s[i++] : '=';
+            if (i < n && s[i] == '=') {
+                i++; hv = 1;
+                char q = i < n && (s[i] == '"' || s[i] == '\'') ? s[i++] : 0;
+                int vl = 0;
+                while (i < n && (q ? s[i] != q : s[i] != ']')) { if (vl < 63) av[vl++] = s[i]; i++; }
+                av[vl] = 0;
+                if (q) i++;
+            }
+            while (i < n && s[i] != ']') i++;
+            i++;
+            if (!doc_attr(p, an, v, sizeof v)) return 0;
+            if (hv) {
+                int vl = (int)strlen(v), avl = (int)strlen(av);
+                if (op == '=' && strcmp(v, av)) return 0;
+                if (op == '^' && memcmp(v, av, (uint32_t)avl)) return 0;
+                if (op == '$' && (vl < avl || strcmp(v + vl - avl, av))) return 0;
+                if ((op == '*' || op == '~') && !web_has(v, av)) return 0;
+            }
+            continue;
+        }
+        while (i < n && d_alnum(s[i])) { if (wl < 63) w[wl++] = s[i]; i++; }
+        w[wl] = 0;
+        if (k == '#') { if (!doc_attr(p, "id", v, sizeof v) || strcmp(v, w)) return 0; }
+        else if (k == '.') {
+            if (!doc_attr(p, "class", v, sizeof v)) return 0;
+            int ok = 0;
+            for (char* c = v; *c && !ok; ) {
+                while (*c == ' ') c++;
+                int l = 0; while (c[l] && c[l] != ' ') l++;
+                ok = l == wl && !memcmp(c, w, (uint32_t)l);
+                c += l;
+            }
+            if (!ok) return 0;
+        } else if (k == ':') {                        // a pseudo-class: skip it and any (...)
+            if (i < n && s[i] == '(') { int d = 0; while (i < n) { if (s[i] == '(') d++; if (s[i] == ')' && !--d) { i++; break; } i++; } }
+            (void)j;
+        } else return 0;
+    }
+    return 1;
+}
+static int sel_match(int p, const int* anc, int na, const char* s, int n) {   // one selector (no commas)
+    int ps[16], pl[16], np = 0;
+    for (int i = 0; i < n; ) {
+        while (i < n && (s[i] == ' ' || s[i] == '>' || s[i] == '+' || s[i] == '~')) i++;
+        if (i >= n) break;
+        int st = i, br = 0;
+        while (i < n && (br || (s[i] != ' ' && s[i] != '>' && s[i] != '+' && s[i] != '~'))) { if (s[i] == '[') br = 1; if (s[i] == ']') br = 0; i++; }
+        if (np < 16) { ps[np] = st; pl[np++] = i - st; }
+    }
+    if (!np || !sel_one(p, s + ps[np - 1], pl[np - 1])) return 0;
+    int k = np - 2;
+    for (int j = na - 1; j >= 0 && k >= 0; j--) if (sel_one(anc[j], s + ps[k], pl[k])) k--;
+    return k < 0;
+}
+static int sel_any(int p, const int* anc, int na, const char* s) {   // comma-separated selectors
+    for (int i = 0; s[i]; ) {
+        int st = i, br = 0;
+        while (s[i] && (br || s[i] != ',')) { if (s[i] == '[') br = 1; if (s[i] == ']') br = 0; i++; }
+        if (sel_match(p, anc, na, s + st, i - st)) return 1;
+        if (s[i]) i++;
+    }
+    return 0;
+}
+static JsVal web_hv[1024];                            // handles being made for a list of elements
+// elements in [from, to) matching sel: handles in an array (first only: the handle, or null)
+static JsVal doc_query(const char* sel, int from, int to, int first) {
+    static int found[1024];
+    int nf = 0, anc[96], na = 0;
+    char t[16], u[16];
+    for (int i = doc_next(from); i >= 0 && i < to && nf < 1024; ) {
+        int close = web_doc[i + 1] == '/';
+        doc_name(i, t);
+        if (close) {
+            for (int k = na - 1; k >= 0; k--) { doc_name(anc[k], u); if (!strcmp(u, t)) { na = k; break; } }
+            i = doc_next(doc_tag_end(i));
+            continue;
+        }
+        if (doc_implicit(t) && na) { doc_name(anc[na - 1], u); if (!strcmp(u, t)) na--; }
+        if (sel_any(i, anc, na, sel)) { found[nf++] = i; if (first) break; }
+        if (!web_is(t, web_void_tags) && !doc_raw(t) && na < 96) anc[na++] = i;
+        i = doc_next(doc_skip(i, t, 1));
+    }
+    if (first) return nf ? el_val(found[0]) : js_null();
+    for (int k = nf - 1; k >= 0; k--) web_hv[k] = el_val(found[k]);   // last first: a new id only moves what comes after it
+    JsVal* hv = web_hv;
+    JsVal arr = js_arr();
+    for (int k = 0; k < nf; k++) js_push(arr, hv[k]);
+    return arr;
+}
+static JsVal el_children(int p, int which) {          // 0 all (an array), 1 first, 2 last
+    int a, c = doc_content(p, &a), last = -1, firstp = -1;
+    JsVal arr = js_arr();
+    static int kids[1024];
+    int nk = 0;
+    char t[16];
+    for (int i = doc_next(a); i >= 0 && i < c; ) {
+        if (web_doc[i + 1] == '/') { i = doc_next(doc_tag_end(i)); continue; }
+        doc_name(i, t);
+        if (!strcmp(t, "xlimbo")) break;
+        if (firstp < 0) firstp = i;
+        last = i;
+        if (nk < 1024) kids[nk++] = i;
+        int e = doc_outer(i);
+        i = doc_next(e > i ? e : i + 1);
+    }
+    if (which == 1) return el_val(firstp);
+    if (which == 2) return el_val(last);
+    for (int k = nk - 1; k >= 0; k--) web_hv[k] = el_val(kids[k]);
+    for (int k = 0; k < nk; k++) js_push(arr, web_hv[k]);
+    return arr;
+}
+static int el_parent(int p) { static int anc[96]; int n = doc_ancestors(p, anc, 96); return n ? anc[n - 1] : -1; }
+static JsVal el_sibling(int p, int dir) {
+    int par = el_parent(p);
+    if (par < 0) return js_null();
+    JsVal kids = el_children(par, 0), me = el_val(p);
+    for (int i = 0; ; i++) {
+        char k[12]; int n = 0; k[0] = 0; sb_num(k, &n, (uint32_t)i);
+        JsVal c = js_get(kids, k);
+        if (!js_is_obj(c)) return js_null();
+        if (js_same(c, me)) { n = 0; k[0] = 0; if (i + dir < 0) return js_null(); sb_num(k, &n, (uint32_t)(i + dir)); c = js_get(kids, k); return js_is_obj(c) ? c : js_null(); }
+    }
+}
+
+// ---- form controls behind elements
+static int web_ctl_of(int p) { for (int k = 0; k < web_nctls; k++) if (web_ctls[k].src == p) return k; return -1; }
+
+// ---- timers
+static int web_timer_id;
+static JsVal w_timer(JsVal* a, int n, int every) {
+    int ms = n > 1 ? (int)js_toint(a[1]) : 0, slot = -1;
+    for (int i = 0; i < web_timers_max && slot < 0; i++) if (!wj->timers[i].id) slot = i;
+    if (slot < 0) { js_throw("too many timers"); return js_undef(); }
+    uint32_t t = (uint32_t)(ms < 0 ? 0 : ms) * PIT_HZ / 1000;
+    if (!t) t = 1;
+    wj->timers[slot].id = ++web_timer_id; wj->timers[slot].due = pit_ticks + t; wj->timers[slot].every = every ? t : 0;
+    wj->timers[slot].fn = n ? a[0] : js_undef(); wj->timers[slot].arg = n > 2 ? a[2] : js_undef();
+    return js_int(web_timer_id);
+}
+static JsVal w_settimeout(JsVal th, JsVal* a, int n) { (void)th; return w_timer(a, n, 0); }
+static JsVal w_setinterval(JsVal th, JsVal* a, int n) { (void)th; return w_timer(a, n, 1); }
+static JsVal w_cleartimer(JsVal th, JsVal* a, int n) {
+    (void)th;
+    int id = n ? (int)js_toint(a[0]) : 0;
+    for (int i = 0; i < web_timers_max; i++) if (id && wj->timers[i].id == id) wj->timers[i].id = 0;
+    return js_undef();
+}
+static JsVal w_raf(JsVal th, JsVal* a, int n) { (void)th; JsVal b[3] = { n ? a[0] : js_undef(), js_int(16), js_int((long long)(pit_ticks * (1000 / PIT_HZ))) }; return w_timer(b, 3, 0); }
+static void web_js_timers(void) {
+    int ran = 0;
+    if (!js_alive()) { web_js_on = 0; return; }
+    for (int i = 0; i < web_timers_max && web_js_on; i++) {
+        if (!wj->timers[i].id || (int32_t)(pit_ticks - wj->timers[i].due) < 0) continue;
+        JsVal f = wj->timers[i].fn, arg = wj->timers[i].arg;
+        if (wj->timers[i].every) wj->timers[i].due = pit_ticks + wj->timers[i].every;
+        else wj->timers[i].id = 0;
+        int err = 0;
+        if (js_is_fn(f)) js_call_fn(f, js_undef(), &arg, 1, &err);
+        else { int l; const char* c = js_chars(f, &l); JsVal r; err = js_eval(c, l, &r); }
+        if (err) web_js_err();
+        ran = 1;
+    }
+    if (ran) web_js_after();
+}
+
+// ---- window
+static JsVal w_alert(JsVal th, JsVal* a, int n) {
+    (void)th;
+    char m[64];
+    js_cstr(n ? a[0] : js_str("", 0), m, sizeof m);
+    notify(m);
+    int l; const char* c = js_chars(n ? a[0] : js_str("", 0), &l);
+    web_log(c, l);
+    return js_undef();
+}
+static JsVal w_confirm(JsVal th, JsVal* a, int n) { w_alert(th, a, n); return js_bool(1); }   // shortcut: confirm says yes, prompt gives its default
+static JsVal w_prompt(JsVal th, JsVal* a, int n) { w_alert(th, a, n); return n > 1 ? a[1] : js_str("", 0); }
+static JsVal w_back(JsVal th, JsVal* a, int n) { (void)th; (void)a; (void)n; if (web_hn) strcpy(web_js_nav, web_hist[web_hn - 1]); return js_undef(); }
+static JsVal w_scrollto(JsVal th, JsVal* a, int n) { (void)th; web_scroll = n > 1 ? (int)js_toint(a[1]) / 16 : 0; return js_undef(); }
+static JsVal w_scrollby(JsVal th, JsVal* a, int n) { (void)th; web_scroll += n > 1 ? (int)js_toint(a[1]) / 16 : 0; return js_undef(); }
+static JsVal w_open(JsVal th, JsVal* a, int n) {
+    (void)th;
+    char h[256];
+    if (n) { js_cstr(a[0], h, sizeof h); web_resolve(h, web_js_nav); }
+    return js_null();
+}
+// localStorage: shared by every site and lost at reboot (shortcut: no disk; per-site storage when it has one)
+static int ls_find(const char* k) {
+    for (int i = 0; i < web_ls_len; ) {
+        int kl = (int)strlen(wj->ls + i), vl = (int)strlen(wj->ls + i + kl + 1);
+        if (!strcmp(wj->ls + i, k)) return i;
+        i += kl + vl + 2;
+    }
+    return -1;
+}
+static void ls_del(const char* k) {
+    int i = ls_find(k);
+    if (i < 0) return;
+    int kl = (int)strlen(wj->ls + i), l = kl + (int)strlen(wj->ls + i + kl + 1) + 2;
+    memmove(wj->ls + i, wj->ls + i + l, (uint32_t)(web_ls_len - i - l));
+    web_ls_len -= l;
+}
+static JsVal w_lsget(JsVal th, JsVal* a, int n) {
+    (void)th;
+    char k[128]; js_cstr(n ? a[0] : js_undef(), k, sizeof k);
+    int i = ls_find(k);
+    return i < 0 ? js_null() : js_str(wj->ls + i + strlen(k) + 1, -1);
+}
+static JsVal w_lsset(JsVal th, JsVal* a, int n) {
+    (void)th;
+    char k[128]; js_cstr(n ? a[0] : js_undef(), k, sizeof k);
+    int vl; const char* v = js_chars(n > 1 ? a[1] : js_undef(), &vl);
+    ls_del(k);
+    int kl = (int)strlen(k);
+    int nul = 0;
+    for (int i = 0; i < vl; i++) nul |= !v[i];
+    if (web_ls_len + kl + vl + 2 > web_ls_cap || nul) { js_throw("QuotaExceededError: localStorage is full"); return js_undef(); }
+    memcpy(wj->ls + web_ls_len, k, (uint32_t)kl + 1); web_ls_len += kl + 1;
+    memcpy(wj->ls + web_ls_len, v, (uint32_t)vl); web_ls_len += vl; wj->ls[web_ls_len++] = 0;
+    return js_undef();
+}
+static JsVal w_lsdel(JsVal th, JsVal* a, int n) { (void)th; char k[128]; js_cstr(n ? a[0] : js_undef(), k, sizeof k); ls_del(k); return js_undef(); }
+static JsVal w_lsclear(JsVal th, JsVal* a, int n) { (void)th; (void)a; (void)n; web_ls_len = 0; return js_undef(); }
+static JsVal w_lskeys(JsVal th, JsVal* a, int n) {
+    (void)th; (void)a; (void)n;
+    JsVal r = js_arr();
+    for (int i = 0; i < web_ls_len; ) { int kl = (int)strlen(wj->ls + i); js_push(r, js_str(wj->ls + i, kl)); i += kl + (int)strlen(wj->ls + i + kl + 1) + 2; }
+    return r;
+}
+
+// ---- element methods (th: the element)
+#define EL int p = el_pos(th); if (p < 0) return js_undef();
+static JsVal e_getattr(JsVal th, JsVal* a, int n) {
+    EL char k[48], *v = wj->scratch;
+    js_cstr(n ? a[0] : js_undef(), k, sizeof k);
+    for (int i = 0; k[i]; i++) k[i] = (char)lc(k[i]);
+    if (!doc_attr(p, k, v, (int)sizeof wj->scratch)) return js_null();
+    return js_str(v, -1);
+}
+static void el_set_prop(JsVal th, const char* key, JsVal v);
+static JsVal e_setattr(JsVal th, JsVal* a, int n) {
+    EL char k[48];
+    js_cstr(n ? a[0] : js_undef(), k, sizeof k);
+    for (int i = 0; k[i]; i++) k[i] = (char)lc(k[i]);
+    if (!strcmp(k, "value") || !strcmp(k, "checked") || !strcmp(k, "id")) { el_set_prop(th, k, n > 1 ? a[1] : js_undef()); return js_undef(); }
+    int l; const char* c = js_chars(n > 1 ? a[1] : js_str("", 0), &l);
+    char* v = wj->scratch + 32 * 1024;                // the far half: doc_set_attr builds in the near one
+    if (l > 32 * 1024 - 8) l = 32 * 1024 - 8;
+    memcpy(v, c, (uint32_t)l); v[l] = 0;
+    doc_set_attr(p, k, v);
+    return js_undef();
+}
+static JsVal e_remattr(JsVal th, JsVal* a, int n) { EL char k[48]; js_cstr(n ? a[0] : js_undef(), k, sizeof k); for (int i = 0; k[i]; i++) k[i] = (char)lc(k[i]); doc_set_attr(p, k, 0); return js_undef(); }
+static JsVal e_hasattr(JsVal th, JsVal* a, int n) { EL char k[48]; int x, y, z, q; js_cstr(n ? a[0] : js_undef(), k, sizeof k); for (int i = 0; k[i]; i++) k[i] = (char)lc(k[i]); return js_bool(doc_attr_at(p, k, &x, &y, &z, &q)); }
+// a node to insert: an element (moved), or text
+static void el_insert(JsVal what, int at) {
+    int c = el_pos(what);
+    if (c >= 0) { doc_move(c, at); return; }
+    int l; const char* s = js_chars(what, &l);
+    doc_put_text(at, at, s, l);
+}
+static JsVal e_append(JsVal th, JsVal* a, int n) {
+    for (int i = 0; i < n; i++) { EL int s; int at = doc_content(p, &s); el_insert(a[i], at); }
+    return n ? a[0] : js_undef();
+}
+static JsVal e_prepend(JsVal th, JsVal* a, int n) {
+    for (int i = n - 1; i >= 0; i--) { EL int at; doc_content(p, &at); el_insert(a[i], at); }
+    return js_undef();
+}
+static JsVal e_insertbefore(JsVal th, JsVal* a, int n) {
+    int r = n > 1 ? el_pos(a[1]) : -1;
+    if (r < 0) return e_append(th, a, n ? 1 : 0);
+    el_insert(a[0], r);
+    return a[0];
+}
+static JsVal e_remove(JsVal th, JsVal* a, int n) { (void)a; (void)n; EL doc_move(p, doc_limbo_end()); return js_undef(); }   // kept in the limbo: it can be put back
+static JsVal e_removechild(JsVal th, JsVal* a, int n) { if (n) e_remove(a[0], 0, 0); (void)th; return n ? a[0] : js_undef(); }
+static JsVal e_replacechild(JsVal th, JsVal* a, int n) { if (n < 2) return js_undef(); JsVal b[2] = { a[0], a[1] }; e_insertbefore(th, b, 2); e_remove(a[1], 0, 0); return a[1]; }
+static JsVal e_replacewith(JsVal th, JsVal* a, int n) { EL for (int i = 0; i < n; i++) { p = el_pos(th); el_insert(a[i], p); } e_remove(th, 0, 0); return js_undef(); }
+static JsVal e_adjacent(JsVal th, JsVal* a, int n) {
+    EL char w[16];
+    js_cstr(n ? a[0] : js_undef(), w, sizeof w);
+    for (int i = 0; w[i]; i++) w[i] = (char)lc(w[i]);
+    int l, at, s; const char* h = js_chars(n > 1 ? a[1] : js_str("", 0), &l);
+    if (!strcmp(w, "beforebegin")) at = p;
+    else if (!strcmp(w, "afterbegin")) doc_content(p, &at);
+    else if (!strcmp(w, "afterend")) at = doc_outer(p);
+    else at = doc_content(p, &s);
+    doc_splice(at, at, h, l);
+    return js_undef();
+}
+static JsVal e_query(JsVal th, JsVal* a, int n, int first) {
+    char sel[256];
+    js_cstr(n ? a[0] : js_undef(), sel, sizeof sel);
+    int p = js_host_id(th, el_doc) >= 0 ? -1 : el_pos(th), from = 0, to = web_doc_len;
+    if (p >= 0) to = doc_content(p, &from);
+    return doc_query(sel, from, to, first);
+}
+static JsVal e_qs(JsVal th, JsVal* a, int n) { return e_query(th, a, n, 1); }
+static JsVal e_qsa(JsVal th, JsVal* a, int n) { return e_query(th, a, n, 0); }
+static JsVal e_bytag(JsVal th, JsVal* a, int n) { return e_query(th, a, n, 0); }
+static JsVal e_byclass(JsVal th, JsVal* a, int n) {
+    char c[200], sel[256]; int k = 0;
+    js_cstr(n ? a[0] : js_undef(), c, sizeof c);
+    for (int i = 0; c[i] && k < 250; i++) { if (c[i] != ' ' && (!i || c[i - 1] == ' ')) sel[k++] = '.'; if (c[i] != ' ') sel[k++] = c[i]; }
+    sel[k] = 0;
+    JsVal s = js_str(sel, k);
+    return e_query(th, &s, 1, 0);
+}
+static int web_fire(const char* type, int p, int key);
+static JsVal e_click(JsVal th, JsVal* a, int n) { (void)a; (void)n; EL web_fire("click", p, 0); return js_undef(); }
+static JsVal e_focus(JsVal th, JsVal* a, int n) { (void)a; (void)n; EL if (web_js_dirty) web_rerender(); p = el_pos(th); int k = web_ctl_of(p); if (k >= 0) web_focus = k; return js_undef(); }
+static JsVal e_noop(JsVal th, JsVal* a, int n) { (void)th; (void)a; (void)n; return js_undef(); }
+static JsVal e_contains(JsVal th, JsVal* a, int n) { EL int o = n ? el_pos(a[0]) : -1; return js_bool(o >= p && o < doc_outer(p)); }
+static JsVal e_closest(JsVal th, JsVal* a, int n) {
+    EL char sel[256];
+    static int anc[96];
+    js_cstr(n ? a[0] : js_undef(), sel, sizeof sel);
+    int na = doc_ancestors(p, anc, 96);
+    if (sel_any(p, anc, na, sel)) return th;
+    for (int k = na - 1; k >= 0; k--) if (sel_any(anc[k], anc, k, sel)) return el_val(anc[k]);
+    return js_null();
+}
+static JsVal e_matches(JsVal th, JsVal* a, int n) { EL char sel[256]; static int anc[96]; js_cstr(n ? a[0] : js_undef(), sel, sizeof sel); int na = doc_ancestors(p, anc, 96); return js_bool(sel_any(p, anc, na, sel)); }
+static JsVal e_clone(JsVal th, JsVal* a, int n) {
+    EL int deep = n && js_truthy(a[0]), at = doc_limbo_end();   // the limbo is after p: p stays where it is
+    int e = deep ? doc_outer(p) : doc_tag_end(p);
+    JsVal copy = js_str(web_doc + p, e - p);
+    int l; const char* c = js_chars(copy, &l);
+    doc_splice(at, at, c, l);
+    doc_set_attr(at, "id", 0);                        // the copy is a new element
+    if (!deep) { char t[16]; doc_name(at, t); int te = doc_tag_end(at); if (!web_is(t, web_void_tags)) { char cl[24]; int k = 0; cl[k++] = '<'; cl[k++] = '/'; for (int i = 0; t[i]; i++) cl[k++] = t[i]; cl[k++] = '>'; doc_splice(te, te, cl, k); } }
+    return el_val(at);
+}
+static JsVal e_rect(JsVal th, JsVal* a, int n) {
+    (void)th; (void)a; (void)n;
+    JsVal r = js_obj();
+    static const char* const k[] = { "top", "left", "right", "bottom", "width", "height", "x", "y", 0 };
+    for (int i = 0; k[i]; i++) js_set(r, k[i], js_int(0));
+    return r;
+}
+// classList
+static JsVal cl_edit(JsVal th, JsVal* a, int n, int what) {   // 0 add, 1 remove, 2 toggle, 3 contains
+    int p = el_pos(th);
+    if (p < 0) return js_undef();
+    char* cur = wj->scratch + 32 * 1024;
+    if (!doc_attr(p, "class", cur, 16 * 1024)) cur[0] = 0;
+    int res = 0;
+    for (int ai = 0; ai < (what >= 2 ? 1 : n); ai++) {
+        char c[64]; int cl = js_cstr(a[ai], c, sizeof c), at = -1;
+        for (int i = 0; cur[i]; ) {
+            while (cur[i] == ' ') i++;
+            int l = 0; while (cur[i + l] && cur[i + l] != ' ') l++;
+            if (l == cl && !memcmp(cur + i, c, (uint32_t)l)) { at = i; break; }
+            i += l;
+        }
+        int add = what == 0 || (what == 2 && at < 0 && !(n > 1 && !js_truthy(a[1]))) || (what == 2 && n > 1 && js_truthy(a[1]));
+        if (what == 3) return js_bool(at >= 0);
+        if (add && at < 0) { int l = (int)strlen(cur); if (l + cl + 2 < 16 * 1024) { if (l) cur[l++] = ' '; memcpy(cur + l, c, (uint32_t)cl + 1); } }
+        if (!add && at >= 0) { int e = at + cl; while (cur[e] == ' ') e++; memmove(cur + at, cur + e, strlen(cur + e) + 1); }
+        res = add;
+    }
+    doc_set_attr(el_pos(th), "class", cur);
+    return what == 2 ? js_bool(res) : js_undef();
+}
+static JsVal cl_add(JsVal th, JsVal* a, int n) { return cl_edit(th, a, n, 0); }
+static JsVal cl_remove(JsVal th, JsVal* a, int n) { return cl_edit(th, a, n, 1); }
+static JsVal cl_toggle(JsVal th, JsVal* a, int n) { return cl_edit(th, a, n, 2); }
+static JsVal cl_contains(JsVal th, JsVal* a, int n) { return cl_edit(th, a, n, 3); }
+// style: the style="" attribute, one property at a time. key: camelCase or css-name
+static void css_name(const char* key, char* out) {
+    int k = 0;
+    for (int i = 0; key[i] && k < 46; i++) { if (key[i] >= 'A' && key[i] <= 'Z') { out[k++] = '-'; out[k++] = (char)(key[i] + 32); } else out[k++] = key[i]; }
+    out[k] = 0;
+}
+// finds property `name` in a style text: [*a, *b) the whole "name: value;" part, the value in [*va, *vb). 0 = not there
+static int css_find(const char* s, const char* name, int* a, int* b, int* va, int* vb) {
+    int nl = (int)strlen(name);
+    for (int i = 0; s[i]; ) {
+        while (s[i] == ' ' || s[i] == ';') i++;
+        int st = i;
+        while (s[i] && s[i] != ':' && s[i] != ';') i++;
+        int ne = i;
+        while (ne > st && s[ne - 1] == ' ') ne--;
+        if (s[i] != ':') continue;
+        i++;
+        while (s[i] == ' ') i++;
+        int v0 = i;
+        while (s[i] && s[i] != ';') i++;
+        int v1 = i;
+        while (v1 > v0 && s[v1 - 1] == ' ') v1--;
+        if (s[i] == ';') i++;
+        if (ne - st == nl) { int k = 0; while (k < nl && lc(s[st + k]) == name[k]) k++; if (k == nl) { *a = st; *b = i; *va = v0; *vb = v1; return 1; } }
+    }
+    return 0;
+}
+static JsVal st_get(int p, const char* key) {
+    char nm[48], *s = wj->scratch + 32 * 1024;
+    int a, b, va, vb;
+    if (!doc_attr(p, "style", s, 16 * 1024)) s[0] = 0;
+    if (!strcmp(key, "cssText")) return js_str(s, -1);
+    css_name(key, nm);
+    if (!css_find(s, nm, &a, &b, &va, &vb)) return js_str("", 0);
+    return js_str(s + va, vb - va);
+}
+static void st_set(int p, const char* key, JsVal v) {
+    char nm[48], *s = wj->scratch + 32 * 1024;
+    int a, b, va, vb, l;
+    const char* vs = js_chars(v, &l);
+    if (!strcmp(key, "cssText")) { char* t = wj->scratch + 48 * 1024; if (l > 16000) l = 16000; memcpy(t, vs, (uint32_t)l); t[l] = 0; doc_set_attr(p, "style", t); return; }
+    if (!doc_attr(p, "style", s, 15 * 1024)) s[0] = 0;
+    css_name(key, nm);
+    if (css_find(s, nm, &a, &b, &va, &vb)) memmove(s + a, s + b, strlen(s + b) + 1);
+    int n = (int)strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == ';')) n--;
+    s[n] = 0;
+    if (l && n + (int)strlen(nm) + l + 4 < 15 * 1024) {
+        if (n) { s[n++] = ';'; s[n++] = ' '; }
+        memcpy(s + n, nm, strlen(nm)); n += (int)strlen(nm);
+        s[n++] = ':'; s[n++] = ' ';
+        for (int i = 0; i < l; i++) s[n++] = vs[i] == '"' ? '\'' : vs[i];
+        s[n] = 0;
+    }
+    doc_set_attr(p, "style", s[0] ? s : 0);
+}
+static JsVal st_setprop(JsVal th, JsVal* a, int n) { int p = el_pos(th); char k[48]; if (p < 0 || n < 2) return js_undef(); js_cstr(a[0], k, sizeof k); st_set(p, k, a[1]); return js_undef(); }
+static JsVal st_getprop(JsVal th, JsVal* a, int n) { int p = el_pos(th); char k[48]; if (p < 0 || !n) return js_str("", 0); js_cstr(a[0], k, sizeof k); return st_get(p, k); }
+static JsVal st_remprop(JsVal th, JsVal* a, int n) { int p = el_pos(th); char k[48]; if (p < 0 || !n) return js_undef(); js_cstr(a[0], k, sizeof k); st_set(p, k, js_str("", 0)); return js_undef(); }
+
+// ---- document
+static JsVal d_byid(JsVal th, JsVal* a, int n) { (void)th; char id[64]; js_cstr(n ? a[0] : js_undef(), id, sizeof id); int p = doc_find_id(id, 1); return p < 0 ? js_null() : el_val(p); }
+static JsVal d_byname(JsVal th, JsVal* a, int n) { (void)th; char v[64], sel[96]; int k = 0; sel[0] = 0; js_cstr(n ? a[0] : js_undef(), v, sizeof v); sb_str(sel, &k, "[name=\""); sb_str(sel, &k, v); sb_str(sel, &k, "\"]"); return doc_query(sel, 0, web_doc_len, 0); }
+static JsVal d_create(JsVal th, JsVal* a, int n) {
+    (void)th;
+    char t[24], b[64]; int k = 0;
+    js_cstr(n ? a[0] : js_str("div", 3), t, sizeof t);
+    for (int i = 0; t[i]; i++) t[i] = d_alnum(t[i]) ? (char)lc(t[i]) : 0;
+    if (!t[0]) strcpy(t, "div");
+    sb_str(b, &k, "<"); sb_str(b, &k, t); sb_str(b, &k, ">");
+    if (!web_is(t, web_void_tags)) { sb_str(b, &k, "</"); sb_str(b, &k, t); sb_str(b, &k, ">"); }
+    int at = doc_limbo_end();
+    doc_splice(at, at, b, k);
+    return el_val(at);
+}
+static JsVal d_text(JsVal th, JsVal* a, int n) {      // shortcut: a text node is a <span> holding the text
+    JsVal s = js_str("span", 4), e = d_create(th, &s, 1);
+    int p = el_pos(e), c;
+    int l; const char* txt = js_chars(n ? a[0] : js_str("", 0), &l);
+    doc_content(p, &c);
+    doc_put_text(c, c, txt, l);
+    return e;
+}
+static JsVal d_write(JsVal th, JsVal* a, int n) {
+    (void)th;
+    for (int i = 0; i < n; i++) {
+        int l; const char* s = js_chars(a[i], &l);
+        if (web_js_wpos >= 0) doc_splice(web_js_wpos, web_js_wpos, s, l);   // while the page loads: after the running script
+        else { doc_splice(0, web_doc_len, s, l); web_js_wpos = web_doc_len; }   // afterwards: a new page
+    }
+    return js_undef();
+}
+static JsVal d_writeln(JsVal th, JsVal* a, int n) { d_write(th, a, n); JsVal nl = js_str("\n", 1); return d_write(th, &nl, 1); }
+static JsVal d_hasfocus(JsVal th, JsVal* a, int n) { (void)th; (void)a; (void)n; return js_bool(1); }
+static JsVal l_reload(JsVal th, JsVal* a, int n) { (void)th; (void)a; (void)n; strcpy(web_js_nav, web_cur); return js_undef(); }
+static JsVal l_assign(JsVal th, JsVal* a, int n) { return w_open(th, a, n); }
+static JsVal l_tostring(JsVal th, JsVal* a, int n) { (void)th; (void)a; (void)n; return js_str(web_cur, -1); }
+
+static const struct { const char* name; js_native_fn f; int kinds; } web_methods[] = {   // kinds: bits of 1 << el_*
+    { "getAttribute", e_getattr, 1 << el_el }, { "setAttribute", e_setattr, 1 << el_el }, { "removeAttribute", e_remattr, 1 << el_el },
+    { "hasAttribute", e_hasattr, 1 << el_el }, { "appendChild", e_append, 1 << el_el }, { "append", e_append, 1 << el_el },
+    { "prepend", e_prepend, 1 << el_el }, { "insertBefore", e_insertbefore, 1 << el_el }, { "remove", e_remove, 1 << el_el },
+    { "removeChild", e_removechild, 1 << el_el }, { "replaceChild", e_replacechild, 1 << el_el }, { "replaceWith", e_replacewith, 1 << el_el },
+    { "insertAdjacentHTML", e_adjacent, 1 << el_el }, { "querySelector", e_qs, 1 << el_el | 1 << el_doc },
+    { "querySelectorAll", e_qsa, 1 << el_el | 1 << el_doc }, { "getElementsByTagName", e_bytag, 1 << el_el | 1 << el_doc },
+    { "getElementsByClassName", e_byclass, 1 << el_el | 1 << el_doc }, { "click", e_click, 1 << el_el }, { "focus", e_focus, 1 << el_el },
+    { "blur", e_noop, 1 << el_el }, { "select", e_noop, 1 << el_el }, { "scrollIntoView", e_noop, 1 << el_el },
+    { "contains", e_contains, 1 << el_el }, { "closest", e_closest, 1 << el_el }, { "matches", e_matches, 1 << el_el },
+    { "cloneNode", e_clone, 1 << el_el }, { "getBoundingClientRect", e_rect, 1 << el_el },
+    { "add", cl_add, 1 << el_cls }, { "remove", cl_remove, 1 << el_cls }, { "toggle", cl_toggle, 1 << el_cls }, { "contains", cl_contains, 1 << el_cls },
+    { "setProperty", st_setprop, 1 << el_style }, { "getPropertyValue", st_getprop, 1 << el_style }, { "removeProperty", st_remprop, 1 << el_style },
+    { "getElementById", d_byid, 1 << el_doc }, { "getElementsByName", d_byname, 1 << el_doc }, { "createElement", d_create, 1 << el_doc },
+    { "createTextNode", d_text, 1 << el_doc }, { "createDocumentFragment", d_create, 1 << el_doc }, { "write", d_write, 1 << el_doc },
+    { "writeln", d_writeln, 1 << el_doc }, { "open", e_noop, 1 << el_doc }, { "close", e_noop, 1 << el_doc }, { "hasFocus", d_hasfocus, 1 << el_doc },
+    { "reload", l_reload, 1 << el_loc }, { "assign", l_assign, 1 << el_loc }, { "replace", l_assign, 1 << el_loc }, { "toString", l_tostring, 1 << el_loc },
+    { 0, 0, 0 } };
+static JsVal web_method_fn[64];
+static const char* const web_attr_props[] = { "href", "src", "title", "alt", "type", "name", "placeholder", "action", "method",
+    "rel", "target", "lang", "width", "height", "for", "min", "max", "step", "pattern", "role", "content", 0 };
+
+static int el_get(JsVal th, int p, const char* key, JsVal* out) {
+    char t[16];
+    if (!strcmp(key, "tagName") || !strcmp(key, "nodeName")) {
+        doc_name(p, t);
+        for (int i = 0; t[i]; i++) if (t[i] >= 'a' && t[i] <= 'z') t[i] -= 32;
+        *out = js_str(t, -1); return 1;
+    }
+    if (!strcmp(key, "id") || !strcmp(key, "className")) {
+        char* v = wj->scratch;
+        if (!doc_attr(p, key[0] == 'i' ? "id" : "class", v, 4096)) v[0] = 0;
+        if (key[0] == 'i' && !memcmp(v, "__js", 4)) v[0] = 0;   // an id kittix made up
+        *out = js_str(v, -1); return 1;
+    }
+    if (!strcmp(key, "innerHTML") || !strcmp(key, "outerHTML")) { int a, c = doc_content(p, &a); *out = key[0] == 'i' ? doc_slice(a, c) : doc_slice(p, doc_outer(p)); return 1; }
+    if (!strcmp(key, "textContent") || !strcmp(key, "innerText")) { int a, c = doc_content(p, &a); *out = doc_text(a, c); return 1; }
+    if (!strcmp(key, "value") || !strcmp(key, "checked") || !strcmp(key, "selectedIndex")) {
+        if (web_js_dirty) { web_rerender(); p = el_pos(th); }
+        int k = web_ctl_of(p);
+        if (k < 0) { char* v = wj->scratch; if (key[0] == 'c') { *out = js_bool(doc_attr(p, "checked", v, 8)); return 1; } if (!doc_attr(p, "value", v, 4096)) v[0] = 0; *out = js_str(v, -1); return 1; }
+        if (key[0] == 'c') *out = js_bool(web_ctls[k].checked);
+        else if (key[0] == 's') *out = js_int(web_ctls[k].sel);
+        else *out = js_str(web_ctls[k].type == f_select ? (web_ctls[k].nopt ? web_opt(k, web_ctls[k].sel, 0) : "") : web_fval[k], -1);
+        return 1;
+    }
+    if (!strcmp(key, "style")) { *out = js_host(el_style, js_host_id(th, el_el)); return 1; }
+    if (!strcmp(key, "classList")) { *out = js_host(el_cls, js_host_id(th, el_el)); return 1; }
+    if (!strcmp(key, "parentElement") || !strcmp(key, "parentNode")) { *out = el_val(el_parent(p)); return 1; }
+    if (!strcmp(key, "children") || !strcmp(key, "childNodes")) { *out = el_children(p, 0); return 1; }
+    if (!strcmp(key, "firstElementChild") || !strcmp(key, "firstChild")) { *out = el_children(p, 1); return 1; }
+    if (!strcmp(key, "lastElementChild") || !strcmp(key, "lastChild")) { *out = el_children(p, 2); return 1; }
+    if (!strcmp(key, "nextElementSibling") || !strcmp(key, "nextSibling")) { *out = el_sibling(p, 1); return 1; }
+    if (!strcmp(key, "previousElementSibling") || !strcmp(key, "previousSibling")) { *out = el_sibling(p, -1); return 1; }
+    if (!strcmp(key, "childElementCount")) { *out = js_get(el_children(p, 0), "length"); return 1; }
+    if (!strcmp(key, "nodeType")) { *out = js_int(1); return 1; }
+    if (!strcmp(key, "ownerDocument")) { *out = web_docv; return 1; }
+    if (!strcmp(key, "disabled") || !strcmp(key, "hidden") || !strcmp(key, "readOnly") || !strcmp(key, "required")) {
+        int x, y, z, q; char nm[16]; int k = 0; for (; key[k]; k++) nm[k] = (char)lc(key[k]); nm[k] = 0;
+        *out = js_bool(doc_attr_at(p, nm, &x, &y, &z, &q)); return 1;
+    }
+    if (!strcmp(key, "offsetWidth") || !strcmp(key, "offsetHeight") || !strcmp(key, "clientWidth") || !strcmp(key, "clientHeight") ||
+        !strcmp(key, "offsetTop") || !strcmp(key, "offsetLeft") || !strcmp(key, "scrollTop") || !strcmp(key, "scrollHeight")) { *out = js_int(0); return 1; }
+    for (int i = 0; web_attr_props[i]; i++) {
+        if (strcmp(key, web_attr_props[i]) && !(!strcmp(key, "htmlFor") && !strcmp(web_attr_props[i], "for"))) continue;
+        char* v = wj->scratch;
+        if (!doc_attr(p, web_attr_props[i], v, 4096)) v[0] = 0;
+        if (!strcmp(key, "href") && v[0]) { char r[256]; web_resolve(v, r); if (r[0]) { *out = js_str(r, -1); return 1; } }
+        *out = js_str(v, -1); return 1;
+    }
+    return 0;
+}
+static void el_set_prop(JsVal th, const char* key, JsVal v) {
+    int p = el_pos(th), l, a, c;
+    if (p < 0) return;
+    const char* s;
+    if (!strcmp(key, "innerHTML")) { s = js_chars(v, &l); c = doc_content(p, &a); doc_splice(a, c, s, l); return; }
+    if (!strcmp(key, "outerHTML")) { s = js_chars(v, &l); doc_splice(p, doc_outer(p), s, l); return; }
+    if (!strcmp(key, "textContent") || !strcmp(key, "innerText")) { s = js_chars(v, &l); c = doc_content(p, &a); doc_put_text(a, c, s, l); return; }
+    if (!strcmp(key, "id")) {
+        char id[48]; js_cstr(v, id, sizeof id);
+        doc_set_attr(p, "id", id);
+        int h = js_host_id(th, el_el);
+        if (h >= 0) strcpy(wj->el_id[h], id);
+        return;
+    }
+    if (!strcmp(key, "className")) { char* b = wj->scratch + 32 * 1024; js_cstr(v, b, 16 * 1024); doc_set_attr(p, "class", b); return; }
+    if (!strcmp(key, "value") || !strcmp(key, "checked") || !strcmp(key, "selectedIndex")) {
+        if (web_js_dirty) { web_rerender(); p = el_pos(th); }
+        int k = web_ctl_of(p);
+        if (k < 0) { if (key[0] == 'c') doc_set_attr(p, "checked", js_truthy(v) ? "" : 0); else { char* b = wj->scratch + 32 * 1024; js_cstr(v, b, 16 * 1024); doc_set_attr(p, "value", b); } return; }
+        if (key[0] == 'c') {
+            if (js_truthy(v) && web_ctls[k].type == f_radio)
+                for (int j = 0; j < web_nctls; j++) if (web_ctls[j].type == f_radio && web_ctls[j].form == web_ctls[k].form && !strcmp(web_hrefs + web_ctls[j].name, web_hrefs + web_ctls[k].name)) web_ctls[j].checked = 0;
+            web_ctls[k].checked = js_truthy(v);
+        } else if (key[0] == 's' || web_ctls[k].type == f_select) {
+            int sel = key[0] == 's' ? (int)js_toint(v) : -1;
+            if (key[0] != 's') { char want[web_fval_len]; js_cstr(v, want, sizeof want); for (int j = 0; j < web_ctls[k].nopt; j++) if (!strcmp(web_opt(k, j, 0), want)) sel = j; }
+            if (sel >= 0 && sel < web_ctls[k].nopt) web_ctls[k].sel = sel;
+        } else js_cstr(v, web_fval[k], web_fval_len);
+        struct Win* w = web_win();
+        if (w) inv_win(w);
+        return;
+    }
+    if (!strcmp(key, "disabled") || !strcmp(key, "hidden") || !strcmp(key, "readOnly") || !strcmp(key, "required")) {
+        char nm[16]; int k = 0; for (; key[k]; k++) nm[k] = (char)lc(key[k]); nm[k] = 0;
+        doc_set_attr(p, nm, js_truthy(v) ? "" : 0);
+        return;
+    }
+    if (!strcmp(key, "style")) { st_set(p, "cssText", v); return; }
+    for (int i = 0; web_attr_props[i]; i++)
+        if (!strcmp(key, web_attr_props[i]) || (!strcmp(key, "htmlFor") && !strcmp(web_attr_props[i], "for"))) {
+            char* b = wj->scratch + 32 * 1024; js_cstr(v, b, 16 * 1024); doc_set_attr(p, web_attr_props[i], b); return;
+        }
+}
+static int el_settable(const char* key) {
+    static const char* const k[] = { "innerHTML", "outerHTML", "textContent", "innerText", "id", "className", "value", "checked",
+        "selectedIndex", "disabled", "hidden", "readOnly", "required", "style", "htmlFor", 0 };
+    if (web_is(key, k)) return 1;
+    for (int i = 0; web_attr_props[i]; i++) if (!strcmp(key, web_attr_props[i])) return 1;
+    return 0;
+}
+
+int js_host_get(int kind, int id, const char* key, JsVal* out) {
+    if (!web_js_on) return 0;
+    for (int i = 0; web_methods[i].name; i++) if ((web_methods[i].kinds >> kind & 1) && !strcmp(key, web_methods[i].name)) { *out = web_method_fn[i]; return 1; }
+    if ((kind == el_el || kind == el_doc) && (!strcmp(key, "addEventListener") || !strcmp(key, "removeEventListener") || !strcmp(key, "dispatchEvent"))) {
+        *out = js_get(js_global(), key[0] == 'a' ? "__add" : key[0] == 'r' ? "__rem" : "__dispatchEvent");
+        return 1;
+    }
+    if (kind == el_el) { int p = doc_find_id(wj->el_id[id], 0); if (p < 0) return 0; return el_get(wj->el_obj[id], p, key, out); }
+    if (kind == el_style) { int p = doc_find_id(wj->el_id[id], 0); if (p < 0) return 0; *out = st_get(p, key); return 1; }
+    if (kind == el_cls) {
+        if (strcmp(key, "value") && strcmp(key, "length")) return 0;
+        int p = doc_find_id(wj->el_id[id], 0); char* v = wj->scratch;
+        if (p < 0 || !doc_attr(p, "class", v, 4096)) v[0] = 0;
+        if (key[0] == 'v') { *out = js_str(v, -1); return 1; }
+        int c = 0; for (int i = 0; v[i]; i++) if (v[i] != ' ' && (!i || v[i - 1] == ' ')) c++;
+        *out = js_int(c); return 1;
+    }
+    if (kind == el_doc) {
+        if (!strcmp(key, "body") || !strcmp(key, "head") || !strcmp(key, "activeElement")) { *out = el_val(doc_body()); return 1; }
+        if (!strcmp(key, "documentElement")) { int p = doc_find_tag("html"); *out = el_val(p >= 0 ? p : doc_body()); return 1; }
+        if (!strcmp(key, "title")) { *out = js_str(web_title, -1); return 1; }
+        if (!strcmp(key, "readyState")) { *out = js_str(web_js_loaded ? "complete" : "loading", -1); return 1; }
+        if (!strcmp(key, "URL") || !strcmp(key, "documentURI")) { *out = js_str(web_cur, -1); return 1; }
+        if (!strcmp(key, "location")) { *out = web_locv; return 1; }
+        if (!strcmp(key, "referrer") || !strcmp(key, "cookie")) { *out = js_get(js_global(), key[0] == 'c' ? "__cookie" : "__ref"); return 1; }
+        if (!strcmp(key, "defaultView")) { *out = js_global(); return 1; }
+        if (!strcmp(key, "forms")) { JsVal s = js_str("form", 4); *out = e_query(web_docv, &s, 1, 0); return 1; }
+        if (!strcmp(key, "images") || !strcmp(key, "links")) { JsVal s = js_str(key[0] == 'i' ? "img" : "a[href]", -1); *out = e_query(web_docv, &s, 1, 0); return 1; }
+        return 0;
+    }
+    if (kind == el_loc) {
+        const char* u = web_cur;
+        int sec = !memcmp(u, "https://", 8), hs = !memcmp(u, "http://", 7) ? 7 : sec ? 8 : 0, he = hs, q, h;
+        while (u[he] && u[he] != '/' && u[he] != '?' && u[he] != '#') he++;
+        for (q = he; u[q] && u[q] != '?' && u[q] != '#'; q++) { }
+        for (h = q; u[h] && u[h] != '#'; h++) { }
+        if (!strcmp(key, "href")) { *out = js_str(u, -1); return 1; }
+        if (!strcmp(key, "protocol")) { *out = js_str(sec ? "https:" : hs ? "http:" : "about:", -1); return 1; }
+        if (!strcmp(key, "host") || !strcmp(key, "hostname")) { *out = js_str(u + hs, he - hs); return 1; }
+        if (!strcmp(key, "origin")) { *out = js_str(u, he); return 1; }
+        if (!strcmp(key, "pathname")) { *out = he == q ? js_str("/", 1) : js_str(u + he, q - he); return 1; }
+        if (!strcmp(key, "search")) { *out = js_str(u + q, h - q); return 1; }
+        if (!strcmp(key, "hash")) { *out = js_str(u + h, -1); return 1; }
+        if (!strcmp(key, "port")) { *out = js_str("", 0); return 1; }
+    }
+    return 0;
+}
+int js_host_set(int kind, int id, const char* key, JsVal v) {
+    if (!web_js_on) return 0;
+    if (kind == el_el) { if (!el_settable(key)) return 0; el_set_prop(wj->el_obj[id], key, v); return 1; }
+    if (kind == el_style) { int p = doc_find_id(wj->el_id[id], 0); if (p >= 0) st_set(p, key, v); return 1; }
+    if (kind == el_cls && !strcmp(key, "value")) { int p = doc_find_id(wj->el_id[id], 0); char* b = wj->scratch + 32 * 1024; js_cstr(v, b, 16 * 1024); if (p >= 0) doc_set_attr(p, "class", b); return 1; }
+    if (kind == el_doc) {
+        if (!strcmp(key, "title")) { js_cstr(v, web_title, sizeof web_title); struct Win* w = web_win(); if (w) web_title_set(w); return 1; }
+        if (!strcmp(key, "cookie")) {             // shortcut: cookies stay in the page, never sent to the server
+            JsVal old = js_get(js_global(), "__cookie");
+            int l; const char* c = js_chars(v, &l);
+            int e = 0; while (e < l && c[e] != ';') e++;
+            JsVal add = js_str(c, e);
+            int ol; js_chars(old, &ol);
+            if (ol) { JsVal sep = js_str("; ", 2); int a1, a2, a3; const char* o1 = js_chars(old, &a1); const char* o2 = js_chars(sep, &a2); const char* o3 = js_chars(add, &a3);
+                char* b = wj->scratch; int n = 0; if (a1 + a2 + a3 < 4000) { memcpy(b, o1, (uint32_t)a1); n += a1; memcpy(b + n, o2, (uint32_t)a2); n += a2; memcpy(b + n, o3, (uint32_t)a3); n += a3; add = js_str(b, n); } }
+            js_set(js_global(), "__cookie", add);
+            return 1;
+        }
+        if (!strcmp(key, "location") || !strcmp(key, "URL")) { char h[256]; js_cstr(v, h, sizeof h); web_resolve(h, web_js_nav); return 1; }
+        return 0;
+    }
+    if (kind == el_loc) {
+        char h[256];
+        if (!strcmp(key, "href")) { js_cstr(v, h, sizeof h); web_resolve(h, web_js_nav); return 1; }
+        if (!strcmp(key, "hash")) return 1;
+        if (!strcmp(key, "search")) { char q[256]; int n = 0; js_cstr(v, h, sizeof h); q[0] = 0; for (int i = 0; web_cur[i] && web_cur[i] != '?' && web_cur[i] != '#'; i++) q[n++] = web_cur[i]; q[n] = 0; if (h[0] != '?') web_cat(q, "?"); web_cat(q, h); strcpy(web_js_nav, q); return 1; }
+    }
+    return 0;
+}
+
+// what pages expect besides the language itself. events run through __fire / __dispatch
+static const char web_prelude[] =
+    "var navigator = { userAgent: 'Mozilla/5.0 (kittix) kittix-web', appName: 'Netscape', appVersion: '5.0', language: 'en-US',"
+    "  languages: ['en-US'], platform: 'kittix', vendor: '', cookieEnabled: true, onLine: true, maxTouchPoints: 0 };\n"
+    "var screen = { width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight, colorDepth: 32 };\n"
+    "var history = { length: 1, state: null, back() { __back(); }, forward() {}, go(n) { if (n < 0) __back(); }, pushState() {}, replaceState() {} };\n"
+    "var __t0 = Date.now(), __cookie = '', __ref = '';\n"
+    "var performance = { now() { return Date.now() - __t0; } };\n"
+    "var devicePixelRatio = 1, scrollX = 0, scrollY = 0, pageXOffset = 0, pageYOffset = 0, frames = [], name = '', closed = false;\n"
+    "var localStorage = { getItem: k => __lsget(k), setItem: (k, v) => __lsset(k, v), removeItem: k => __lsdel(k), clear: () => __lsclear(), key: i => __lskeys()[i] ?? null };\n"
+    "var sessionStorage = { __d: {}, getItem(k) { return k in this.__d ? this.__d[k] : null; }, setItem(k, v) { this.__d[k] = String(v); },"
+    "  removeItem(k) { delete this.__d[k]; }, clear() { this.__d = {}; }, key(i) { return Object.keys(this.__d)[i] ?? null; } };\n"
+    "function getComputedStyle(e) { return e.style; }\n"
+    "function matchMedia(q) { return { matches: false, media: q, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} }; }\n"
+    "function __add(t, f) { if (typeof f !== 'function' && !(f && f.handleEvent)) return; const l = this.__l || (this.__l = {}); (l[t] || (l[t] = [])).push(f); }\n"
+    "function __rem(t, f) { const l = this.__l && this.__l[t]; if (l) { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } }\n"
+    "function addEventListener(t, f) { __add.call(window, t, f); }\n"
+    "function removeEventListener(t, f) { __rem.call(window, t, f); }\n"
+    "function __dispatch(path, ev) {\n"
+    "  if (!ev.target) ev.target = path[0];\n"
+    "  for (const el of path) {\n"
+    "    ev.currentTarget = el;\n"
+    "    const slot = el['on' + ev.type];\n"
+    "    if (typeof slot === 'function') { if (slot.call(el, ev) === false) ev.preventDefault(); }\n"
+    "    else if (el.getAttribute) { const code = el.getAttribute('on' + ev.type); if (code && new Function('event', code).call(el, ev) === false) ev.preventDefault(); }\n"
+    "    const l = el.__l && el.__l[ev.type];\n"
+    "    if (l) for (const f of l.slice()) { if (typeof f === 'function') f.call(el, ev); else f.handleEvent(ev); if (ev.__now) break; }\n"
+    "    if (ev.__stop || !ev.bubbles) break;\n"
+    "  }\n"
+    "  return ev.defaultPrevented;\n"
+    "}\n"
+    "function Event(type, o) { this.type = type; this.bubbles = !!(o && o.bubbles); this.defaultPrevented = false; this.detail = o && o.detail; }\n"
+    "Event.prototype.preventDefault = function () { this.defaultPrevented = true; };\n"
+    "Event.prototype.stopPropagation = function () { this.__stop = true; };\n"
+    "Event.prototype.stopImmediatePropagation = function () { this.__stop = this.__now = true; };\n"
+    "var CustomEvent = Event, KeyboardEvent = Event, MouseEvent = Event;\n"
+    "function __dispatchEvent(ev) { const p = [this]; return !__dispatch(p, ev); }\n"
+    "function __fire(type, path, key, code) {\n"
+    "  const ev = new Event(type, { bubbles: type !== 'load' && type !== 'focus' });\n"
+    "  ev.key = key; ev.code = key; ev.keyCode = ev.which = ev.charCode = code; ev.button = 0; ev.buttons = 0;\n"
+    "  ev.clientX = ev.clientY = ev.pageX = ev.pageY = ev.offsetX = ev.offsetY = 0;\n"
+    "  ev.ctrlKey = ev.shiftKey = ev.altKey = ev.metaKey = ev.repeat = false; ev.isTrusted = true; ev.timeStamp = performance.now();\n"
+    "  return __dispatch(path, ev);\n"
+    "}\n"
+    "function Promise(ex) {\n"
+    "  const p = this; p.__s = 0; p.__cb = [];\n"
+    "  const settle = (s, v) => { if (p.__s) return; if (s === 1 && v && typeof v.then === 'function') { v.then(x => settle(1, x), e => settle(2, e)); return; }\n"
+    "    p.__s = s; p.__v = v; setTimeout(() => { for (const c of p.__cb) c(); }, 0); };\n"
+    "  try { ex(v => settle(1, v), e => settle(2, e)); } catch (e) { settle(2, e); }\n"
+    "}\n"
+    "Promise.prototype.then = function (f, r) {\n"
+    "  const p = this;\n"
+    "  return new Promise((res, rej) => {\n"
+    "    const run = () => { try { if (p.__s === 1) res(typeof f === 'function' ? f(p.__v) : p.__v); else if (typeof r === 'function') res(r(p.__v)); else rej(p.__v); } catch (e) { rej(e); } };\n"
+    "    if (p.__s) setTimeout(run, 0); else p.__cb.push(run);\n"
+    "  });\n"
+    "};\n"
+    "Promise.prototype.catch = function (r) { return this.then(undefined, r); };\n"
+    "Promise.prototype.finally = function (f) { return this.then(v => { f(); return v; }, e => { f(); throw e; }); };\n"
+    "Promise.resolve = v => v instanceof Promise ? v : new Promise(r => r(v));\n"
+    "Promise.reject = e => new Promise((_, r) => r(e));\n"
+    "Promise.all = a => new Promise((res, rej) => { const out = []; let n = a.length; if (!n) res(out);\n"
+    "  a.forEach((x, i) => Promise.resolve(x).then(v => { out[i] = v; if (--n === 0) res(out); }, rej)); });\n"
+    "Promise.race = a => new Promise((res, rej) => a.forEach(x => Promise.resolve(x).then(res, rej)));\n"
+    "function queueMicrotask(f) { setTimeout(f, 0); }\n"
+    "function fetch() { return Promise.reject(new TypeError('kittix: scripts can\\'t load things from the network')); }\n"
+    "function XMLHttpRequest() { this.readyState = 0; this.status = 0; }\n"
+    "XMLHttpRequest.prototype.open = function () { this.readyState = 1; };\n"
+    "XMLHttpRequest.prototype.setRequestHeader = function () {};\n"
+    "XMLHttpRequest.prototype.send = function () { const x = this; setTimeout(() => { x.readyState = 4; if (x.onerror) x.onerror(new Event('error')); if (x.onreadystatechange) x.onreadystatechange(); }, 0); };\n"
+    "function Image() { return document.createElement('img'); }\n"
+    "var cancelAnimationFrame = clearTimeout;\n";
+
+// a fresh realm for the page: the built-in objects, then window / document / location and the prelude
+static int web_js_globals(void) {
+    struct Win* w = web_win();
+    JsVal g = js_global();
+    static const struct { const char* n; js_native_fn f; } fns[] = {
+        { "alert", w_alert }, { "confirm", w_confirm }, { "prompt", w_prompt }, { "setTimeout", w_settimeout },
+        { "setInterval", w_setinterval }, { "clearTimeout", w_cleartimer }, { "clearInterval", w_cleartimer },
+        { "requestAnimationFrame", w_raf }, { "scrollTo", w_scrollto }, { "scroll", w_scrollto }, { "scrollBy", w_scrollby },
+        { "open", w_open }, { "print", e_noop }, { "focus", e_noop }, { "blur", e_noop }, { "__back", w_back },
+        { "__lsget", w_lsget }, { "__lsset", w_lsset }, { "__lsdel", w_lsdel }, { "__lsclear", w_lsclear }, { "__lskeys", w_lskeys },
+        { 0, 0 } };
+    for (int i = 0; fns[i].n; i++) js_set(g, fns[i].n, js_native(fns[i].n, fns[i].f));
+    for (int i = 0; web_methods[i].name; i++) web_method_fn[i] = js_native(web_methods[i].name, web_methods[i].f);
+    web_docv = js_host(el_doc, 0);
+    web_locv = js_host(el_loc, 0);
+    js_set(g, "document", web_docv);
+    js_set(g, "location", web_locv);
+    js_set(g, "innerWidth", js_int(w ? web_cols(w) * 8 : 800));
+    js_set(g, "innerHeight", js_int(w ? web_view_rows(w) * 16 : 600));
+    js_set(g, "outerWidth", js_int(w ? cl_w(w) : 800));
+    js_set(g, "outerHeight", js_int(w ? cl_h(w) : 600));
+    JsVal r;
+    if (js_eval(web_prelude, (int)sizeof web_prelude - 1, &r)) { web_js_err(); return 0; }
+    return 1;
+}
+
+// ---- running
+// renders web_doc again, keeping what the person typed, the images already loaded and the focus
+static void web_rerender(void) {
+    // elements with handlers in their attributes (onclick="...") need an id, so clicks can find them
+    char t[16];
+    for (int i = doc_next(0); i >= 0; ) {
+        if (web_doc[i + 1] == '/') { i = doc_next(doc_tag_end(i)); continue; }
+        doc_name(i, t);
+        int e = doc_tag_end(i), x, y, z, q, has_on = 0;
+        for (int j = i + 1; j + 3 < e && !has_on; j++)
+            has_on = (web_doc[j - 1] == ' ' || web_doc[j - 1] == '\n' || web_doc[j - 1] == '\t') && lc(web_doc[j]) == 'o' && lc(web_doc[j + 1]) == 'n' && lc(web_doc[j + 2]) >= 'a' && lc(web_doc[j + 2]) <= 'z';
+        if (has_on && !doc_attr_at(i, "id", &x, &y, &z, &q)) { char id[24]; int n = 0; id[0] = 0; sb_str(id, &n, "__js"); sb_num(id, &n, (uint32_t)web_js_ids++); doc_set_attr(i, "id", id); }
+        i = doc_next(doc_skip(i, t, 0));
+    }
+    int nimg = web_nimgs, nctl = web_nctls, focus = web_focus;
+    for (int k = 0; k < nimg; k++) {
+        const char* src = web_hrefs + web_imgs[k].src;
+        uint32_t h = 2166136261u;
+        while (*src) h = (h ^ (uint8_t)*src++) * 16777619u;
+        wj->img_keep[k].hash = h; wj->img_keep[k].st = web_imgs[k].state;
+        wj->img_keep[k].w = web_imgs[k].w; wj->img_keep[k].h = web_imgs[k].h; wj->img_keep[k].px = web_imgs[k].px;
+    }
+    for (int k = 0; k < nctl; k++) {
+        int l = 0; const char* nm = web_hrefs + web_ctls[k].name;
+        while (nm[l] && l < 47) { wj->ctl_keep[k].name[l] = nm[l]; l++; }
+        wj->ctl_keep[k].name[l] = 0;
+        wj->ctl_keep[k].type = web_ctls[k].type; wj->ctl_keep[k].checked = web_ctls[k].checked; wj->ctl_keep[k].sel = web_ctls[k].sel;
+        memcpy(wj->ctl_keep[k].val, web_fval[k], web_fval_len);
+    }
+    web_js_dirty = 0;
+    web_again = 1;
+    web_html(web_doc, web_doc_len);
+    web_again = 0;
+    web_render_gen++;
+    for (int k = 0; k < web_nimgs; k++) {
+        const char* src = web_hrefs + web_imgs[k].src;
+        uint32_t h = 2166136261u;
+        while (*src) h = (h ^ (uint8_t)*src++) * 16777619u;
+        for (int j = 0; j < nimg; j++) if (wj->img_keep[j].hash == h && wj->img_keep[j].st) {
+            web_imgs[k].state = wj->img_keep[j].st; web_imgs[k].px = wj->img_keep[j].px;
+            web_imgs[k].w = wj->img_keep[j].w; web_imgs[k].h = wj->img_keep[j].h;
+            break;
+        }
+    }
+    for (int k = 0, from = 0; k < web_nctls; k++) {   // the same name and kind, in the same order
+        for (int j = from; j < nctl; j++) {
+            if (wj->ctl_keep[j].type != web_ctls[k].type || strcmp(wj->ctl_keep[j].name, web_hrefs + web_ctls[k].name)) continue;
+            memcpy(web_fval[k], wj->ctl_keep[j].val, web_fval_len);
+            web_ctls[k].checked = wj->ctl_keep[j].checked;
+            if (wj->ctl_keep[j].sel < web_ctls[k].nopt) web_ctls[k].sel = wj->ctl_keep[j].sel;
+            wj->ctl_keep[j].type = -1;                // used
+            if (focus == j) web_focus = k;
+            from = j + 1;
+            break;
+        }
+    }
+    if (focus == -2) web_focus = -2;
+    web_img_next = 0;
+}
+
+// after scripts ran: show what they changed, go where they asked
+static void web_js_after(void) {
+    if (!web_js_on) return;
+    JsVal l = js_get(js_global(), "location");   // window.location = "..." replaced the object
+    if (!js_same(l, web_locv)) { char h[256]; js_cstr(l, h, sizeof h); web_resolve(h, web_js_nav); js_set(js_global(), "location", web_locv); }
+    if (web_js_dirty) web_rerender();
+    struct Win* w = web_win();
+    if (!w) return;
+    web_clamp(w);
+    inv_win(w);
+    if (web_js_nav[0]) {
+        char u[256];
+        strcpy(u, web_js_nav); web_js_nav[0] = 0;
+        if (!memcmp(u, "javascript:", 11)) return;
+        web_go(w, u, 1);
+    }
+}
+
+// sends an event to the element at p (-1: the document), then to the elements around it, the
+// document and the window. key: a key code for key events. returns 1 if a handler cancelled the default
+static int web_fire(const char* type, int p, int key) {
+    if (!web_js_on) return 0;
+    if (web_js_dirty) web_rerender();
+    static int anc[96];
+    int na = p >= 0 ? doc_ancestors(p, anc, 96) : 0;
+    JsVal path = js_arr(), hv[97];
+    int nh = 0;
+    if (p >= 0) hv[nh++] = el_val(p);
+    for (int k = na - 1; k >= 0; k--) {              // innermost first; only elements with an id can have handlers
+        int x, y, z, q;
+        if (doc_attr_at(anc[k], "id", &x, &y, &z, &q)) hv[nh++] = el_val(anc[k]);
+    }
+    for (int k = 0; k < nh; k++) js_push(path, hv[k]);
+    js_push(path, web_docv);
+    js_push(path, js_global());
+    char kn[16] = ""; int code = 0;
+    if (key) {
+        static const struct { int k; const char* n; int c; } map[] = {
+            { '\n', "Enter", 13 }, { '\b', "Backspace", 8 }, { 27, "Escape", 27 }, { '\t', "Tab", 9 }, { ' ', " ", 32 },
+            { KEY_LEFT, "ArrowLeft", 37 }, { KEY_UP, "ArrowUp", 38 }, { KEY_RIGHT, "ArrowRight", 39 }, { KEY_DOWN, "ArrowDown", 40 },
+            { KEY_DEL, "Delete", 46 }, { KEY_HOME, "Home", 36 }, { KEY_END, "End", 35 }, { KEY_PGUP, "PageUp", 33 }, { KEY_PGDN, "PageDown", 34 }, { 0, 0, 0 } };
+        for (int i = 0; map[i].n; i++) if (map[i].k == key) { strcpy(kn, map[i].n); code = map[i].c; }
+        if (!kn[0] && key >= 33 && key < 127) { kn[0] = (char)key; kn[1] = 0; code = key >= 'a' && key <= 'z' ? key - 32 : key; }
+    }
+    JsVal args[4] = { js_str(type, -1), path, key ? js_str(kn, -1) : js_undef(), js_int(code) };
+    int err = 0;
+    JsVal r = js_call_fn(js_get(js_global(), "__fire"), js_undef(), args, 4, &err);
+    if (err) web_js_err();
+    web_js_after();
+    return !err && js_truthy(r);
+}
+
+// runs the page's scripts in order; one with src="" is fetched first (web_poll comes back here)
+static void web_js_run(void) {
+    while (web_js_on) {
+        if (web_js_dirty) web_rerender();
+        if (!web_nscr) {
+            if (!web_js_loaded) {                     // all ran: the page has loaded
+                web_js_loaded = 1;
+                if (!memcmp(web_status, "loading script", 14)) strcpy(web_status, "done");
+                web_js_wpos = -1;
+                web_fire("DOMContentLoaded", -1, 0);
+                int b = doc_find_tag("body"), x, y, z, q;
+                web_fire("load", b >= 0 && doc_attr_at(b, "onload", &x, &y, &z, &q) ? b : -1, 0);
+            }
+            break;
+        }
+        int tag = wj->scr[0].tag, a = wj->scr[0].a, b = wj->scr[0].b, src = wj->scr[0].src;
+        web_doc[tag + 1] = 'x';                       // <script> -> <xcript>: done (same length, nothing moves)
+        web_js_wpos = wj->scr[0].end;
+        web_nscr--;
+        memmove(&wj->scr[0], &wj->scr[1], (uint32_t)web_nscr * sizeof wj->scr[0]);
+        if (src >= 0) {
+            char url[256];
+            web_resolve(web_hrefs + src, url);
+            if (url[0] && net_fetch_start(url, web_page, web_page_cap)) {
+                web_loading = 3;
+                int n = 0; web_status[0] = 0; sb_str(web_status, &n, "loading script "); sb_str(web_status, &n, url);
+                return;                               // web_poll runs it when it arrives, then comes back
+            }
+            char m[300]; int n = 0; m[0] = 0; sb_str(m, &n, "couldn't load script "); sb_str(m, &n, web_hrefs + src);
+            web_log(m, n);
+            continue;
+        }
+        JsVal r;
+        if (js_eval(web_doc + a, b - a, &r)) web_js_err();
+        if (!js_alive()) web_js_on = 0;
+    }
+    web_js_after();
+}
+
+// the page arrived (in web_page): keep its html in web_doc and start its scripts
+static void web_js_start(int len) {
+    web_js_on = web_js_loaded = 0;
+    web_js_wpos = -1; web_nel = 0; web_js_ids = 0; web_js_nav[0] = 0;
+    if (wj) memset(wj->timers, 0, sizeof wj->timers);
+    if (!web_jsmem || len + 65536 > web_doc_cap) { web_html(web_page, len); return; }   // too big for scripts: just the text
+    memcpy(web_doc, web_page, (uint32_t)len);
+    web_doc_len = len; web_doc[len] = 0;
+    web_nimgs = web_nctls = web_pool_used = 0; web_focus = -1;   // nothing of the last page carries over
+    js_reset(web_jsmem, web_jsmem_size, pit_ticks * 2654435761u + 1);
+    web_js_on = js_alive() && web_js_globals();
+    if (!web_js_on) { web_html(web_page, len); return; }
+    web_rerender();
+    if (web_nscr || web_nspans) {
+        int n = 0; char m[300]; m[0] = 0; sb_str(m, &n, "-- "); sb_str(m, &n, web_cur);
+        web_log(m, n);
+    }
+    web_js_run();
+}
+
+// about:console: what the page's scripts logged
+static void web_show_console(void) {
+    web_js_on = 0;
+    int n = 0;
+    const char* head = "<title>console</title><h2>script console</h2><pre>";
+    while (head[n]) { web_page[n] = head[n]; n++; }
+    for (int i = 0; i < web_log_len && n < web_page_cap - 64; i++) {
+        char c = wj->log[i];
+        if (c == '<') { memcpy(web_page + n, "&lt;", 4); n += 4; }
+        else if (c == '&') { memcpy(web_page + n, "&amp;", 5); n += 5; }
+        else web_page[n++] = c;
+    }
+    if (!web_log_len) { memcpy(web_page + n, "(nothing logged yet)", 20); n += 20; }
+    memcpy(web_page + n, "</pre>", 6); n += 6;
+    web_html(web_page, n);
+    strcpy(web_cur, "about:console"); web_set_addr(web_cur); web_scroll = 0;
+    strcpy(web_status, "console");
+}
+
+// a javascript: link
+static void web_js_url(const char* code) {
+    if (!web_js_on) { strcpy(web_status, "scripts are off on this page"); return; }
+    char* b = wj->scratch;
+    int n = 0;
+    for (; *code && n < 60000; code++) {
+        if (*code == '%' && code[1] && code[2]) {
+            int h = lc(code[1]), l = lc(code[2]);
+            int hv = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 87 : -1, lv = l >= '0' && l <= '9' ? l - '0' : l >= 'a' && l <= 'f' ? l - 87 : -1;
+            if (hv >= 0 && lv >= 0) { b[n++] = (char)(hv * 16 + lv); code += 2; continue; }
+        }
+        b[n++] = *code;
+    }
+    JsVal r;
+    if (js_eval(b, n, &r)) web_js_err();
+    web_js_after();
+}
+// a form is about to be sent: its onsubmit can stop it
+static void web_js_submit(struct Win* w, int f, int btn) {
+    if (web_js_on && f >= 0) {
+        int gen = web_render_gen;
+        if (web_fire("submit", web_forms[f].src, 0) || web_loading == 1 || !web_js_on || f >= web_nforms) return;
+        if (gen != web_render_gen) btn = -1;          // the page changed: the pressed button may have moved
+    }
+    web_submit(w, f, btn);
+}
+
 static int web_typable(int k) { int t = web_ctls[k].type; return t == f_text || t == f_pass || t == f_area; }
 
 static void web_press(struct Win* w) {
@@ -3048,11 +4518,14 @@ static void web_press(struct Win* w) {
         web_page_by(w, my < py + ph / 2 ? -(rows - 2) : rows - 2);
         return;
     }
+    if (web_js_on) { web_focus = -2; inv_win(w); }   // the page has the keyboard: its scripts see the keys
     int r = (my - py - 4) / 16;
     if (my < py + 4 || r >= web_rows || mx < web_row_x[r]) return;
     int c = (mx - web_row_x[r]) / web_row_cw[r];
     if (c >= web_row_len[r]) return;
     int o = web_row_off[r] + (web_text[web_row_off[r]] == '\1' ? 0 : c);   // an image is one character
+    int tgt = -1;                                     // the innermost element with an id under the click
+    if (web_js_on) for (int i = web_nspans - 1; i >= 0; i--) if (wj->spans[i].a <= o && o < wj->spans[i].b) { tgt = wj->spans[i].tag; break; }
     if (web_text[o] == '\2') {                        // a form control
         int k = 0;
         while (k < web_nctls && web_ctls[k].b <= o) k++;
@@ -3065,24 +4538,40 @@ static void web_press(struct Win* w) {
                 if (web_ctls[j].type == f_radio && web_ctls[j].form == web_ctls[k].form && !strcmp(web_hrefs + web_ctls[j].name, web_hrefs + web_ctls[k].name)) web_ctls[j].checked = 0;
             web_ctls[k].checked = 1;
         } else if (t == f_select && web_ctls[k].nopt) web_ctls[k].sel = (web_ctls[k].sel + 1) % web_ctls[k].nopt;
-        else if (t == f_submit) { web_submit(w, web_ctls[k].form, k); return; }
         inv_win(w);
+        if (web_js_on) {
+            int gen = web_render_gen, src = web_ctls[k].src, form = web_ctls[k].form;
+            int no = web_fire("click", src, 0);
+            if (gen != web_render_gen) return;        // shortcut: a click handler that changed the page skips the default
+            if (no && t == f_check) web_ctls[k].checked ^= 1;
+            else if (!no && (t == f_check || t == f_radio || t == f_select)) { web_fire("input", src, 0); web_fire("change", src, 0); }
+            else if (!no && t == f_submit) web_js_submit(w, form, k);
+            return;
+        }
+        if (t == f_submit) web_submit(w, web_ctls[k].form, k);
         return;
     }
     for (int i = 0; i < web_nlinks; i++) {
         if (o < web_links[i].a || o >= web_links[i].b) continue;
+        const char* href = web_hrefs + web_links[i].h;
         char to[256];
-        web_resolve(web_hrefs + web_links[i].h, to);
+        if (web_js_on && web_fire("click", tgt, 0)) return;
+        if (!memcmp(href, "javascript:", 11)) { web_js_url(href + 11); return; }
+        if (href[0] == '#') return;
+        web_resolve(href, to);
         if (to[0]) web_go(w, to, 1);
         else { strcpy(web_status, "that kind of link can't be opened here"); inv_win(w); }
         return;
     }
+    if (web_js_on) web_fire("click", tgt, 0);
 }
 
 static void web_key(struct Win* w, int k) {
     int rows = web_view_rows(w);
+    if (web_js_on && web_focus != -1 && web_fire("keydown", web_focus >= 0 ? web_ctls[web_focus].src : -1, k)) return;   // scripts see the key first
+    if (web_focus >= web_nctls) web_focus = -2;       // a script's change took the field away
     if (k == '\t') {                                  // tab: next text field (after the last: the address bar)
-        int j = web_focus + 1;
+        int j = web_focus < 0 ? 0 : web_focus + 1;
         while (j < web_nctls && !web_typable(j)) j++;
         web_focus = j < web_nctls ? j : -1;
         return;
@@ -3090,11 +4579,12 @@ static void web_key(struct Win* w, int k) {
     if (web_focus >= 0) {                             // typing into a form field
         char* v = web_fval[web_focus];
         int n = (int)strlen(v);
-        if (k == '\n') { web_submit(w, web_ctls[web_focus].form, -1); return; }
-        if (k == 27) { web_focus = -1; return; }
-        if (k == '\b') { if (n) v[n - 1] = 0; return; }
-        if (k >= 32 && k < 127) { if (n < web_fval_len - 1) { v[n] = (char)k; v[n + 1] = 0; } return; }
+        if (k == '\n') { web_js_submit(w, web_ctls[web_focus].form, -1); return; }
+        if (k == 27) { web_focus = web_js_on ? -2 : -1; return; }
+        if (k == '\b') { if (n) v[n - 1] = 0; if (web_js_on) web_fire("input", web_ctls[web_focus].src, 0); return; }
+        if (k >= 32 && k < 127) { if (n < web_fval_len - 1) { v[n] = (char)k; v[n + 1] = 0; } if (web_js_on) web_fire("input", web_ctls[web_focus].src, 0); return; }
     }
+    if (web_focus == -2 && (k == '\n' || k == 27 || k == '\b' || (k >= 32 && k < 127))) return;   // the page has the keyboard, not the bar
     if (k == '\n') { char to[256]; web_addr[web_alen] = 0; web_from_input(web_addr, to); web_go(w, to, 1); return; }
     if (k == 27) { web_set_addr(web_cur); return; }
     if (k == '\b') { if (web_sel) web_alen = 0; else if (web_alen) web_alen--; web_addr[web_alen] = 0; web_sel = 0; return; }

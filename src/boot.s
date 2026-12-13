@@ -56,8 +56,9 @@ irq0_handler:
 
 .section .bss
 .align 16
+.global stack_bottom
 stack_bottom:
-    .skip 16384
+    .skip 524288                # 512 kb: the javascript interpreter recurses (it guards the last 96 kb)
 stack_top:
 
 

@@ -149,7 +149,12 @@ for, press enter, click blue links, `<` goes back. http and https both work: htt
 [bearssl](https://bearssl.org) (tls 1.2, in `third_party/bearssl`) and checks every site's certificate
 against mozilla's list of trusted authorities (`third_party/certs/cacert.pem`, from curl.se; build.py
 turns it into `src/ca_roots.c`, so replace that file to update the list). searches go to
-[frogfind](http://frogfind.com), a simple search page. no javascript.
+[frogfind](http://frogfind.com), a simple search page.
+pages run their **javascript** with kittix's own interpreter (`src/js.c`, `src/js_lib.c`, written from scratch,
+no outside code): scripts can read and change the page (getElementById, querySelector, innerHTML, classList,
+style, createElement, ...), handle clicks, keys and form submits, and use timers and localStorage. numbers are
+fixed point (about 6 digits after the point), there is no layout (sizes read as 0), no canvas, and scripts
+can't fetch from the network. `about:console` shows what scripts logged and their errors. needs 192 mb of ram.
 pages load in the background (the desktop keeps running) and may use all free ram. jpeg images are
 shown, and png; other formats (gif, webp, svg) show their alt text.
 basic styling: big headings, bold, italic, centering and text colours, from tags and style="" attributes
