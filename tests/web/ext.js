@@ -1,0 +1,1 @@
+window.extRan = 42;

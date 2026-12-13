@@ -4,22 +4,23 @@ Small 32-bit x86 hobby OS (multiboot kernel, optional Limine ISO).
 
 ## Kittix 1.0
 
-an independent, self-maintaining operating system. what 1.0 means, and where each part lives:
+kittix 1.0 is a small operating system that boots on its own, runs a graphical desktop, keeps your
+files, gets online, compiles its own programs and installs software from its own signed repository:
 
-- boots on its own: bios or uefi, from the iso or installed to the efi partition
+- boots on its own: bios or uefi, from the iso or installed to the efi partition (`build.bat`), or
+  to a whole disk with its own boot sector (`installtod`, bios only)
 - a graphical desktop: windows, a dock, an applications menu, files, notepad, photos, games
 - programs run apart from the kernel: each in its own paged memory, checked at every system call
 - keeps your files: kittix storage on a partition (`mkkfs`, `sync`), saved with checksums in two copies
 - networking and a web browser: dhcp, dns, tcp, https with certificate checks, html, css and javascript
-- compiles its own programs: `cc hello.c -o hello`
+- compiles its own programs: `cc hello.c -o hello`, and the compiler compiles itself
 - its own package manager, `pkg`, with a desktop window (applications > packages)
 - installs and updates software from its own signed online repository (`repository/` in this repo)
 
-tested for 1.0 in qemu, start to finish: `pkg refresh`, `search hello`, `install hello`, `hello`,
-`list`, `upgrade`, `remove hello`, then a reboot with kittix storage: the installed packages, their
-files (`pkg verify`) and the removals were all as left. known limits: the desktop waits while pkg
-downloads; the packages window does not scroll (about 8 packages fit); packages are 32-bit kittix
-programs and data only.
+how it was tested, and what passed, is in [tests/README.md](tests/README.md); the checklist for
+each objective is in [REPORT.md](REPORT.md). the package format is specified in
+[docs/kpkg.md](docs/kpkg.md). every test ran in qemu (bios and uefi); none of the 1.0 tests ran on
+physical hardware.
 
 ## Windows (native, no WSL/MSYS2)
 
@@ -217,7 +218,7 @@ show "(file was deleted)".
 | key | action |
 |-----|--------|
 | F1  | focus next window |
-| F2  | new terminal (runs normal shell commands, pipes and `>` work) |
+| F2  | new terminal (runs normal shell commands, pipes, `>` and `>>` work) |
 | F3  | new control center |
 | F9  | new notepad (ctrl+s saves `note.txt`) |
 | F4  | close focused window (`exit` also closes a terminal) |
@@ -303,6 +304,59 @@ a new terminal.
 --repo` builds every package, writes `repository/repo.db` and signs it with the private key in
 `~/.kittix/repo-signing-key.txt`, which never goes into git. commit and push `repository/` and every
 kittix sees it (github's cdn can take a few minutes). raise `version=` to publish an update.
+
+### installing
+
+- **try it without installing:** `run-vm.bat` (uefi) or `run-vm.bat bios` boots `kittix.iso` in qemu.
+  `kittix.iso` also boots from a cd or a usb stick written with any image writer.
+- **next to windows (uefi):** `build.bat` builds the iso and copies kittix into this pc's efi
+  partition; pick kittix from the firmware's boot menu (often f12). windows is not changed.
+- **a whole disk (bios):** boot the iso, leave the desktop (f10) and run `sudo installtod ata0-master`
+  (`lsblk` names the disks). it erases that disk and writes kittix's own boot sector and kernel
+  there; it asks three times first. it only knows ide disks on the first ide channel and bios boot.
+- then make kittix storage (see "keeping files across reboots") so your files and packages are kept.
+
+### updating
+
+`sudo pkg update` shows newer packages, `sudo pkg upgrade` installs them, and the desktop tells you at
+login when updates are waiting. the system itself (kernel, desktop, `/bin`) is not a package: to
+update it, build or download a newer `kittix.iso` and boot or install that. your kittix storage, and
+the packages saved in it, carry over.
+
+### supported hardware
+
+- an x86 pc or vm (kittix runs in 32-bit mode), bios or 64-bit uefi (through limine). the 1.0 tests
+  used 768 mb to 2 gb of ram; the browser needs 192 mb
+- disks: ide/ata and nvme. no usb storage, no sata ahci in ahci mode.
+- network: intel e1000 family and realtek rtl8125 wired cards. no wi-fi.
+- input: ps/2 keyboard and mouse, and usb keyboards and mice through xhci (plugged in at boot)
+- screen: vga text mode, bochs vbe (qemu, bochs, virtualbox), vesa on real bios pcs, and the
+  firmware framebuffer on uefi
+
+### known limitations
+
+- 32-bit, one cpu core, no sound, no usb storage, no wi-fi, no unicode font (other scripts show as `?`)
+- the browser is small: no images in css, no fonts, no `fetch`, a subset of javascript
+- the desktop waits while pkg downloads (the packages window shows how much has arrived)
+- packages are 32-bit kittix programs and data only; the system itself is updated by a new iso
+- kittix storage keeps the whole file tree in ram, so it is limited by memory (a quarter of free ram,
+  up to 1 gb), and saves rewrite the whole tree
+- `installtod` disks boot with bios only and must be the first ide disk
+- the c compiler has no floats, unions, switch or function pointers
+
+### recovery
+
+- **storage damaged:** each save goes into the older of two copies. if the newest is damaged, kittix
+  loads the older one and says so at login and in `sync`. if both are damaged it starts with defaults
+  and does not save over them; `sudo mkkfs` the partition again to start over (that erases it).
+- **storage from another kittix version:** it is not used or written, and kittix says so at login.
+- **a package broke something:** `pkg verify` checks every installed file; `sudo pkg remove <name>`
+  takes it away again, and `sudo pkg install <name>` puts back a clean copy.
+- **a program hangs:** close its window, or end it in the task manager (applications > task manager).
+- **kittix won't start from the efi partition:** pick windows (or your usual system) in the firmware
+  boot menu; kittix only adds its own files and boot entry.
+- **forgot root's password:** boot the iso without your storage disk (defaults: root / root), then
+  copy your files off, or `mkkfs` it again.
 
 ### the c compiler
 

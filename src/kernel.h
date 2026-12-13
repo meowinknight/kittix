@@ -101,7 +101,10 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.0"
+#define KITTIX_VERSION "1.0.1"
+uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
+extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
+int  is_command(const char* name);              // kernel.c: a built-in shell command
 void cmd_pkg(const char* args);                 // pkg.c: the package manager
 struct pkg_row { char name[32], inst[32], avail[32], desc[96]; };   // inst / avail: "" = not installed / not in the repository
 int  pkg_rows(struct pkg_row* r, int max);      // installed and available packages, by name

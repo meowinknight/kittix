@@ -21,6 +21,17 @@
 #define SLOT_MIN_BLOCKS 64
 
 static int vol_disk = -1;                             // -1 = no storage mounted
+char kfs_warning[128];                                // a problem found at boot, for the desktop to show ("" = none)
+// the whole story on the console (and from sync); a short line for the desktop's notification
+static char warn_long[200];
+static void warn(const char* brief, const char* a, const char* b, const char* c) {
+    const char* part[4] = { "storage: ", a, b, c };
+    int n = 0;
+    for (int i = 0; i < 4; i++) for (const char* t = part[i]; *t && n < (int)sizeof warn_long - 1; t++) warn_long[n++] = *t;
+    warn_long[n] = 0;
+    print(warn_long); print("\n");
+    strcpy(kfs_warning, brief);
+}
 static uint32_t vol_start, slot_blocks;
 static char vol_name[24];
 static uint32_t cur_gen, cur_len, cur_crc;
@@ -242,7 +253,11 @@ int kfs_mount(void) {
         if (is_volume(parts[i].disk, parts[i].start)) { mount(parts[i].disk, parts[i].start, parts[i].name); found = 1; }
     for (int i = 0; i < disk_count && !found; i++)
         if (is_volume(i, 0)) { mount(i, 0, disks[i].name); found = 1; }
-    if (!found) return 0;
+    if (!found) {                                     // kittix storage we can't use: say so, never write to it
+        for (int i = 0; i < part_count; i++) if (disk_rw(parts[i].disk, parts[i].start, blk, 0) && !memcmp(blk, "KITTIXFS", 8)) { warn("storage: made by another kittix version, not used", parts[i].name, " has kittix storage this version can't read; it is left alone", ""); break; }
+        for (int i = 0; i < disk_count && !kfs_warning[0]; i++) if (disk_rw(i, 0, blk, 0) && !memcmp(blk, "KITTIXFS", 8)) warn("storage: made by another kittix version, not used", disks[i].name, " has kittix storage this version can't read; it is left alone", "");
+        return 0;
+    }
 
     uint32_t h[2][4];
     for (int s = 0; s < 2; s++) {
@@ -251,29 +266,45 @@ int kfs_mount(void) {
         if (h[s][0] != 0x544C534Bu || h[s][2] > (slot_blocks - 1) * 4096) h[s][1] = 0;   // not a valid header
     }
     int order[2] = { h[1][1] > h[0][1] ? 1 : 0, h[1][1] > h[0][1] ? 0 : 1 };
+    int bad = 0;                                      // saves that exist but failed their checks
     for (int k = 0; k < 2; k++) {
         int s = order[k];
-        if (h[s][1] == 0 || !slot_check(s, h[s][2], h[s][3])) continue;
+        if (h[s][1] == 0) continue;
+        if (!slot_check(s, h[s][2], h[s][3])) { bad++; continue; }
         int r = slot_apply(s, h[s][2]);
         if (r < 0) {                                  // checked fine but memory ran out: say so, don't save over it
-            print("storage: not enough memory to load your files; nothing will be saved this boot\n");
+            warn("storage: too little memory to load files, saving is off", "not enough memory to load your files from ", vol_name, "; nothing will be saved this boot");
             vol_disk = -1;
             return 0;
         }
-        if (!r) { print("storage: the newest save is damaged, trying the older one\n"); continue; }
+        if (!r) { bad++; continue; }
         cur_gen = h[0][1] > h[1][1] ? h[0][1] : h[1][1];   // the next save must outrank both slots
         cur_slot = s; cur_len = h[s][2]; cur_crc = h[s][3];
-        print("storage: loaded your files from "); print(vol_name); print("\n");
+        if (bad) warn("storage: newest save was damaged, loaded the older one", "the newest save on ", vol_name, " was damaged; loaded the one before it (changes since then are lost)");
+        else { print("storage: loaded your files from "); print(vol_name); print("\n"); }
         return 1;
+    }
+    if (bad) {                                        // keep the damaged saves: no autosave over them this boot
+        warn("storage: every save is damaged, saving is off (see sync)", "every save on ", vol_name, " is damaged, so nothing is saved over them this boot. sudo mkkfs it again to start over");
+        vol_disk = -1;
+        return 0;
     }
     print("storage: "); print(vol_name); print(" has no saved files yet\n");
     return 0;
+}
+
+// bytes the storage can still take, going by the last save (0xFFFFFFFF: no storage, files live in memory only)
+uint32_t kfs_room(void) {
+    if (vol_disk < 0) return 0xFFFFFFFFu;
+    uint32_t cap = (slot_blocks - 1) * 4096;
+    return cur_len < cap ? cap - cur_len : 0;
 }
 
 // ---------------------------------------------------------------- commands
 void cmd_sync(const char* args) {
     (void)args;
     if (vol_disk < 0) {
+        if (warn_long[0]) { print(warn_long); print("\n"); return; }
         print("sync: no kittix storage. make one with `sudo mkkfs <partition>` (see lsblk).\n");
         return;
     }

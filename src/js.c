@@ -2072,8 +2072,15 @@ static JsVal do_eval(void* a) {
     if (js_setjmp(&pj)) { parse_jb = save; return throw_err(P_syntaxerr, perr + 13); }   // perr minus "SyntaxError: "
     Node* prog = parse(ea->s, ea->n);
     parse_jb = save;
-    for (int i = 0; i < prog->nvars; i++) if (!env_find(genv, prog->vars[i]) && !own_prop(G, prog->vars[i])) env_add(genv, prog->vars[i], V_undef(), 0);
-    hoist_funcs(prog->b->list, prog->b->n, genv);
+    // a script's top-level var and function declarations are properties of the global object (window.f),
+    // as in browsers; let / const / class stay in genv
+    for (int i = 0; i < prog->nvars; i++) if (!env_find(genv, prog->vars[i]) && !own_prop(G, prog->vars[i])) def_prop(G, prog->vars[i], V_undef());
+    for (int i = 0; i < prog->b->n; i++) {
+        Node* f = prog->b->list[i];
+        if (f->k != N_FUNDECL) continue;
+        JsVal fn = V_obj(make_fn(f->a, genv));
+        if (env_find(genv, f->name)) env_add(genv, f->name, fn, 0); else def_prop(G, f->name, fn);
+    }
     last_result = V_undef();
     for (int i = 0; i < prog->b->n && !pending; i++) {
         Node* s = prog->b->list[i];

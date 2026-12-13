@@ -1,0 +1,107 @@
+# kittix 1.0 tests
+
+everything here ran in qemu on windows, on throwaway disk images, on 13 december 2026. nothing in this
+file ran on physical hardware. "pass" means the result was checked on screen (qemu screenshots) or
+by a tool, not assumed.
+
+## the tools
+
+- `tests/qemu_drive.py`: types, clicks and takes screenshots in a qemu started with
+  `-qmp tcp:127.0.0.1:4444,server,nowait`.
+- `tests/kfs_tool.py <disk.img> <op>`: reads and damages kittix storage on a disk image: `show`
+  (both saves, checked), `corrupt-newest`, `bad-header-newest`, `bad-record-newest` (valid checksum, bad
+  contents), `torn-older`, `corrupt-both`, `bad-super`.
+- `tests/repo/`: a signed test repository (`repo=https://raw.githubusercontent.com/meowinknight/kittix/main/tests/repo`
+  in `/etc/pkg.conf`). good packages: `kxtest` (crash and isolation checks), `bigdata` (3 mb), `lsclone`,
+  `cyca`/`cycb` (a cycle), `needsghost` (missing dependency). broken ones, made by
+  `tools/make_test_cases.py`: `evil`, `evil2`, `wrongarch`, `toobig`, `badsum`, `rollback`, `notkpkg`, `cut`.
+- `tests/web/js.html`: the browser's javascript test page; serve it with
+  `python -m http.server 8000 --bind 127.0.0.1 --directory tests/web` and open `http://10.0.2.2:8000/js.html`
+  in kittix. it prints "N passed, M failed".
+- `tests/js/`: the javascript engine on the host: `clang -m32 -Isrc tests/js/host.c src/js.c src/js_lib.c -o js_host.exe`,
+  then `js_host.exe tests/js/engine.js` (136 checks).
+
+typical qemu lines (add `-display none` for a headless run):
+
+```
+qemu-system-i386 -m 2G -vga std -cdrom kittix.iso -boot d -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8080-:80 -drive file=disk.img,format=raw,if=ide -qmp tcp:127.0.0.1:4444,server,nowait
+qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=edk2-x86_64-code.fd -cdrom kittix.iso -qmp ...
+```
+
+## results
+
+### packages and repository
+
+| test | result |
+|---|---|
+| refresh, search, install, run, list, upgrade, remove, reboot (official repository, `hello`) | pass (1.0) |
+| path outside /usr (`/usr/bin/../../etc/passwd`, `/etc/evil2`) | refused before writing |
+| wrong architecture (arm) | refused |
+| file claims 2 gb, download shorter than claimed | refused ("cut short") |
+| checksum mismatch | refused |
+| html page instead of a package | refused ("not a kittix package") |
+| download doesn't match the signed list | refused |
+| dependency cycle cyca -> cycb -> cyca | refused, names the cycle |
+| missing dependency | refused ("no package called ghost") |
+| package named like a built-in command (`ls`) | refused (bug found: it used to win over the command; fixed) |
+| file used as both a file and a folder | refused before writing (bug found: it failed mid-install with a wrong "out of memory" message; fixed) |
+| http repository, unknown host, 404, server not answering, no network link | refused with a clear message; the previous list kept |
+| power off right after an install, and 1 s into one | installed and verified, or nothing half-installed |
+| not enough room in kittix storage (2 mb disk) | refused up front (bug found: it installed and then couldn't save; fixed) |
+| write a c program inside kittix (`echo ... > meow.c`, `>>`), `cc`, `pkg make`, `pkg install`, run, `sync` | pass (bug found: the shell had no `>>`; added) |
+| packages window: search, install, remove, update button (0.9 -> 1.0), result lines | pass |
+| packages window: download progress | the line appears ("downloading: 0 kb"); qemu's network finished the 3 mb within one screenshot, so the count climbing was not seen |
+| login notice "1 package update" | pass |
+
+### processes
+
+| test | result |
+|---|---|
+| null pointer, kernel read, kernel write, another program's memory | "program crashed: page fault", desktop keeps running |
+| bad pointers, bad strings, unknown system calls (999, -1) | the call returns -1, program keeps running |
+| window drawing with a bad buffer | refused, program keeps running |
+| 11 mb allocation | pass |
+| endless loop plus two busy programs | all run; task manager "end" stopped the loop |
+| gui program: closing its window ends it | pass |
+
+### storage
+
+| test | result |
+|---|---|
+| file, folder, edit, new user survive a hard power off | pass |
+| newest save corrupt / bad header / valid checksum but bad contents | older save loaded, warning at login and in `sync` (bug found: it was silent; fixed) |
+| both saves damaged | defaults, nothing saved over them, `sync` explains (bug found: it said "no saved files yet" and overwrote them; fixed) |
+| storage from another version | not used, warning (bug found: silent; fixed) |
+| torn older save | newest loaded; the next save repaired the slot |
+| disk write errors (qemu blkdebug) | "saving FAILED", saves intact afterwards |
+| full disk | handled |
+| power off at 0.02 to 3 s | saves take milliseconds, so no power off landed inside one; the torn write was simulated with kfs_tool instead |
+
+### booting
+
+| test | result |
+|---|---|
+| bios, iso (limine), with storage | pass |
+| uefi, iso, no disk, no network | pass (1280x800 desktop) |
+| uefi, iso, with storage, network link down | pass |
+| `installtod` onto a blank 64 mb image, then boot from that disk alone | pass (bug found: the boot sector staged the whole kernel below 1 mb, which no longer fits since the kernel passed ~576 kb: the installed disk showed garbage. it now loads straight to 16 mb) |
+| `mkkfs` refuses the installed disk, makes storage on a second blank disk, file survives a reboot | pass |
+| `build.bat` install to a real pc's efi partition | not tested for 1.0.1 |
+
+### network and browser
+
+| test | result |
+|---|---|
+| dhcp, ping the router, ping a name, unknown name | pass |
+| https://example.com | pass, no script error (bug found: top-level script functions weren't on `window`, so `element.addEventListener` was undefined and every page using it failed; fixed). other scripts show as `???` |
+| expired and self-signed certificates | refused with a clear message |
+| plain http page with javascript (`tests/web/js.html`) | 14 passed, 0 failed (bug found: `parentElement` of a list item added after others was wrong; fixed) |
+| no network card / link down | clear message in the browser, ping and pkg |
+| remote desktop (`remote`, `curl http://127.0.0.1:8080`) | page served; wrong pin 403; right pin a 1024x768 frame |
+
+### compiler
+
+| test | result |
+|---|---|
+| `cd /src; cc cc.c -o cc1; ./cc1 cc.c -o cc2; cmp cc1 cc2` | same (44456 bytes) |
+| `./cc2 hello.c -o h3; ./h3` | runs |

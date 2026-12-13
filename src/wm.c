@@ -493,6 +493,7 @@ static int term_try_prog(struct Win* w, const char* line) {
     while (*line == ' ') line++;
     while (*line && *line != ' ' && n < 63) name[n++] = *line++;
     name[n] = 0;
+    if (is_command(name)) return 0;                   // built-in commands win, as in the text shell
     struct FSNode* f = prog_find(name);
     if (!f) return 0;
     prog_gui = &wm_hooks;
@@ -3448,6 +3449,10 @@ static int doc_ancestors(int p, int* out, int max) {
         }
         i = doc_next(e);
     }
+    if (p >= 0 && web_doc[p] == '<' && web_doc[p + 1] != '/') {   // p itself closes an open sibling: <li>a<li>p
+        doc_name(p, t);
+        if (doc_implicit(t) && n) { doc_name(out[n - 1], u); if (!strcmp(u, t)) n--; }
+    }
     return n;
 }
 
@@ -5893,14 +5898,14 @@ static void draw_pkgs(struct Win* w) {
         if (y < 0) break;
         struct pkg_row* r = &pk_rows[pk_show[i]];
         gfx_text_font(font_bold, ox + 12, y + 2, r->name, col_white);
-        gfx_clip_push(ox + 12, y + 18, cw - 250, 20);
-        gfx_text(ox + 12, y + 20, r->desc, 0x8A8A8A, gfx_none);
-        gfx_clip_pop();
         char v[80]; int n = 0; v[0] = 0;
         if (r->inst[0]) { sb_str(v, &n, r->inst); sb_str(v, &n, pkg_newer(r->avail, r->inst) ? " -> " : " installed"); if (pkg_newer(r->avail, r->inst)) sb_str(v, &n, r->avail); }
         else sb_str(v, &n, r->avail);
-        int up = pkg_newer(r->avail, r->inst);
-        gfx_text(ox + cw - 106 - (up ? 88 : 0) - gfx_text_w(v), y + 10, v, col_bar_text, gfx_none);
+        int up = pkg_newer(r->avail, r->inst), vx = ox + cw - 106 - (up ? 88 : 0) - gfx_text_w(v);
+        gfx_clip_push(ox + 12, y + 18, vx - ox - 24, 20);   // the description stops before the version
+        gfx_text(ox + 12, y + 20, r->desc, 0x8A8A8A, gfx_none);
+        gfx_clip_pop();
+        gfx_text(vx, y + 10, v, col_bar_text, gfx_none);
         if (up) pk_button(ox + cw - 180, y + 6, 80, "update", col_accent);
         pk_button(ox + cw - 92, y + 6, 80, r->inst[0] ? "remove" : "install", r->inst[0] ? 0x8C2B2B : col_accent);
     }
@@ -6355,6 +6360,7 @@ void cmd_wm(const char* args) {
     remote_frame = remote_frame_make;
     rm_w = 0;                                         // the phone gets a whole screen first
     { char hi[48]; int n = 0; hi[0] = 0; sb_str(hi, &n, "welcome, "); sb_str(hi, &n, users[current_user].name); notify(hi); }
+    if (kfs_warning[0]) notify(kfs_warning);
     pkgs_load();                                      // updates known from the last pkg refresh (no network here)
     { int up = 0; for (int i = 0; i < pk_n; i++) if (pkg_newer(pk_rows[i].avail, pk_rows[i].inst)) up++;
       if (up) { char t[64]; int n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)up); sb_str(t, &n, up == 1 ? " package update: applications > packages" : " package updates: applications > packages"); notify(t); } }

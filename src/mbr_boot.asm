@@ -8,13 +8,14 @@
 ;      The kernel is stored as a raw byte blob starting at a fixed LBA
 ;      (KERNEL_START_LBA below), NOT inside a filesystem. installtod (running
 ;      inside Kittix) writes it there directly when it installs.
-;   3. Reads it into a low staging buffer (0x10000) since real mode can't
-;      cleanly address 1MB+ without the classic (and fragile) A20 segment
-;      wraparound trick.
-;   4. Enables the A20 line, sets up a flat GDT, enters 32-bit protected mode.
-;   5. Copies the loaded image from the staging buffer up to 0x1000000 (16MB),
-;      which is where the kernel's linker script expects to run (`. = 16M;`
-;      in linker.ld -- must match).
+;   3. Enables A20 and switches to "unreal mode" (es keeps a flat 4GB limit
+;      back in real mode), then reads each sector straight to 0x1000000
+;      (16MB), where the kernel's linker script expects to run (`. = 16M;`
+;      in linker.ld -- must match). The old way, staging the whole image at
+;      0x10000, ran over video memory and the BIOS once the kernel passed
+;      ~576KB.
+;   4. Enters 32-bit protected mode.
+;   5. (no copy needed any more)
 ;   6. Zero-fills a window right after the copied image, standing in for
 ;      what a real ELF loader would do for .bss (our kernel's 5MB heap
 ;      lives there and must start zeroed, same contract as kmalloc relies on
@@ -43,7 +44,6 @@ BITS 16
 ORG 0x7C00
 
 KERNEL_START_LBA      equ 1        ; kernel blob starts right after the MBR sector
-STAGING_SEGMENT        equ 0x1000   ; 0x1000:0x0000 = physical 0x10000
 KERNEL_LOAD_ADDR        equ 0x1000000 ; must match linker.ld's `. = 16M;`
 BSS_ZERO_WINDOW_BYTES equ 0x2000000 ; zero 32MB after the image (bss: back buffer, heap, usb + web buffers; linker.ld asserts it fits)
 
@@ -61,28 +61,34 @@ start:
     mov si, msg_loading
     call print_string
 
-    ; --- Read the kernel image via ATA PIO (primary bus, master drive) ---
-    ; Assumes the install target is the primary master -- true for the
-    ; simple single-disk case installtod targets.
-    mov ax, STAGING_SEGMENT
-    mov es, ax
-    xor bx, bx                  ; es:bx = destination = 0x1000:0x0000
-
-    mov eax, KERNEL_START_LBA
-    mov cx, [kernel_sector_count_patch]
-    call ata_read_sectors_lba28
-
-    mov si, msg_ok
-    call print_string
-
     ; --- Enable A20 (fast gate, port 0x92) ---
     in al, 0x92
     or al, 2
     out 0x92, al
 
-    ; --- Enter protected mode ---
+    ; --- Unreal mode: load es with the flat 4GB data descriptor, drop back to real mode.
+    ; es keeps its 4GB limit, so [es:edi] reaches 16MB. Interrupts stay off until protected mode.
     cli
     lgdt [gdt_descriptor]
+    mov eax, cr0
+    or al, 1
+    mov cr0, eax
+    mov bx, DATA_SEG
+    mov es, bx
+    and al, 0xFE
+    mov cr0, eax
+    xor bx, bx
+    mov es, bx                  ; base 0 again; the cached 4GB limit stays
+
+    ; --- Read the kernel image via ATA PIO (primary bus, master drive) ---
+    ; Assumes the install target is the primary master -- true for the
+    ; simple single-disk case installtod targets.
+    mov edi, KERNEL_LOAD_ADDR
+    mov eax, KERNEL_START_LBA
+    mov cx, [kernel_sector_count_patch]
+    call ata_read_sectors_lba28
+
+    ; --- Enter protected mode ---
     mov eax, cr0
     or eax, 1
     mov cr0, eax
@@ -90,7 +96,7 @@ start:
 
 ; ----------------------------------------------------------------------------
 ; ata_read_sectors_lba28
-;   in:  eax = starting LBA, cx = sector count, es:bx = destination buffer
+;   in:  eax = starting LBA, cx = sector count, es:edi = destination (unreal mode)
 ;   Reads sectors from the primary ATA bus, master drive, via PIO polling.
 ;   Real-mode only; safe because ATA PIO is plain port I/O, not memory-mapped.
 ; ----------------------------------------------------------------------------
@@ -148,13 +154,9 @@ ata_read_sectors_lba28:
     mov cx, 256                  ; 256 words = 512 bytes
 .read_word:
     in ax, dx
-    mov [es:bx], ax
-    add bx, 2
+    mov [es:edi], ax
+    add edi, 2
     loop .read_word
-    mov ax, es
-    add ax, 0x20     ; Advance segment by 512 bytes (0x20 * 16 = 512)
-    mov es, ax
-    xor bx, bx
     pop eax
     pop cx
     inc eax
@@ -183,7 +185,6 @@ print_string:
 
 boot_drive: db 0
 msg_loading: db "Kittix bootloader: reading kernel...", 13, 10, 0
-msg_ok: db "OK, entering protected mode...", 13, 10, 0
 
 ; ----------------------------------------------------------------------------
 ; GDT: flat 4GB code + data segments, matches what boot.s / kernel_main
@@ -212,10 +213,6 @@ DATA_SEG equ gdt_data - gdt_start
 ; partition table region) -- installtod also writes a partition entry there
 ; and zeroes the rest of that region, which would silently wipe these
 ; fields if they overlapped it.
-kernel_sector_count_patch: dw 0
-kernel_byte_count_patch:   dd 0
-kernel_entry_offset_patch: dd 0
-
 BITS 32
 protected_mode_entry:
     mov ax, DATA_SEG
@@ -229,19 +226,6 @@ protected_mode_entry:
     ; CHECKPOINT 1: prove we made it into 32-bit protected mode at all.
     ; Writes green 'P' directly to the top-left of VGA text memory.
     mov word [0xB8000], 0x2F50
-
-    ; --- Copy the loaded kernel image from the staging buffer (0x10000)
-    ; up to 0x1000000, where it's linked to run. ---
-    mov ecx, [kernel_byte_count_patch]
-
-    mov esi, 0x10000
-    mov edi, KERNEL_LOAD_ADDR
-    add ecx, 3
-    shr ecx, 2                     ; round up to whole dwords
-    rep movsd
-
-    ; CHECKPOINT 2: prove the copy loop finished.
-    mov word [0xB8002], 0x2F43
 
     ; --- Zero-fill the BSS window right after the copied image ---
     mov edi, KERNEL_LOAD_ADDR
@@ -271,6 +255,11 @@ protected_mode_entry:
 
 ; installtod writes the partition table over bytes 446-509, so all code must end before it.
 ; (nasm stops with a negative "times" count if it ever grows past that.)
-times 446 - ($ - $$) db 0
+; The patch fields sit at fixed offsets 436-445 (installtod writes them there), right before the table.
+times 436 - ($ - $$) db 0
+BITS 16
+kernel_sector_count_patch: dw 0     ; offset 436
+kernel_byte_count_patch:   dd 0     ; offset 438
+kernel_entry_offset_patch: dd 0     ; offset 442
 times 64 db 0
 dw 0xAA55

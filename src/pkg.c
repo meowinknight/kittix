@@ -275,9 +275,13 @@ static int install_buf(const char* t, uint32_t len, const char* origin) {
         if (n && (n->is_dir || !mine)) { say("pkg: not installed: ", P.files[i].path, " is already there and isn't part of this package"); return 0; }
         char dir[path_max], leaf[32];
         split(P.files[i].path, dir, leaf);
-        if (!strcmp(dir, "/usr/bin")) {               // /bin is searched first: a built-in would hide it
+        if (!strcmp(dir, "/usr/bin")) {               // built-in commands and /bin come first: they would hide it, or it them
             char b[path_max]; b[0] = 0; cat(b, "/bin/"); cat(b, leaf);
-            if (vfs_lookup(b)) { say("pkg: not installed: ", leaf, " is already a built-in program (/bin)"); return 0; }
+            if (vfs_lookup(b) || is_command(leaf)) { say("pkg: not installed: ", leaf, " is already a built-in command or program"); return 0; }
+        }
+        for (int k = 0; k < P.nfiles; k++) {         // one of its own files where a folder of another must go
+            int n = (int)strlen(P.files[i].path);
+            if (!strncmp(P.files[k].path, P.files[i].path, (uint32_t)n) && P.files[k].path[n] == '/') { say("pkg: not installed: the package uses ", P.files[i].path, " as both a file and a folder"); return 0; }
         }
         for (char* c = dir + 1; ; c++) {              // a file where a folder must go
             char save = *c;
@@ -292,6 +296,7 @@ static int install_buf(const char* t, uint32_t len, const char* origin) {
     }
     // 5. memory: the files plus some room for folders and the database entry
     if (total + 64u * 1024 + (uint32_t)P.nfiles * 1024 > heap_size - heap_offset) { say("pkg: not installed: not enough file memory", 0, 0); return 0; }
+    if (total + 4096u + (uint32_t)P.nfiles * 64 > kfs_room()) { say("pkg: not installed: it won't fit in kittix storage (pkg clean, or remove something)", 0, 0); return 0; }
 
     // 6. write. every change is noted in U, so a failure can put everything back
     int nu = 0, ok = 1;
@@ -442,7 +447,7 @@ static void cmd_list(void) {
     for (struct FSNode* c = d ? d->first_child : 0; c && n < 512; c = c->next_sibling) if (!c->is_dir) strcpy(names[n++], c->name);
     for (int i = 1; i < n; i++) for (int j = i; j > 0 && strcmp(names[j - 1], names[j]) > 0; j--) { char t[32]; strcpy(t, names[j]); strcpy(names[j], names[j - 1]); strcpy(names[j - 1], t); }
     for (int i = 0; i < n; i++) if (db_load(names[i])) { print(P.name); print(" "); print(P.version); print("  "); print(P.desc); print("\n"); }
-    if (!n) print("no packages installed. sudo pkg install <file.kpkg> installs one.\n");
+    if (!n) print("no packages installed. pkg search shows what you can install (after pkg refresh).\n");
 }
 static void cmd_info(const char* arg) {
     struct FSNode* f = 0;
@@ -726,6 +731,10 @@ static int run_order(const char* top) {
     for (int i = 0; i < norder; i++) {
         struct rent* e = index_find(order[i]);
         char url[400]; url[0] = 0; cat(url, base); cat(url, "/"); cat(url, e->file);
+        if (e->size * 2 + 8192 > kfs_room()) {      // the download is kept in the cache too, then installed
+            say("pkg: ", e->name, ": not enough room in kittix storage for it (sudo pkg clean, or remove something)");
+            return 0;
+        }
         print("pkg: downloading "); print(e->name); print(" "); print(e->version); print(" ("); print_uint(e->size / 1024 + 1); print(" kb)\n");
         int len;
         char* buf = fetch(url, e->size, &len);
@@ -750,8 +759,9 @@ static int run_order(const char* top) {
         // the downloaded name must be what the index said it is
         int ok = 0;
         const char* perr;
-        if (parse(buf, (uint32_t)len, 0, &perr) >= 0 && !strcmp(P.name, e->name) && !strcmp(P.version, e->version)) ok = install_buf(buf, (uint32_t)len, origin);
-        else say("pkg: ", e->name, ": the package inside isn't the one the list names; not installed");
+        if (parse(buf, (uint32_t)len, 0, &perr) < 0) { print("pkg: "); print(e->name); print(": not installed: "); print(perr); print("\n"); }
+        else if (strcmp(P.name, e->name) || strcmp(P.version, e->version)) say("pkg: ", e->name, ": the package inside isn't the one the list names; not installed");
+        else ok = install_buf(buf, (uint32_t)len, origin);
         as_dep = 0;
         kfree(buf);
         if (!ok) return 0;

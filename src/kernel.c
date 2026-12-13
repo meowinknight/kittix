@@ -1824,19 +1824,20 @@ void cmd_installtod(const char* args) {
     uint8_t sector[512];
     for (int i = 0; i < 512; i++) sector[i] = mbr_boot_template[i];
 
-    sector[308] = (uint8_t)(total_sectors & 0xFF);
-    sector[309] = (uint8_t)((total_sectors >> 8) & 0xFF);
+    // the fields src/mbr_boot.asm keeps at fixed offsets 436-445
+    sector[436] = (uint8_t)(total_sectors & 0xFF);
+    sector[437] = (uint8_t)((total_sectors >> 8) & 0xFF);
 
-    sector[310] = (uint8_t)(image_bytes & 0xFF);
-    sector[311] = (uint8_t)((image_bytes >> 8) & 0xFF);
-    sector[312] = (uint8_t)((image_bytes >> 16) & 0xFF);
-    sector[313] = (uint8_t)((image_bytes >> 24) & 0xFF);
+    sector[438] = (uint8_t)(image_bytes & 0xFF);
+    sector[439] = (uint8_t)((image_bytes >> 8) & 0xFF);
+    sector[440] = (uint8_t)((image_bytes >> 16) & 0xFF);
+    sector[441] = (uint8_t)((image_bytes >> 24) & 0xFF);
 
     uint32_t entry_offset = (uint32_t)(uint8_t*)_start - (uint32_t)_kernel_image_start;
-    sector[314] = (uint8_t)(entry_offset & 0xFF);
-    sector[315] = (uint8_t)((entry_offset >> 8) & 0xFF);
-    sector[316] = (uint8_t)((entry_offset >> 16) & 0xFF);
-    sector[317] = (uint8_t)((entry_offset >> 24) & 0xFF);
+    sector[442] = (uint8_t)(entry_offset & 0xFF);
+    sector[443] = (uint8_t)((entry_offset >> 8) & 0xFF);
+    sector[444] = (uint8_t)((entry_offset >> 16) & 0xFF);
+    sector[445] = (uint8_t)((entry_offset >> 24) & 0xFF);
 
     int pe = 446; // first partition entry offset in a classic MBR
     sector[pe + 0] = 0x80;              // bootable
@@ -2019,6 +2020,11 @@ void cmd_help(const char* args) {
     print("\n");
 }
 
+struct Command command_table[COMMAND_COUNT];
+int is_command(const char* name) {                   // a built-in shell command (they come before programs)
+    for (int i = 0; i < COMMAND_COUNT; i++) if (command_table[i].name && !strcmp(command_table[i].name, name)) return 1;
+    return !strcmp(name, "clear") || !strcmp(name, "exit") || !strcmp(name, "sudo");
+}
 struct Command command_table[COMMAND_COUNT] = {
     { "help", "show system info, or list/describe commands",
         "help                 shows a short intro to the system.\n"
@@ -2183,12 +2189,14 @@ void run_command(const char* cmd, const char* args, int used_sudo) {
 #define MAX_PIPE_STAGES 8
 
 void execute_line(char* line) {
-    // Split off a trailing `> file` redirect target, if present.
+    // Split off a trailing `> file` (or `>> file`, append) redirect target, if present.
     char* redirect_target = (void*)0;
+    int append = 0;
     char* gt = line;
     while (*gt != '\0' && *gt != '>') gt++;
     if (*gt == '>') {
         *gt = '\0';
+        if (gt[1] == '>') { append = 1; gt++; }
         redirect_target = trim(gt + 1);
     }
 
@@ -2240,7 +2248,11 @@ void execute_line(char* line) {
                     target = find_node(redirect_target);
                 }
                 if (target != (void*)0 && !target->is_dir && vfs_can_write(target)) {
-                    if (!vfs_write(target, redir_buffer, (uint32_t)redir_pos)) print("could not write to file: out of memory\n");
+                    uint32_t old = append && target->data ? (target->size ? target->size : (uint32_t)strlen(target->data)) : 0;
+                    char* b = old ? (char*)kmalloc(old + (uint32_t)redir_pos + 1) : redir_buffer;
+                    if (b && old) { memcpy(b, target->data, old); memcpy(b + old, redir_buffer, (uint32_t)redir_pos); }
+                    if (!b || !vfs_write(target, b, old + (uint32_t)redir_pos)) print("could not write to file: out of memory\n");
+                    if (b && old) kfree(b);
                     target->size = 0;
                 } else {
                     print("could not write to file: ");

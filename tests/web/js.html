@@ -1,0 +1,45 @@
+<html><head><title>js test</title>
+<script src="ext.js"></script>
+<script>
+var log = [];
+function ok(name, c) { log.push((c ? 'PASS ' : 'FAIL ') + name); }
+</script>
+</head><body>
+<h1 id="h">waiting</h1>
+<p id="p1" class="a b">hello <b>world</b></p>
+<div id="hide" style="display:none">HIDDEN TEXT</div>
+<ul id="list"><li>one<li>two</ul>
+<p>count: <span id="cnt">0</span> <a href="#" id="inc">[add one]</a> <button onclick="document.getElementById('cnt').textContent = 'reset'">reset</button></p>
+<p>timer: <span id="tm">-</span></p>
+<form id="f" onsubmit="document.getElementById('out').textContent = 'you typed ' + this.querySelector('input').value; return false;">
+<input name="q" value="abc"> <input type="submit" value="go"></form>
+<p id="out">-</p>
+<div id="res"></div>
+<script>
+ok('ext script ran', window.extRan === 42);
+ok('getElementById', document.getElementById('p1').textContent === 'hello world');
+ok('classList', document.getElementById('p1').classList.contains('b'));
+ok('qsa li', document.querySelectorAll('#list li').length === 2);
+var li = document.createElement('li'); li.textContent = 'three <made>'; document.getElementById('list').appendChild(li);
+ok('appendChild', document.querySelectorAll('li').length === 3);
+document.getElementById('h').innerHTML = 'JS <i>works</i>';
+ok('innerHTML', document.getElementById('h').textContent === 'JS works');
+ok('input value', document.querySelector('input[name=q]').value === 'abc');
+localStorage.setItem('k', 'v'); ok('localStorage', localStorage.getItem('k') === 'v');
+ok('parent', li.parentElement.id === 'list');
+document.write('<p id="dw">written by document.write</p>');
+ok('document.write', !!document.getElementById('dw'));
+var n = 0;
+document.getElementById('inc').addEventListener('click', function (e) { e.preventDefault(); n++; document.getElementById('cnt').textContent = n; });
+var t = 0; setInterval(function () { document.getElementById('tm').textContent = ++t; }, 1000);
+console.log('hello from the page');
+// what example.com's script uses (it broke in 1.0: navigator.languages was missing)
+ok('navigator.languages', navigator.languages.some(function (l) { return l.split('-')[0] === 'en'; }));
+var P = [...document.querySelectorAll('p')]; ok('spread of a node list', P.length >= 2);
+ok('find', P.find(function (x) { return x.id === 'p1'; }) === document.getElementById('p1'));
+document.body.prepend(P[0]); ok('prepend', document.body.children[0] === P[0]);
+var fails = log.filter(function (l) { return l.indexOf('FAIL') === 0; }).length;
+log.unshift('<b>' + (log.length - fails) + ' passed, ' + fails + ' failed</b>');
+document.getElementById('res').innerHTML = log.join('<br>');
+</script>
+</body></html>
