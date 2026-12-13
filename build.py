@@ -161,8 +161,9 @@ print(f"programs: {len(table)} built")
 
 # the online package repository (--repo): every repository/src/<name>/ becomes a package. its PKGINFO
 # holds version=, desc=, depends=, optdepends=; a <name>.c is built into /usr/bin/<name>, files under
-# share/ go to /usr/share/<name>/. writes repository/packages/*.kpkg, repository/repo.db, and
-# repo.db.sig: an ecdsa p-256 signature by the key in ~/.kittix/repo-signing-key.txt (never in git),
+# share/ go to /usr/share/<name>/. writes repository/packages/*.kpkg and repository/repo.db, which ends
+# with a sig= line: an ecdsa p-256 signature of everything before it, by the key in
+# ~/.kittix/repo-signing-key.txt (never in git; one file, so a cdn can't pair an old signature with a new list),
 # whose public half is built into kittix (src/pkg.c, repo_key). commit and push repository/ to publish.
 if "--repo" in args:
     import hashlib, time
@@ -200,8 +201,7 @@ if "--repo" in args:
     db = "\n".join(index).encode()
     sig = ecdsa_p256.sign(key, db)
     assert ecdsa_p256.verify(bytes.fromhex(pub), db, sig)
-    Path("repository/repo.db").write_bytes(db)
-    Path("repository/repo.db.sig").write_text(sig.hex() + "\n", newline="\n")
+    Path("repository/repo.db").write_bytes(db + b"\nsig=" + sig.hex().encode() + b"\n")
     print(f"repository: {len(index) - 1} packages, index signed")
 
 # 1-2. Compile + link. SSE/MMX/FPU disabled: the CPU boots with them off.

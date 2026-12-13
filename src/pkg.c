@@ -552,8 +552,8 @@ static void cmd_make(const char* args) {
 
 // ---- the online repository
 // /etc/pkg.conf names it (repo=<address>). its repo.db lists every package with its size and sha-256,
-// and repo.db.sig is an ecdsa p-256 signature of repo.db by the kittix repository key, whose public
-// half is below. so: the signature proves the index is the official one (authenticity), and the
+// and ends with a sig= line: an ecdsa p-256 signature of everything before it by the kittix repository
+// key, whose public half is below. so: the signature proves the index is the official one (authenticity), and the
 // index's checksum proves each downloaded package is exactly the one it lists (integrity). an index
 // that fails the signature is never used, and a package that fails its checksum is never installed.
 // the public half of the repository key (uncompressed p-256 point). the private half signs repo.db
@@ -602,9 +602,15 @@ static int unhex(const char* h, uint8_t* out, int n) {
     for (int i = 0; i < n; i++) { int x = hexval(h[2 * i]), y = hexval(h[2 * i + 1]); if (x < 0 || y < 0) return 0; out[i] = (uint8_t)(x << 4 | y); }
     return 1;
 }
-static int sig_ok(const char* db, uint32_t len, const char* sighex) {
+// checks repo.db's closing sig= line against everything before it. *body: the length of that part
+static int sig_ok(const char* db, uint32_t len, uint32_t* body) {
     uint8_t sig[64], h[32];
-    if (!unhex(sighex, sig, 64)) return 0;
+    int at = (int)len - 1;
+    while (at > 0 && db[at - 1] == '\n') at--;    // past the final newline(s)
+    while (at > 0 && db[at - 1] != '\n') at--;    // the start of the last line
+    if (at <= 0 || len - (uint32_t)at < 4 + 128 || memcmp(db + at, "sig=", 4) || !unhex(db + at + 4, sig, 64)) return 0;
+    len = (uint32_t)at - 1;                           // the signed part ends before the blank line's \n
+    *body = len;
     sha256(db, len, h);
     br_ec_public_key pk = { BR_EC_secp256r1, (unsigned char*)repo_key, sizeof repo_key };
     return br_ecdsa_i31_vrfy_raw(&br_ec_p256_m31, h, 32, &pk, sig, 64) == 1;
@@ -656,10 +662,10 @@ static struct FSNode* cache_file(const char* name, int make) {
 }
 // the saved index, checked again (a file on disk is only as trustworthy as its signature). quiet: no advice
 static int index_load(int quiet) {
-    struct FSNode* db = cache_file("repo.db", 0), *sig = cache_file("repo.db.sig", 0);
-    if (!db || !sig) { if (!quiet) print("pkg: no package list yet: run pkg refresh first\n"); return 0; }
-    uint32_t len = db->size ? db->size : (uint32_t)strlen(db->data);
-    if (!sig_ok(db->data, len, sig->data) || !index_parse(db->data, len)) { print("pkg: the saved package list fails its signature check: run pkg refresh\n"); nR = -1; return 0; }
+    struct FSNode* db = cache_file("repo.db", 0);
+    if (!db) { if (!quiet) print("pkg: no package list yet: run pkg refresh first\n"); return 0; }
+    uint32_t len = db->size ? db->size : (uint32_t)strlen(db->data), body;
+    if (!sig_ok(db->data, len, &body) || !index_parse(db->data, body)) { print("pkg: the saved package list fails its signature check: run pkg refresh\n"); nR = -1; return 0; }
     return 1;
 }
 static struct rent* index_find(const char* name) { for (int i = 0; i < nR; i++) if (!strcmp(R[i].name, name)) return &R[i]; return 0; }
@@ -671,21 +677,19 @@ static void cmd_refresh(void) {
     if (strncmp(base, "https://", 8)) { print("pkg: /etc/pkg.conf: the repository must be an https:// address\n"); return; }
     print("pkg: getting the package list from "); print(base); print("\n");
     url[0] = 0; cat(url, base); cat(url, "/repo.db");
-    int dl, sl;
+    int dl;
+    uint32_t body;
     char* db = fetch(url, 0, &dl);
     if (!db) return;
-    url[0] = 0; cat(url, base); cat(url, "/repo.db.sig");
-    char* sig = fetch(url, 4096, &sl);
-    if (!sig) { kfree(db); return; }
-    int ok = sl >= 128 && sig_ok(db, (uint32_t)dl, sig);
+    int ok = sig_ok(db, (uint32_t)dl, &body);
     if (!ok) print("pkg: the package list's SIGNATURE IS WRONG: it is not from the kittix repository or was\n     changed on the way. ignored; the list you had is kept.\n");
-    else if (!index_parse(db, (uint32_t)dl)) { print("pkg: the package list is signed but malformed; ignored\n"); ok = 0; }
+    else if (!index_parse(db, body)) { print("pkg: the package list is signed but malformed; ignored\n"); ok = 0; }
     if (ok) {
-        struct FSNode* f = cache_file("repo.db", 1), *g = cache_file("repo.db.sig", 1);
-        if (!f || !g || !vfs_write(f, db, (uint32_t)dl) || !vfs_write(g, sig, 128)) { print("pkg: out of file memory\n"); ok = 0; }
+        struct FSNode* f = cache_file("repo.db", 1);
+        if (!f || !vfs_write(f, db, (uint32_t)dl)) { print("pkg: out of file memory\n"); ok = 0; }
         else { print("pkg: "); print_uint((uint32_t)nR); print(" packages available (signature checked)\n"); kfs_save(0); }
     }
-    kfree(db); kfree(sig);
+    kfree(db);
     if (!ok) nR = -1;
 }
 
@@ -815,7 +819,7 @@ static void cmd_clean(void) {
     int n = 0;
     for (struct FSNode* c = d ? d->first_child : 0; c; ) {
         struct FSNode* next = c->next_sibling;
-        if (!c->is_dir && strcmp(c->name, "repo.db") && strcmp(c->name, "repo.db.sig") && vfs_delete(c)) n++;
+        if (!c->is_dir && strcmp(c->name, "repo.db") && vfs_delete(c)) n++;
         c = next;
     }
     print("pkg: removed "); print_uint((uint32_t)n); print(" downloaded packages from /var/cache/pkg\n");

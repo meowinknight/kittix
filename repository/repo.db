@@ -1,5 +1,5 @@
 KREPO 1
-generated=1797172614
+generated=1797172876
 
 name=catfact
 version=1.0
@@ -27,3 +27,5 @@ depends=
 file=packages/hello-1.1.kpkg
 size=787
 sha256=5a03f265496568378a4b0016082c29f611293b99e7fab364c20a80ad89a53c61
+
+sig=750bc52f0772bed4f1b486f2e8c9cd8706f6b72fd44727fa7f87a9b26483ffd3685c6b4bdbd221190e7d2ff731b77220dde7ac6a0e20797038aebc146d8d1b87

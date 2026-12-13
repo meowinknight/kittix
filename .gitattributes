@@ -11,5 +11,4 @@
 *.iso binary
 *.img binary
 repository/repo.db -text
-repository/repo.db.sig -text
 repository/packages/** -text
