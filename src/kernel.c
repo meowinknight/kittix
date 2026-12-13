@@ -669,7 +669,7 @@ static int resolve_parent(const char* path, struct FSNode** parent, char* leaf) 
 }
 
 // mkdir -p: creates every missing directory on the way (check = obey permissions)
-static struct FSNode* ensure_path(const char* path, int check) {
+struct FSNode* ensure_path(const char* path, int check) {
     struct FSNode* cur = (path[0] == '/') ? root_dir : current_dir;
     char comp[32];
     while (*path) {
@@ -1532,7 +1532,7 @@ struct Command {
     int requires_sudo;
     void (*handler)(const char* args);
 };
-#define COMMAND_COUNT 30
+#define COMMAND_COUNT 31
 extern struct Command command_table[COMMAND_COUNT];
 
 // Holds the text piped in from the previous pipeline stage (e.g. `ls | grep foo`).
@@ -2100,6 +2100,12 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                                     "and gets an address (and dns server) by dhcp. needs a wired intel e1000-family\n"
                                                                                     "or realtek rtl8125 card; wi-fi is not supported.",
                                                                                     0, cmd_ping },
+                                                                                { "pkg", "install, remove and check software packages (.kpkg)",
+                                                                                    "pkg install <file.kpkg> - checks and installs a package (sudo). pkg remove [-f] <name>\n"
+                                                                                    "removes one, refusing if another package needs it (-f: anyway). pkg list, pkg info\n"
+                                                                                    "<name or file>, pkg verify [name] checks installed files against their checksums.\n"
+                                                                                    "pkg make <name> <version> <program> [description] packages a program you built.",
+                                                                                    0, cmd_pkg },
                                                                                 { "sync", "save files to kittix storage now",
                                                                                     "sync - saves every file, folder and user to kittix storage right away and says how\n"
                                                                                     "much was written. Saving also happens automatically; see mkkfs.",

@@ -101,6 +101,8 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
+void cmd_pkg(const char* args);                 // pkg.c: the package manager
+struct FSNode* ensure_path(const char* path, int check);   // makes missing folders (check: permissions)
 
 // --- networking (net.c) ---
 void cmd_ping(const char* args);

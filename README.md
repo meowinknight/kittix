@@ -231,6 +231,31 @@ Programs are separate executables that run on top of Kittix. Each one is a singl
 - To write a new program, add `programs/name.c` with `#include "kittix.h"` and a `main`, then rebuild.
 - Limits: up to 16 programs at once (as many as half the free RAM holds), 16 MB of memory per program. files grow as big as file memory allows (a quarter of the free RAM, up to 1 GB). system programs live in `/bin` (replaced at every boot); installed software goes in `/usr/bin`, which boot never touches.
 
+### packages (`pkg`)
+
+software you add lives in packages: `.kpkg` files that `pkg` checks, installs into `/usr/bin` (programs)
+or `/usr/share` (data), and can remove again. what is installed is listed in `/var/lib/pkg/` and saved
+with your files by kittix storage.
+
+```
+cc hello.c -o greet                          compile a program
+pkg make greet 1.0 greet says hello          package it: greet-1.0.kpkg
+sudo pkg install greet-1.0.kpkg              install it (then just type greet)
+pkg list                                     what is installed
+pkg info greet                               version, files, what it needs and what needs it
+pkg verify                                   checks every installed file against its checksum
+sudo pkg remove greet                        removes it (refuses if another package needs it; -f forces)
+```
+
+a `.kpkg` is a text header, a blank line, then the files' bytes back to back (the format is
+described at the top of `src/pkg.c`). each file is listed as `file=<path> <length> <sha-256>`.
+installing is all or nothing: the format, paths (only under `/usr`, no `..`), sizes, checksums,
+architecture (`i686` or `any`), dependencies, conflicts with other packages or existing files and
+free memory are all checked before anything is written, and if memory runs out part way every file
+goes back to how it was. a program can't take the name of a built-in one in `/bin`. removing a package
+deletes only its own files, and keeps any you changed since. installing from an online repository
+(`pkg refresh`, `search`, `upgrade`) is not done yet.
+
 ### the c compiler
 
 `cc` is a C compiler that runs inside Kittix (`programs/cc.c`). It compiles straight to x86 machine code and writes a Kittix program, with no assembler or linker. Example sources are in `/src`:
