@@ -2160,7 +2160,7 @@ static int web_row_off[160], web_row_len[160], web_row_x[160], web_row_cw[160], 
 
 // styling: one byte of flags per text character, plus colour spans. comes from tags (h1-h6, b, i,
 // center, font color, align=) and inline style="" (color, text-align, font-weight, font-style).
-// shortcut: no stylesheets (<style>, .css files): frogfind strips them and old http sites rarely use them
+// <style> blocks add rules (web_css_load); they go through the same property code as style="".
 enum { s_bold = 1, s_big = 2, s_center = 4, s_ital = 8 };
 static uint8_t* web_sty;                              // web_text_max bytes, parallel to web_text
 static struct web_link* web_colr; static int web_colr_max, web_ncolr;   // [a, b) drawn in colour h
@@ -2266,13 +2266,125 @@ static uint32_t web_color(const char* v) {
     return c ? c : 0x000001;                          // pure black still counts as a colour (overrides a parent)
 }
 
-// what a tag's attributes ask for: align=center, color=, style="..."
+// stylesheets: rules from the page's <style> blocks whose selectors are a tag, .class, #id, a mix of
+// those (p.note, div#top) or * , in comma lists. later rules win, inline style="" wins over all.
+// shortcut: no combinators (a b, a > b), pseudo-classes, [attr], @media or linked .css files: those rules
+// are skipped, and specificity is source order. upgrade when common sites need them.
+enum { web_css_max = 256 };
+static struct { char tag[16], cls[32], id[32]; short a, b; } web_css[web_css_max];   // declarations: web_css_txt[a, b)
+static char web_css_txt[16384];
+static int web_ncss, web_css_len;
+
+static int web_css_sel(const char* p, int n, int* tagn, char* tag, char* cls, char* id) {   // one simple selector
+    *tagn = 0; tag[0] = cls[0] = id[0] = 0;
+    int i = 0, k;
+    if (i < n && p[i] == '*') i++;
+    for (k = 0; i < n && k < 15 && ((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9')); ) tag[k++] = p[i++];
+    tag[k] = 0; *tagn = k;
+    while (i < n) {
+        char c = p[i++], *o = c == '.' ? cls : c == '#' ? id : 0;
+        if (!o || o[0]) return 0;                     // a combinator, pseudo-class, [attr] or a second class
+        for (k = 0; i < n && k < 31 && p[i] != '.' && p[i] != '#'; ) {
+            char d = p[i++];
+            if (!((d >= 'a' && d <= 'z') || (d >= '0' && d <= '9') || d == '-' || d == '_')) return 0;
+            o[k++] = d;
+        }
+        o[k] = 0;
+        if (!k) return 0;
+    }
+    return 1;
+}
+static void web_css_block(const char* s, int n) {    // the text of one <style> element
+    int i = 0;
+    while (i < n) {
+        while (i < n && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t' || s[i] == '}')) i++;
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {   // a comment
+            for (i += 2; i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'); i++) {}
+            i += 2;
+            continue;
+        }
+        if (i + 1 < n && s[i] == '<' && s[i + 1] == '!') { i += 4; continue; }   // <!-- around old stylesheets
+        if (i + 2 < n && s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '>') { i += 3; continue; }
+        int sa = i, depth = 0;
+        while (i < n && s[i] != '{' && s[i] != ';') i++;
+        if (i >= n) return;
+        int se = i;
+        if (s[i] == ';') { i++; continue; }           // @import ...;
+        int da = ++i;
+        for (depth = 1; i < n && depth; i++) { if (s[i] == '{') depth++; else if (s[i] == '}') depth--; }
+        int de = i - 1;
+        if (s[sa] == '@') continue;                   // @media, @font-face, @keyframes: skipped
+        if (de - da + 2 > (int)sizeof web_css_txt - web_css_len) return;
+        int ta = web_css_len;
+        for (int k = da; k < de; k++) { char c = (char)lc(s[k]); web_css_txt[web_css_len++] = c == '\n' || c == '\r' || c == '\t' ? ' ' : c; }
+        web_css_txt[web_css_len++] = ';';
+        for (int a = sa; a < se && web_ncss < web_css_max; ) {   // each selector of a comma list
+            int b = a; while (b < se && s[b] != ',') b++;
+            int x = a, y = b;
+            while (x < y && (s[x] == ' ' || s[x] == '\n' || s[x] == '\r' || s[x] == '\t')) x++;
+            while (y > x && (s[y - 1] == ' ' || s[y - 1] == '\n' || s[y - 1] == '\r' || s[y - 1] == '\t')) y--;
+            char low[80]; int ln = 0, tn;
+            for (int k = x; k < y && ln < 79; k++) low[ln++] = (char)lc(s[k]);
+            if (ln && web_css_sel(low, ln, &tn, web_css[web_ncss].tag, web_css[web_ncss].cls, web_css[web_ncss].id)) {
+                web_css[web_ncss].a = (short)ta; web_css[web_ncss].b = (short)web_css_len; web_ncss++;
+            }
+            a = b + 1;
+        }
+    }
+}
+static void web_css_load(const char* s, int n) {      // every <style> block of the page, in order
+    web_ncss = web_css_len = 0;
+    for (int i = 0; i + 7 < n; i++) {
+        if (s[i] != '<' || lc(s[i + 1]) != 's' || lc(s[i + 2]) != 't' || lc(s[i + 3]) != 'y' || lc(s[i + 4]) != 'l' || lc(s[i + 5]) != 'e') continue;
+        if (s[i + 6] != '>' && s[i + 6] != ' ' && s[i + 6] != '\n' && s[i + 6] != '\t') continue;
+        int a = i + 6;
+        while (a < n && s[a] != '>') a++;
+        int b = ++a;
+        while (b + 7 < n && !(s[b] == '<' && s[b + 1] == '/' && lc(s[b + 2]) == 's' && lc(s[b + 3]) == 't' && lc(s[b + 4]) == 'y')) b++;
+        if (b + 7 >= n) return;
+        web_css_block(s + a, b - a);
+        i = b;
+    }
+}
+static int web_has_word(const char* list, const char* w) {   // w is one of the space-separated words of list
+    int wl = (int)strlen(w);
+    for (const char* p = list; *p; ) {
+        while (*p == ' ') p++;
+        const char* e = p; while (*e && *e != ' ') e++;
+        if (e - p == wl && !memcmp(p, w, (uint32_t)wl)) return 1;
+        p = e;
+    }
+    return 0;
+}
+// the declarations that apply to this tag: matching stylesheet rules in order, then style="". 0 if none
+static int web_style_of(const char* t, const char* a, int an, char* out, int max) {
+    char cls[160], id[64];
+    if (!web_attr(a, an, "class", cls, sizeof cls)) cls[0] = 0;
+    if (!web_attr(a, an, "id", id, sizeof id)) id[0] = 0;
+    for (int i = 0; cls[i]; i++) cls[i] = (char)lc(cls[i]);
+    for (int i = 0; id[i]; i++) id[i] = (char)lc(id[i]);
+    int n = 0;
+    out[0] = 0;
+    for (int r = 0; r < web_ncss; r++) {
+        if (web_css[r].tag[0] && strcmp(web_css[r].tag, t)) continue;
+        if (web_css[r].cls[0] && !web_has_word(cls, web_css[r].cls)) continue;
+        if (web_css[r].id[0] && strcmp(web_css[r].id, id)) continue;
+        int l = web_css[r].b - web_css[r].a;
+        if (n + l + 1 >= max) break;
+        memcpy(out + n, web_css_txt + web_css[r].a, (uint32_t)l); n += l;
+    }
+    out[n] = 0;
+    if (n + 2 < max && web_attr(a, an, "style", out + n, max - n - 1)) { n += (int)strlen(out + n); out[n++] = ';'; out[n] = 0; }
+    return n > 0;
+}
+
+// what a tag's attributes ask for: align=center, color=, style="..." and stylesheet rules
 static void web_tag_style(const char* t, const char* a, int an, uint8_t* flags, uint32_t* rgb) {
-    char v[160];
+    char v[512];
     int block = web_is(t, (const char* const[]){ "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "center", "table", 0 });
     if (block && web_attr(a, an, "align", v, sizeof v) && lc(v[0]) == 'c') *flags |= s_center;
     if (web_attr(a, an, "color", v, sizeof v)) *rgb = web_color(v);
-    if (!web_attr(a, an, "style", v, sizeof v)) return;
+    if (!web_style_of(t, a, an, v, sizeof v)) return;
     for (int i = 0; v[i]; i++) v[i] = (char)lc(v[i]);
     for (int i = 0; v[i]; i++) {
         const char* r = v + i;
@@ -2426,16 +2538,20 @@ static void web_el_close(const char* t) {
         return;
     }
 }
-// hidden by its attributes: hidden, style="display: none" or "visibility: hidden"
-static int web_hidden(const char* a, int an) {
-    char v[160];
+// hidden by its attributes or the stylesheet: hidden, display: none or visibility: hidden (the last one wins)
+static int web_hidden(const char* t, const char* a, int an) {
+    char v[512];
     if (web_flag(a, an, "hidden")) return 1;
-    if (!web_attr(a, an, "style", v, sizeof v)) return 0;
+    if (!web_style_of(t, a, an, v, sizeof v)) return 0;
     int k = 0;
     for (int i = 0; v[i]; i++) if (v[i] != ' ') v[k++] = (char)lc(v[i]);
     v[k] = 0;
-    for (int i = 0; v[i]; i++) if (!memcmp(v + i, "display:none", 12) || !memcmp(v + i, "visibility:hidden", 17)) return 1;
-    return 0;
+    int hid = 0;
+    for (int i = 0; v[i]; i++) {
+        if (!memcmp(v + i, "display:", 8) && (i == 0 || v[i - 1] == ';')) hid = !memcmp(v + i + 8, "none", 4);
+        if (!memcmp(v + i, "visibility:", 11) && (i == 0 || v[i - 1] == ';')) hid = !memcmp(v + i + 11, "hidden", 6);
+    }
+    return hid;
 }
 static int web_skip_to_end(const char* s, int n, int i, const char* name);
 // just past the close tag that ends the element whose start tag ended at i (same-name tags nest); i if none
@@ -2631,6 +2747,7 @@ static void web_html(const char* s, int n) {
     web_cur_sty = 0; web_cur_rgb = 0;
     if (!web_again) web_pool_used = 0;                // a script's change keeps the images already loaded
     web_title[0] = 0;
+    web_css_load(s, n);
     int pre = 0, open_link = -1, plain = 1;
     for (int i = 0; i < n && i < 2048; i++) if (s[i] == '<') { plain = 0; break; }   // no tags at all: plain text
     for (int i = 0; i < n;) {
@@ -2675,7 +2792,7 @@ static void web_html(const char* s, int n) {
                 continue;
             }
             if (!close && (!strcmp(t, "style") || !strcmp(t, "xlimbo") || (web_js_on && !strcmp(t, "noscript")))) { i = web_skip_to_end(s, n, i, t); continue; }
-            if (!close && web_hidden(s + as, an)) {   // display: none
+            if (!close && web_hidden(t, s + as, an)) {   // display: none
                 if (!web_is(t, web_void_tags)) i = web_match_close(s, n, i, t);
                 continue;
             }

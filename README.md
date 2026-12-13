@@ -177,8 +177,10 @@ fixed point (about 6 digits after the point), there is no layout (sizes read as 
 can't fetch from the network. `about:console` shows what scripts logged and their errors. needs 192 mb of ram.
 pages load in the background (the desktop keeps running) and may use all free ram. jpeg images are
 shown, and png; other formats (gif, webp, svg) show their alt text.
-basic styling: big headings, bold, italic, centering and text colours, from tags and style="" attributes
-(not from stylesheets). forms work: click a field (or press tab) and type, enter or a button sends it; checkboxes,
+basic styling: big headings, bold, italic, centering, text colours and hiding (`display: none`,
+`visibility: hidden`), from tags, style="" attributes and `<style>` blocks. stylesheet rules apply when
+their selector is a tag, `.class`, `#id` or a mix of those (`p.note`), in comma lists; rules with
+combinators (`div p`), pseudo-classes, `@media` and linked `.css` files are skipped. forms work: click a field (or press tab) and type, enter or a button sends it; checkboxes,
 radio buttons and dropdowns (click to step through the choices). plain http:// sends form data unencrypted;
 https:// encrypts it.
 
@@ -336,7 +338,9 @@ the packages saved in it, carry over.
 ### known limitations
 
 - 32-bit, one cpu core, no sound, no usb storage, no wi-fi, no unicode font (other scripts show as `?`)
-- the browser is small: no images in css, no fonts, no `fetch`, a subset of javascript
+- the browser is small: a subset of css (colours, bold, italic, centring, hiding; no layout, fonts or
+  linked stylesheets), no `fetch`, a subset of javascript. sites that need full javascript (google
+  search, for one) don't work
 - the desktop waits while pkg downloads (the packages window shows how much has arrived)
 - packages are 32-bit kittix programs and data only; the system itself is updated by a new iso
 - kittix storage keeps the whole file tree in ram, so it is limited by memory (a quarter of free ram,

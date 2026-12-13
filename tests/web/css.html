@@ -1,0 +1,30 @@
+<html><head><title>css test</title>
+<style>
+/* each line below should read as it says */
+h1 { color: #c00000 }
+.blue { color: blue; }
+p.bold { font-weight: bold }
+#it { font-style: italic }
+.gone, .also-gone { display: none }
+.mid { text-align: center }
+div .descendant { display: none }    /* combinator: skipped, so the line stays visible */
+@media (max-width: 10px) { .wide { display: none } }
+.shown { display: none }
+.shown { display: block }
+span.green { color: green }
+</style>
+<style>.late { color: purple }</style>
+</head><body>
+<h1>this heading is red</h1>
+<p class="blue">this paragraph is blue</p>
+<p class="bold">this paragraph is bold</p>
+<p id="it">this paragraph is italic</p>
+<p class="gone">FAIL: hidden by .gone</p>
+<p class="x also-gone y">FAIL: hidden by .also-gone</p>
+<div class="mid">this line is centred</div>
+<div><p class="descendant">this line is visible (descendant rules are skipped)</p></div>
+<p class="wide">this line is visible (@media is skipped)</p>
+<p class="shown">this line is visible (a later rule wins)</p>
+<p>this word is <span class="green">green</span>, and <span class="late">this is purple</span> (second style block)</p>
+<p class="blue" style="color: black">inline style wins: this paragraph is black</p>
+</body></html>
