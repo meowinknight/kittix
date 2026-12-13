@@ -271,9 +271,16 @@ each download is exactly the package it lists (integrity). a list with a wrong s
 used, a download that doesn't match is never installed, and an https address that redirects to
 plain http is refused. downloads are kept in `/var/cache/pkg/`.
 
+**on the desktop.** applications > packages opens a window with every package installed or in the
+repository: install, remove, refresh list and upgrade all (it runs pkg, so the same checks apply; the
+desktop waits while it downloads). a package can add itself to the applications menu with a
+`.desktop` file (`Name=` and `Exec=`) in `/usr/share/applications/`; choosing it runs the program in
+a new terminal.
+
 **publishing packages** (maintainer): a package's source is a folder `repository/src/<name>/` with a
 `PKGINFO` (`version=`, `desc=`, optional `depends=` and `optdepends=`), a `<name>.c` (built into
-`/usr/bin/<name>`) and/or a `share/` folder (installed into `/usr/share/<name>/`). `python build.py
+`/usr/bin/<name>`) and/or a `share/` folder (installed into `/usr/share/<name>/`), plus an optional
+`<name>.desktop` for the applications menu. `python build.py
 --repo` builds every package, writes `repository/repo.db` and signs it with the private key in
 `~/.kittix/repo-signing-key.txt`, which never goes into git. commit and push `repository/` and every
 kittix sees it (github's cdn can take a few minutes). raise `version=` to publish an update.
