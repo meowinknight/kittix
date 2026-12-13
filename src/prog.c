@@ -104,6 +104,10 @@ static uint8_t* P(int t, uint32_t va) { return (uint8_t*)(slot_phys[t] + (va - P
 static char* U(uint32_t va) { return (char*)P(cur, va); }   // a system call argument, unpaged
 static int ok_range(uint32_t p, uint32_t n) { return p >= PROG_BASE && n <= PROG_SIZE && p - PROG_BASE <= PROG_SIZE - n; }
 uint32_t prog_phys(int t, uint32_t va) { return (uint32_t)P(t, va); }
+static int ok_str(uint32_t p) {                       // a 0-terminated string inside the running program's memory
+    for (uint32_t i = 0; ok_range(p + i, 1); i++) if (!*(const char*)P(cur, p + i)) return 1;
+    return 0;
+}
 
 // ---- switching: every switch goes between a task and the main side
 static void to_main(void) {                           // from inside a system call
@@ -156,7 +160,7 @@ void prog_syscall(struct regs* r) {
         case SYS_SLEEP: { uint32_t until = pit_ticks + (a * PIT_HZ + 999) / 1000; while ((int)(pit_ticks - until) < 0) to_main(); break; }
         case SYS_TICKS: ret = (int)(pit_ticks * (1000 / PIT_HZ)); break;
         case SYS_READFILE: {                          // (path, buffer, max) -> bytes, -1 = no such file
-            struct FSNode* f = ok_range(a, 1) ? vfs_lookup(U(a)) : 0;
+            struct FSNode* f = ok_str(a) ? vfs_lookup(U(a)) : 0;
             if (!f || f->is_dir || !ok_range(b, c)) { ret = -1; break; }
             uint32_t n = f->size ? f->size : (uint32_t)strlen(f->data);
             if (n > c) n = c;
@@ -165,13 +169,11 @@ void prog_syscall(struct regs* r) {
             break;
         }
         case SYS_WRITEFILE: {                         // (path, data, length) -> 0, -1 = can't
-            if (!ok_range(a, 1) || !ok_range(b, c) || c >= FILE_DATA_SIZE) { ret = -1; break; }
+            if (!ok_str(a) || !ok_range(b, c)) { ret = -1; break; }
             struct FSNode* f = vfs_lookup(U(a));
             if (!f) { vfs_touch(U(a)); f = vfs_lookup(U(a)); }
             if (!f || f->is_dir || !vfs_can_write(f)) { ret = -1; break; }
-            memcpy(f->data, U(b), c);
-            f->data[c] = 0;
-            f->size = strlen(f->data) < c ? c : 0;
+            if (!vfs_write(f, U(b), c)) ret = -1;    // out of memory
             break;
         }
         case SYS_CLEAR: if (gui) prog_gui->clear(cur); else clear_screen(); break;
@@ -307,10 +309,12 @@ void prog_init(void) {
     }
 
     // memory for each program: carved off the top of the free block the bootloader reported (never
-    // memory it didn't say was free), as long as at least 32 mb stays for the browser
+    // memory it didn't say was free). programs get up to half of it (more ram: more programs at once),
+    // and at least 32 mb always stays for the browser
+    uint32_t keep = ram_free_size / 2 > (32u << 20) ? ram_free_size / 2 : 32u << 20;
     for (int t = 0; t < PROG_MAX; t++) {
         uint32_t top = (ram_free_base + ram_free_size) & ~((4u << 20) - 1);
-        if (top < ram_free_base + (32u << 20) + PROG_SIZE) break;
+        if (top < ram_free_base + keep + PROG_SIZE) break;
         slot_phys[t] = top - PROG_SIZE;
         ram_free_size = slot_phys[t] - ram_free_base;
     }
@@ -330,18 +334,23 @@ void prog_init(void) {
 }
 
 // ---- loading
-// the program a command names: "name" is /bin/name, anything with a '/' is a path. 0 = none
+// the program a command names: "name" is /bin/name (the system's) or else /usr/bin/name (installed),
+// anything with a '/' is a path. 0 = none
 struct FSNode* prog_find(const char* cmd) {
-    char path[96];
-    int n = 0;
+    static const char* const dirs[] = { "/bin/", "/usr/bin/", "" };
     int has_slash = 0;
     for (const char* c = cmd; *c; c++) if (*c == '/') has_slash = 1;
-    if (!has_slash) { const char* b = "/bin/"; while (*b) path[n++] = *b++; }
-    while (*cmd && n < 95) path[n++] = *cmd++;
-    path[n] = 0;
-    struct FSNode* f = vfs_lookup(path);
-    if (!f || f->is_dir || f->size < 52 || memcmp(f->data, "\177ELF", 4)) return 0;
-    return f;
+    for (int d = has_slash ? 2 : 0; d < 3; d++) {
+        char path[128];
+        int n = 0;
+        for (const char* b = dirs[d]; *b; b++) path[n++] = *b;
+        for (const char* c = cmd; *c && n < 127; c++) path[n++] = *c;
+        path[n] = 0;
+        struct FSNode* f = vfs_lookup(path);
+        if (f && !f->is_dir && f->size >= 52 && !memcmp(f->data, "\177ELF", 4)) return f;
+        if (d == 1) break;
+    }
+    return 0;
 }
 
 static uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }

@@ -2,7 +2,7 @@
 #include "kernel.h"
 #include "syscalls.h"
 // running programs (src/prog.c): up to PROG_MAX at once, each in its own protected memory
-#define PROG_MAX 4
+#define PROG_MAX 16                // at most; how many really fit depends on the pc's ram (prog_init)
 void gdt_init(void);                                  // kernel and user segments, the tss (before timer_init)
 void prog_init(void);                                 // system call and fault handlers, program memory
 struct FSNode* prog_find(const char* cmd);            // the program a command names, 0 = none

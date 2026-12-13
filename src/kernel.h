@@ -5,12 +5,12 @@
 #include "io.h"
 
 // --- virtual filesystem ---
-#define FILE_DATA_SIZE (64 * 1024)
 
 struct FSNode {
     char name[32];
     int is_dir;
-    char data[FILE_DATA_SIZE];
+    char* data;                 // the contents, always 0-terminated (an empty file points at a shared "")
+    uint32_t cap;               // bytes data can hold (0: the shared "", write through vfs_write / vfs_reserve)
     struct FSNode* parent;
     struct FSNode* first_child;
     struct FSNode* next_sibling;
@@ -110,8 +110,12 @@ int  remote_event(int* x, int* y, int* b, int* key);   // next tap (key 0) or ke
 extern int (*remote_frame)(const uint8_t** out, int full);   // wm: the changed parts of the screen
 
 // --- memory / time / cpu ---
-#define HEAP_SIZE (20 * 1024 * 1024)       // ~300 files of 64 kb
-extern uint32_t heap_offset;
+extern uint32_t heap_size, heap_offset;     // file memory: sized to the pc's ram at boot (heap_offset = bytes in use)
+void* kmalloc(size_t size);                 // zeroed; 0 = out of memory
+void  kfree(void* p);
+void* memmove(void* dst, const void* src, size_t n);
+int   vfs_reserve(struct FSNode* n, uint32_t len);   // room for len bytes (+ the 0). 0 = out of memory
+int   vfs_write(struct FSNode* n, const void* d, uint32_t len);   // replaces the contents. 0 = out of memory
 extern volatile uint32_t pit_ticks;
 #define PIT_HZ 100
 extern uint32_t big_mem;                    // 0, or BIG_BYTES of ram: the phone remote's screen copy, then photos

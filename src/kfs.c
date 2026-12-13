@@ -17,7 +17,7 @@
 #include "kernel.h"
 
 #define KFS_VERSION 1
-#define SLOT_MAX_BLOCKS 2048                          // 8 mb per slot: more than the 5 mb heap can hold
+#define SLOT_MAX_BLOCKS 262144                        // 1 gb per slot (mkkfs uses half the partition, up to this)
 #define SLOT_MIN_BLOCKS 64
 
 static int vol_disk = -1;                             // -1 = no storage mounted
@@ -152,11 +152,30 @@ static int slot_check(int s, uint32_t len, uint32_t crc) {
     return (c ^ 0xFFFFFFFFu) == crc;
 }
 
-// rebuilds users[] and the tree from a checked slot. 0 = malformed (the tree may be half built)
+// one record of the tree. 0 = the end (*depth = 0) or a malformed record (rs.ok = 0)
+static int rec(uint8_t h[4], char name[32], uint32_t* dlen) {
+    if (!get(h, 4)) return 0;
+    if (h[0] == 0) return 0;
+    if (!get(name, 32) || !get(dlen, 4)) return 0;
+    return 1;
+}
+static int name_ok(char name[32]) {                   // 1..31 chars, no '/', not . or ..
+    int n = 0;
+    while (n < 32 && name[n]) { if (name[n] == '/') return 0; n++; }
+    if (n == 0 || n == 32) return 0;
+    return strcmp(name, ".") && strcmp(name, "..");
+}
+
+// rebuilds users[] and the tree from a checked slot. the slot is read twice: first only checked
+// (a good crc says nothing about the structure), then applied, so a malformed one changes nothing.
+// 0 = malformed or doesn't fit in memory, and the live tree and users are untouched
 static int slot_apply(int s, uint32_t len) {
     static struct User tmp[MAX_USERS];
+    uint8_t h[4];
+    char name[32];
+    uint32_t dlen, nu;
+
     rs_begin(slot_base(s), len);
-    uint32_t nu;
     if (!get(&nu, 4) || nu != MAX_USERS || !get(tmp, sizeof tmp)) return 0;
     int count = 0;
     for (int i = 0; i < MAX_USERS; i++) {
@@ -164,33 +183,40 @@ static int slot_apply(int s, uint32_t len) {
         if (tmp[i].used) count = i + 1;
     }
     if (count == 0) return 0;                         // a system with no users could never be logged into
+    int top = 0;
+    uint32_t need = 0;                                // memory the tree will take, roughly
+    while (rec(h, name, &dlen)) {
+        if (h[0] > top + 1 || h[0] >= 63 || h[1] > 1 || h[2] > 1 || !name_ok(name)) return 0;
+        if (h[1] && dlen) return 0;                   // a folder has no contents
+        if (!get((void*)0, dlen)) return 0;
+        top = h[0];
+        need += (uint32_t)sizeof(struct FSNode) + 32 + (dlen ? dlen + 1 + 32 : 0);
+        if (need > heap_size) return 0;
+    }
+    if (!rs.ok || rs.left) return 0;                  // cut short, or bytes after the end record
+
+    rs_begin(slot_base(s), len);
+    get(&nu, 4); get(tmp, sizeof tmp);
     memcpy(users, tmp, sizeof tmp);
     user_count = count;
-
     vfs_clear();
     struct FSNode* stack[64];
     stack[0] = root_dir;
-    int top = 0;
-    while (1) {
-        uint8_t h[4];
-        char name[32];
-        uint32_t dlen;
-        if (!get(h, 4)) return 0;
-        if (h[0] == 0) return 1;
-        if (h[0] > top + 1 || !get(name, 32) || !get(&dlen, 4) || dlen >= FILE_DATA_SIZE) return 0;
+    top = 0;
+    while (rec(h, name, &dlen)) {
         name[31] = '\0';
-        if (name[0] == '\0') return 0;
         top = h[0];
-        struct FSNode* n = vfs_mk_child(stack[top - 1], name, h[1] ? 1 : 0);
-        n->sys = h[2] ? 1 : 0;
-        if (!get(n->is_dir ? (void*)0 : n->data, dlen)) return 0;
+        struct FSNode* n = vfs_mk_child(stack[top - 1], name, h[1]);
+        if (!n || (!h[1] && !vfs_reserve(n, dlen))) { vfs_clear(); return -1; }   // out of memory part way
+        n->sys = h[2];
+        if (!get(n->is_dir ? (void*)0 : n->data, dlen)) { vfs_clear(); return -1; }
         if (!n->is_dir) {
             n->data[dlen] = '\0';
             n->size = strlen(n->data) < dlen ? dlen : 0;   // a zero byte inside: a binary file
         }
-        if (top >= 63) return 0;
         stack[top] = n;
     }
+    return 1;
 }
 
 // ---------------------------------------------------------------- mounting
@@ -228,7 +254,13 @@ int kfs_mount(void) {
     for (int k = 0; k < 2; k++) {
         int s = order[k];
         if (h[s][1] == 0 || !slot_check(s, h[s][2], h[s][3])) continue;
-        if (!slot_apply(s, h[s][2])) { vfs_clear(); continue; }
+        int r = slot_apply(s, h[s][2]);
+        if (r < 0) {                                  // checked fine but memory ran out: say so, don't save over it
+            print("storage: not enough memory to load your files; nothing will be saved this boot\n");
+            vol_disk = -1;
+            return 0;
+        }
+        if (!r) { print("storage: the newest save is damaged, trying the older one\n"); continue; }
         cur_gen = h[0][1] > h[1][1] ? h[0][1] : h[1][1];   // the next save must outrank both slots
         cur_slot = s; cur_len = h[s][2]; cur_crc = h[s][3];
         print("storage: loaded your files from "); print(vol_name); print("\n");

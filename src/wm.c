@@ -91,8 +91,9 @@ struct Win {
     char line[128];               // terminal: the line being typed
     int len;
     int hist_idx;
-    char text[FILE_DATA_SIZE];    // notepad text (a whole file fits)
+    char* text;                   // notepad text: grows as you type (note_room), kept for the slot's next notepad
     int tlen;
+    int tcap;
     struct FSNode* fnode;         // notepad: the file it edits (0 = the default note.txt)
     uint32_t fnode_gen;
     int page;                     // control center: selected page
@@ -244,7 +245,7 @@ static void wm_conf_save(void) {
     struct FSNode* f = vfs_lookup("/etc/wm.conf");
     struct FSNode* etc = vfs_lookup("/etc");
     if (!f && etc && etc->is_dir) f = vfs_mk_child(etc, "wm.conf", 0);
-    if (!f || f->is_dir) return;
+    if (!f || f->is_dir || !vfs_reserve(f, 256 + (uint32_t)strlen(wall_photo))) return;
     int n = 0;
     f->data[0] = '\0';
     f->size = 0;
@@ -601,7 +602,25 @@ static void note_render(struct Win* w) {
     w->cy = row - skip;
 }
 
-enum { note_max = FILE_DATA_SIZE - 2 };
+static char note_none[1];
+static void note_retitle(struct Win* w, const char* suffix);
+// room for n characters (and the 0) in the notepad's text. 0 = out of memory
+static int note_room(struct Win* w, int n) {
+    if (n < w->tcap) return 1;
+    int c = w->tcap * 2 > n + 1 ? w->tcap * 2 : n + 1;
+    if (c < 4096) c = 4096;
+    char* t = (char*)kmalloc((size_t)c);
+    if (!t) return 0;
+    if (w->tcap) { memcpy(t, w->text, (uint32_t)w->tlen + 1); kfree(w->text); }
+    w->text = t; w->tcap = c;
+    return 1;
+}
+static void note_load(struct Win* w, const struct FSNode* f) {
+    int n = (int)strlen(f->data);
+    if (!note_room(w, n)) { note_retitle(w, " (too big for memory)"); n = 0; }
+    if (w->tcap) { memcpy(w->text, f->data, (uint32_t)n); w->text[n] = '\0'; }
+    w->tlen = n;
+}
 
 // the file a notepad window saves to, or 0 if it was deleted behind its back.
 // (a notepad opened from the file manager edits that file; a plain one edits note.txt)
@@ -629,8 +648,7 @@ static void note_save(struct Win* w) {
     }
     if (f == (void*)0 || f->is_dir) return;
     if (!vfs_can_write(f)) { note_retitle(w, " (permission denied)"); return; }
-    for (int i = 0; i < w->tlen; i++) f->data[i] = w->text[i];
-    f->data[w->tlen] = '\0';
+    if (!vfs_write(f, w->text, (uint32_t)w->tlen)) { note_retitle(w, " (out of memory: not saved)"); return; }
     f->size = 0;
     note_retitle(w, w->fnode ? " (saved)" : " (saved: ~/note.txt)");
 }
@@ -640,11 +658,11 @@ static void note_key(struct Win* w, int k) {
     if (k == wk_ctrl_s) {
         note_save(w);
     } else if (k == '\n') {
-        if (w->tlen < note_max) w->text[w->tlen++] = '\n';
+        if (note_room(w, w->tlen + 1)) w->text[w->tlen++] = '\n';
     } else if (k == '\b') {
         if (w->tlen > 0) w->tlen--;
     } else if (k >= 32 && k < 127) {
-        if (w->tlen < note_max) w->text[w->tlen++] = (char)k;
+        if (note_room(w, w->tlen + 1)) w->text[w->tlen++] = (char)k;
     }
     w->text[w->tlen] = '\0';
 }
@@ -735,9 +753,9 @@ static void draw_info(struct Win* w) {
         cc_row(px, ty + 80, "uptime:", b);
         n = 0; b[0] = '\0';
         sb_num(b, &n, heap_offset / 1024); sb_str(b, &n, " / ");
-        sb_num(b, &n, HEAP_SIZE / 1024); sb_str(b, &n, " kb");
+        sb_num(b, &n, heap_size / 1024); sb_str(b, &n, " kb");
         cc_row(px, ty + 100, "heap:", b);
-        int bw = 200, filled = (int)(((uint32_t)bw * heap_offset) / HEAP_SIZE);
+        int bw = 200, filled = (int)(((uint32_t)bw * heap_offset) / heap_size);
         gfx_fill(px + 120, ty + 120, bw, 12, col_white);
         gfx_fill(px + 120, ty + 120, filled, 12, col_green);
         gfx_bevel(px + 120, ty + 120, bw, 12, col_lo, col_hi);
@@ -1101,6 +1119,7 @@ static int wm_new(int type) {
     w->page = 0;
     w->cx = w->cy = w->len = w->tlen = 0;
     w->line[0] = '\0';
+    if (!w->tcap) w->text = note_none;               // a real buffer comes with the first character
     w->text[0] = '\0';
     w->fnode = (void*)0;
     w->dir = current_dir;                     // file manager starts where the shell is
@@ -1149,10 +1168,7 @@ static int wm_new(int type) {
     } else if (type == win_note) {
         struct FSNode* f = find_node("~/note.txt");
         if (f != (void*)0 && !f->is_dir) {
-            int i = 0;
-            while (f->data[i] && i < note_max) { w->text[i] = f->data[i]; i++; }
-            w->text[i] = '\0';
-            w->tlen = i;
+            note_load(w, f);
         }
     }
     fx_open = slot;
@@ -1165,10 +1181,7 @@ static int wm_open_file(struct FSNode* node) {
     int slot = wm_new(win_note);
     if (slot < 0) return -1;
     struct Win* w = &wins[slot];
-    int i = 0;
-    while (node->data[i] && i < note_max) { w->text[i] = node->data[i]; i++; }
-    w->text[i] = '\0';
-    w->tlen = i;
+    note_load(w, node);
     w->fnode = node;
     w->fnode_gen = node->gen;
     note_retitle(w, "");
@@ -5742,8 +5755,8 @@ static void draw_tasks(struct Win* w) {
     sb_str(t, &n, "up "); sb_num(t, &n, up / 3600); sb_str(t, &n, "h "); sb_num(t, &n, up / 60 % 60); sb_str(t, &n, "m "); sb_num(t, &n, up % 60); sb_str(t, &n, "s");
     gfx_text_font(font_bold, ox + 12, oy + 12, wm_cpu[0] ? wm_cpu : "processor", col_white);
     gfx_text(ox + 12, oy + 36, t, col_bar_text, gfx_none);
-    n = 0; t[0] = 0; sb_num(t, &n, heap_offset / 1024); sb_str(t, &n, " / "); sb_num(t, &n, HEAP_SIZE / 1024); sb_str(t, &n, " kb");
-    tasks_bar(ox + 12, oy + 66, "file memory", heap_offset, HEAP_SIZE, t);
+    n = 0; t[0] = 0; sb_num(t, &n, heap_offset / 1024); sb_str(t, &n, " / "); sb_num(t, &n, heap_size / 1024); sb_str(t, &n, " kb");
+    tasks_bar(ox + 12, oy + 66, "file memory", heap_offset, heap_size, t);
     int run = 0;
     for (int k = 0; k < PROG_MAX; k++) if (prog_state(k) == 1) run++;
     n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)run); sb_str(t, &n, " of "); sb_num(t, &n, PROG_MAX);

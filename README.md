@@ -229,7 +229,7 @@ Programs are separate executables that run on top of Kittix. Each one is a singl
 - The timer takes a busy program off the CPU after 10 ms, so one stuck in a loop can't freeze Kittix.
 - Graphical programs: in the desktop, a program can open its own window (`open_window`), draw into a pixel array and show it (`present`), and read the mouse over the window (`mouse`). Examples: `paint` (draw with the mouse; 1-8 pick a colour) and `pong` (up and down arrows, against the computer). Run from the text shell, they say they need the desktop.
 - To write a new program, add `programs/name.c` with `#include "kittix.h"` and a `main`, then rebuild.
-- Limits: 4 programs at once (fewer if RAM is short), 64 KB per file, 16 MB of memory per program.
+- Limits: up to 16 programs at once (as many as half the free RAM holds), 16 MB of memory per program. files grow as big as file memory allows (a quarter of the free RAM, up to 1 GB). system programs live in `/bin` (replaced at every boot); installed software goes in `/usr/bin`, which boot never touches.
 
 ### the c compiler
 

@@ -18,26 +18,66 @@ extern uint8_t _kernel_image_end[];
 // so installtod has to tell the boot sector where _start actually is.
 extern void _start(void);
 
-// --- Memory (Bump Allocator) ---
-// NOTE: this is a flat, unpaged static array placed right after the kernel
-// in physical memory. Make sure QEMU is given enough RAM (-m flag) and that
-// real hardware actually has this much contiguous low memory available,
-// since there's no memory map parsing here to check.
+// --- Memory: files and their contents ---
+// one block of ram, sized at boot to the pc (heap_init: a quarter of the free ram), handed out
+// first-fit from a list of free pieces kept in address order, so freed neighbours merge again.
+// every piece starts with its size. running out returns 0: callers say "out of memory", never panic.
 void panic(const char* msg); // defined further down, once the screen driver exists
 
-uint8_t heap[HEAP_SIZE];
-uint32_t heap_offset = 0;
+static uint8_t heap_boot[4u << 20] __attribute__((aligned(16)));   // until heap_init (and if ram is tiny)
+static uint8_t* heap;
+uint32_t heap_size, heap_offset;
+struct hfree { uint32_t size; struct hfree* next; };
+static struct hfree* hfree_list;
+
+static void heap_init(uint8_t* base, uint32_t size) {
+    heap = base; heap_size = size & ~15u; heap_offset = 0;
+    hfree_list = (struct hfree*)heap;
+    hfree_list->size = heap_size; hfree_list->next = 0;
+}
 
 void* kmalloc(size_t size) {
-    if (heap_offset + size > HEAP_SIZE) {
-        panic("Out of memory: the heap is exhausted.");
+    if (!heap) heap_init(heap_boot, sizeof heap_boot);
+    if (size > 0x7FFFFF00u) return 0;
+    uint32_t need = ((uint32_t)size + 16 + 15) & ~15u;   // 16 bytes of header keep the data 16-aligned
+    for (struct hfree** pp = &hfree_list; *pp; pp = &(*pp)->next) {
+        struct hfree* f = *pp;
+        if (f->size < need) continue;
+        if (f->size - need >= 64) {                   // split: the rest stays free
+            struct hfree* r = (struct hfree*)((uint8_t*)f + need);
+            r->size = f->size - need; r->next = f->next;
+            *pp = r;
+        } else { need = f->size; *pp = f->next; }
+        *(uint32_t*)f = need;
+        heap_offset += need;
+        uint8_t* p = (uint8_t*)f + 16;
+        memset(p, 0, need - 16);
+        return p;
     }
-    void* ptr = &heap[heap_offset];
-    heap_offset += size;
+    return 0;
+}
 
-    uint8_t* p = (uint8_t*)ptr;
-    for (size_t i = 0; i < size; i++) p[i] = 0;
-    return ptr;
+void kfree(void* ptr) {
+    if (!ptr) return;
+    struct hfree* f = (struct hfree*)((uint8_t*)ptr - 16);
+    uint32_t size = *(uint32_t*)f;
+    heap_offset -= size;
+    f->size = size;
+    struct hfree** pp = &hfree_list;
+    while (*pp && *pp < f) pp = &(*pp)->next;
+    f->next = *pp; *pp = f;
+    if (f->next && (uint8_t*)f + f->size == (uint8_t*)f->next) { f->size += f->next->size; f->next = f->next->next; }
+    if (pp != &hfree_list) {                          // merge with the piece before (found again from the start)
+        for (struct hfree* b = hfree_list; b; b = b->next)
+            if (b->next == f && (uint8_t*)b + b->size == (uint8_t*)f) { b->size += f->size; b->next = f->next; break; }
+    }
+}
+static void heap_selftest(void) {                     // a quick check at boot: alloc, free, merge
+    void* a = kmalloc(100); void* b = kmalloc(5000); void* c = kmalloc(100);
+    kfree(b); kfree(a); kfree(c);
+    void* d = kmalloc(5200);                          // fits only if the three merged back into one piece
+    if (!a || !b || !c || d != a) panic("heap self-test failed");
+    kfree(d);
 }
 
 // --- Strings ---
@@ -451,8 +491,38 @@ extern int user_count;
 int vfs_can_write(const struct FSNode* n);
 struct FSNode* user_home(int idx);
 
+static char vfs_empty[1];                             // what every empty file's data points at
+
+// makes room for len bytes (and the 0 after them), keeping what is there. 0 = out of memory
+int vfs_reserve(struct FSNode* n, uint32_t len) {
+    if (len < n->cap) return 1;
+    if (len > 0x3FFFFFFFu) return 0;
+    uint32_t cap = n->cap * 2 > len + 1 ? n->cap * 2 : len + 1;
+    if (cap < 64) cap = 64;
+    char* d = (char*)kmalloc(cap);
+    if (!d && cap > len + 1) d = (char*)kmalloc(cap = len + 1);   // no room to double: just enough
+    if (!d) return 0;
+    memcpy(d, n->data, n->cap ? n->cap : 1);
+    if (n->cap) kfree(n->data);
+    n->data = d; n->cap = cap;
+    return 1;
+}
+// replaces a file's contents. a zero byte inside makes it binary (size = len), else it is text (size 0)
+int vfs_write(struct FSNode* n, const void* src, uint32_t len) {
+    if (!vfs_reserve(n, len)) return 0;
+    memmove(n->data, src, len);
+    n->data[len] = '\0';
+    n->size = strlen(n->data) < len ? len : 0;
+    return 1;
+}
+static void vfs_drop_data(struct FSNode* n) {
+    if (n->cap) kfree(n->data);
+    n->data = vfs_empty; n->cap = 0; n->size = 0;
+}
+
 void vfs_init() {
     root_dir = (struct FSNode*)kmalloc(sizeof(struct FSNode));
+    root_dir->data = vfs_empty;
     strcpy(root_dir->name, "/");
     root_dir->is_dir = 1;
     root_dir->parent = root_dir;
@@ -471,9 +541,12 @@ static struct FSNode* node_alloc(void) {
         uint32_t gen = n->gen;               // the generation survives reuse
         memset(n, 0, sizeof(struct FSNode));
         n->gen = gen;
+        n->data = vfs_empty;
         return n;
     }
-    return (struct FSNode*)kmalloc(sizeof(struct FSNode));
+    struct FSNode* n = (struct FSNode*)kmalloc(sizeof(struct FSNode));
+    if (n) n->data = vfs_empty;
+    return n;
 }
 
 static void node_free_tree(struct FSNode* n) {
@@ -484,6 +557,7 @@ static void node_free_tree(struct FSNode* n) {
         c = next;
     }
     n->first_child = (void*)0;
+    vfs_drop_data(n);
     n->gen++;
     n->next_sibling = free_nodes;
     free_nodes = n;
@@ -835,8 +909,7 @@ void vfs_cp(const char* args) {
     if (!dest_for("cp", b, n->name, &parent, leaf)) return;
     struct FSNode* c = vfs_mk_child(parent, leaf, 0);
     if (!c) { print("cp: out of memory\n"); return; }
-    if (n->size) memcpy(c->data, n->data, n->size); else strcpy(c->data, n->data);
-    c->size = n->size;
+    if (!vfs_write(c, n->data, n->size ? n->size : (uint32_t)strlen(n->data))) print("cp: out of memory\n");
 }
 
 // --- the standard tree, built at boot ---
@@ -850,7 +923,7 @@ static void put_file(const char* dir, const char* name, const char* text) {
     if (!d) return;
     struct FSNode* f = child_named(d, name);
     if (!f) f = vfs_mk_child(d, name, 0);
-    if (f) { strcpy(f->data, text); f->size = 0; }
+    if (f) vfs_write(f, text, (uint32_t)strlen(text));
 }
 
 // the programs built from programs/*.c (src/programs_blob.c): fresh copies into /bin at every boot
@@ -861,9 +934,7 @@ void install_programs(void) {
     for (int i = 0; s && samples_blob[i].name; i++) { // so your edits stay
         if (child_named(s, samples_blob[i].name)) continue;
         struct FSNode* f = vfs_mk_child(s, samples_blob[i].name, 0);
-        if (!f || samples_blob[i].len >= FILE_DATA_SIZE) continue;
-        memcpy(f->data, samples_blob[i].data, samples_blob[i].len);
-        f->data[samples_blob[i].len] = 0;
+        if (f) vfs_write(f, samples_blob[i].data, samples_blob[i].len);
     }
     struct FSNode* d = ensure_path("/bin", 0);
     if (!d) return;
@@ -871,11 +942,13 @@ void install_programs(void) {
     for (int i = 0; programs_blob[i].name; i++) {
         struct FSNode* f = child_named(d, programs_blob[i].name);
         if (!f) f = vfs_mk_child(d, programs_blob[i].name, 0);
-        if (!f || programs_blob[i].len >= FILE_DATA_SIZE) continue;
-        memcpy(f->data, programs_blob[i].data, programs_blob[i].len);
-        f->data[programs_blob[i].len] = 0;
+        if (!f || !vfs_write(f, programs_blob[i].data, programs_blob[i].len)) continue;
         f->size = programs_blob[i].len;
     }
+    // /bin is the system's own programs, replaced every boot. software you install (pkg) goes to
+    // /usr/bin, which boot never touches; a command is looked for in /bin first, then /usr/bin
+    struct FSNode* u = ensure_path("/usr/bin", 0);
+    if (u) u->sys = 1;
 }
 
 static void u32_str(char* out, uint32_t v) {
@@ -894,7 +967,8 @@ void fs_sync_etc(void) {
     if (!f) f = vfs_mk_child(d, "passwd", 0);
     if (!f) return;
     int o = 0;
-    for (int i = 0; i < user_count && o < FILE_DATA_SIZE - 160; i++) {
+    if (!vfs_reserve(f, (uint32_t)user_count * 128 + 1)) return;   // a line is at most ~100 bytes
+    for (int i = 0; i < user_count; i++) {
         if (!users[i].used) continue;
         char num[12]; u32_str(num, (uint32_t)i);
         const char* parts[] = { users[i].name, ":x:", num, ":", strcmp(users[i].name, "root") == 0 ? "/root" : "/home/", "", ":", users[i].is_superuser ? "superuser" : "user", "\n" };
@@ -1402,7 +1476,7 @@ void vfs_viw(const char* name) {
                     viw_render(target, mode);
                 }
             } else if (c != 0) {
-                if (len < FILE_DATA_SIZE - 2) {
+                if (vfs_reserve(target, (uint32_t)len + 1)) {
                     target->size = 0;
                     target->data[len++] = (char)c;
                     target->data[len] = '\0';
@@ -1879,7 +1953,7 @@ void cmd_catfetch(const char* args) {
             print("Memory: ");
             print_uint(heap_offset / 1024);
             print(" KB / ");
-            print_uint(HEAP_SIZE / 1024);
+            print_uint(heap_size / 1024);
             print(" KB (heap)");
         } else if (i < info_count) {
             print(info_lines[i]);
@@ -2153,10 +2227,7 @@ void execute_line(char* line) {
                     target = find_node(redirect_target);
                 }
                 if (target != (void*)0 && !target->is_dir && vfs_can_write(target)) {
-                    int n = redir_pos;
-                    if (n > FILE_DATA_SIZE - 1) n = FILE_DATA_SIZE - 1;
-                    for (int k = 0; k < n; k++) target->data[k] = redir_buffer[k];
-                    target->data[n] = '\0';
+                    if (!vfs_write(target, redir_buffer, (uint32_t)redir_pos)) print("could not write to file: out of memory\n");
                     target->size = 0;
                 } else {
                     print("could not write to file: ");
@@ -2238,6 +2309,13 @@ static void ram_init(uint32_t magic, uint32_t info) {
     // the desktop needs three screens of room (24 mb: the 3d effects and the wallpaper): take it off the free block
     if (ram_free_size >= (64u << 20) + FX_BYTES) { fx_mem = ram_free_base; ram_free_base += FX_BYTES; ram_free_size -= FX_BYTES; }
     if (ram_free_size >= (128u << 20) + BIG_BYTES) { big_mem = ram_free_base; ram_free_base += BIG_BYTES; ram_free_size -= BIG_BYTES; }
+    // files: a quarter of what is left (at least 16 mb, at most 1 gb); programs and the browser share the rest
+    uint32_t hs = (ram_free_size / 4) & ~0xFFFFFu;
+    if (hs > (1u << 30)) hs = 1u << 30;
+    if (hs < (16u << 20) && ram_free_size >= (64u << 20)) hs = 16u << 20;
+    if (hs >= (16u << 20)) { heap_init((uint8_t*)ram_free_base, hs); ram_free_base += hs; ram_free_size -= hs; }
+    else heap_init(heap_boot, sizeof heap_boot);      // a tiny pc: 4 mb in the kernel image
+    heap_selftest();
 }
 
 void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
