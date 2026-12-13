@@ -1,0 +1,176 @@
+// kernel.h - what the window manager (wm.c) needs from the shell (kernel.c).
+// kernel.c owns the filesystem, users, disks, timer and command interpreter;
+// this header just exposes the pieces wm.c reaches into.
+#pragma once
+#include "io.h"
+
+// --- virtual filesystem ---
+#define FILE_DATA_SIZE (64 * 1024)
+
+struct FSNode {
+    char name[32];
+    int is_dir;
+    char data[FILE_DATA_SIZE];
+    struct FSNode* parent;
+    struct FSNode* first_child;
+    struct FSNode* next_sibling;
+    uint8_t sys;                // 1 = system directory: cannot be removed, renamed or moved
+    uint32_t gen;               // bumped whenever the node is deleted, so a window that still
+                                // remembers (pointer, gen) can tell the node it saw is gone
+    uint32_t size;              // 0: text (its length is strlen(data)); else a binary file (a program) of this many bytes
+};
+
+extern struct FSNode* root_dir;
+extern struct FSNode* current_dir;
+struct FSNode* find_node(const char* name);
+void vfs_touch(const char* name);
+// used by the file manager: they work on any directory, never print, and recycle memory
+struct FSNode* vfs_create(struct FSNode* parent, const char* name, int is_dir);  // NULL if the name exists
+int vfs_delete(struct FSNode* node);       // node and everything below it; 0 if not allowed
+int vfs_can_delete(const struct FSNode* node);
+int vfs_can_write(const struct FSNode* node);   // may the current user change this directory/file?
+struct FSNode* vfs_lookup(const char* path);    // absolute, relative or ~/ path -> node (NULL if missing)
+struct FSNode* vfs_mk_child(struct FSNode* parent, const char* name, int is_dir);  // no checks at all
+void vfs_clear(void);                           // drops everything below /
+struct FSNode* user_home(int idx);              // /root or /home/<name>
+const char* vfs_prompt_name(void);              // "~", "/" or the folder name, for prompts
+
+// --- users ---
+struct User {
+    char name[32];
+    char password[32];
+    int is_superuser;
+    int used;
+};
+#define MAX_USERS 16
+extern struct User users[MAX_USERS];
+extern int current_user;
+extern int user_count;
+
+// --- ata disks ---
+struct AtaDevice {
+    int present;
+    int bus;            // 0 = primary, 1 = secondary
+    int drive;          // 0 = master, 1 = slave
+    char model[41];
+    uint32_t sectors;   // lba28 sector count (512 bytes/sector)
+    char name[16];      // e.g. "ata0-master"
+};
+#define MAX_ATA_DEVICES 4
+extern struct AtaDevice ata_devices[MAX_ATA_DEVICES];
+extern int ata_device_count;
+int ata_read_sector(int bus, int drive, uint32_t lba, uint8_t* buf512);
+int ata_write_sector(int bus, int drive, uint32_t lba, const uint8_t* buf512);
+void ata_flush_cache(int bus, int drive);
+
+// --- every disk (disk.c): ata + nvme, and their partitions. all sizes in 4 kb blocks ---
+struct Disk {
+    char name[16];      // "ata0-master", "nvme0"
+    char model[41];
+    int nvme;           // 0 = ata (unit = ata_devices index), 1 = nvme
+    int unit;
+    uint32_t blocks;
+};
+struct Part {
+    char name[24];      // disk name + "p" + partition number, e.g. "nvme0p3"
+    int disk;
+    uint32_t start, blocks;
+    const char* type;   // "basic data", "efi system", ...
+    int protect;        // firmware / windows / kittix-install partition: never formatted
+};
+#define MAX_DISKS 6
+#define MAX_PARTS 32
+extern struct Disk disks[MAX_DISKS];
+extern int disk_count;
+extern struct Part parts[MAX_PARTS];
+extern int part_count;
+void disk_scan(void);                                        // needs the timer running (nvme timeouts)
+int  disk_rw(int disk, uint32_t block, void* buf4k, int write);   // 1 = ok
+void disk_flush(int disk);
+int  vol_find(const char* name, int* disk, uint32_t* start, uint32_t* blocks, int* protect);
+void cmd_lsblk(const char* args);
+
+// --- pictures on fat partitions (fat.c) ---
+struct Pic { char name[64]; int part; uint32_t clus, size; };
+int  pics_find(struct Pic* out, int max);    // .jpg/.jpeg/.png in the top folder and /pictures of every fat partition
+int  pic_read(const struct Pic* p, uint8_t* buf, uint32_t max);   // the whole file: its size, or -1
+
+// --- persistent storage (kfs.c) ---
+int  kfs_mount(void);              // at boot: 1 = the tree and users came from disk
+int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = failed
+int  kfs_on(int disk, uint32_t start);
+void cmd_mkkfs(const char* args);
+void cmd_sync(const char* args);
+
+// --- networking (net.c) ---
+void cmd_ping(const char* args);
+void cmd_remote(const char* args);
+int  net_serve(void);                // the remote control server's turn (wm's loop): 1 = busy
+int  remote_event(int* x, int* y, int* b, int* key);   // next tap (key 0) or key from the phone
+extern int (*remote_frame)(const uint8_t** out, int full);   // wm: the changed parts of the screen
+
+// --- memory / time / cpu ---
+#define HEAP_SIZE (20 * 1024 * 1024)       // ~300 files of 64 kb
+extern uint32_t heap_offset;
+extern volatile uint32_t pit_ticks;
+#define PIT_HZ 100
+extern uint32_t big_mem;                    // 0, or BIG_BYTES of ram: the phone remote's screen copy, then photos
+#define BIG_RM_BYTES (6u << 20)             // remote: last screen sent (rgb565) + one reply
+#define BIG_BYTES (BIG_RM_BYTES + (160u << 20))   // + photos: the file, the decoded picture, thumbnails
+extern uint32_t fx_mem;                     // 0, or room for two full-screen snapshots (wm.c's 3d effects)
+#define FX_BYTES (3u * 1920 * 1080 * 4)  // two snapshots and the wallpaper
+void get_uptime_hms(uint32_t* h, uint32_t* m, uint32_t* s);
+void cpu_get_brand(char* out);
+
+// --- idt (input.c installs the keyboard + mouse gates) ---
+void idt_set_gate(int n, uint32_t handler, uint16_t sel, uint8_t flags);
+uint16_t get_cs(void);
+
+// --- text screen + shell ---
+extern void (*print_hook)(char);
+extern int redir_active;
+extern char* g_stdin_data;
+void print(const char* str);
+void print_char(char c);
+void print_uint(uint32_t n);
+void read_line(char* buffer);
+void clear_screen(void);
+void cursor_enable(int on);
+void execute_line(char* line);
+void usb_init(void);                // xhci: usb keyboards + mice, needs the timer running
+void usb_poll(void);
+int  usb_has_mouse(void);
+extern uint32_t ram_free_base, ram_free_size;   // biggest free ram block (kernel.c, from the boot memory map)
+int  http_get(char* url, char* buf, int max, const char** err);
+int  net_fetch_post(char* url, const char* body, char* buf, int max);   // a form post, else like net_fetch_start
+int  net_fetch_start(char* url, char* buf, int max);       // http_get in the background; 0 = one is running
+int  net_fetch_poll(int* len, const char** err, uint32_t* got);   // call every loop: 1 = still loading   // net.c: body length or -1; url follows redirects (256 bytes)
+void kbd_reset_state(void);        // forget the shell keyboard driver's last scancode
+
+#define HISTORY_SIZE 32
+extern char cmd_history[HISTORY_SIZE][256];
+extern int history_count;
+void history_add(const char* cmd);
+
+extern const char kbd_map[128];
+extern const char kbd_map_shift[128];
+extern int caps_lock;
+
+// --- libc-ish ---
+int strcmp(const char* s1, const char* s2);
+int strncmp(const char* s1, const char* s2, size_t n);
+void strcpy(char* dest, const char* src);
+size_t strlen(const char* str);
+void* memcpy(void* dst, const void* src, size_t n);
+void* memset(void* dst, int c, size_t n);
+int memcmp(const void* a, const void* b, size_t n);
+void sha256(const void* data, uint32_t len, uint8_t out[32]);
+
+// --- window manager entry point (wm.c) + graphics (gfx.c) ---
+void cmd_wm(const char* args);
+int  wm_login(void);                 // the graphical login screen: 1 logged in, 0 no graphics (use login_prompt)
+int  user_find(const char* name);
+int  pw_check(int idx, const char* pw);
+void gfx_close(void);              // panic() calls this to get back to the text screen
+int  gfx_use_boot_fb(uint32_t magic, uint32_t info);   // uefi: draw the console into the bootloader's framebuffer
+void gfx_con_draw(const uint16_t* cells, int row, int col, int cursor_on);

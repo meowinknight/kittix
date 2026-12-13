@@ -1,0 +1,11 @@
+fonts used by kittix (turned into src/font_data.h by tools/makefont.ps1):
+
+Lato-Regular.ttf, Lato-Bold.ttf
+  Copyright (c) 2010-2014 by tyPoland Lukasz Dziedzic with Reserved Font Name "Lato".
+  Licensed under the SIL Open Font License, Version 1.1.
+
+CascadiaMono.ttf
+  Copyright (c) 2019 - Present, Microsoft Corporation, with Reserved Font Name Cascadia Code.
+  Licensed under the SIL Open Font License, Version 1.1.
+
+the full license text: https://openfontlicense.org/open-font-license-official-text/

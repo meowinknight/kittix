@@ -1,0 +1,252 @@
+# Kittix
+
+Small 32-bit x86 hobby OS (multiboot kernel, optional Limine ISO).
+
+## Windows (native, no WSL/MSYS2)
+
+Install once, in PowerShell:
+
+    winget install Python.Python.3.12
+    winget install LLVM.LLVM
+    winget install NASM.NASM
+    winget install SoftwareFreedomConservancy.QEMU
+
+Open a NEW terminal, then in this folder:
+
+    python build.py
+
+It builds `kittix.bin` and boots it directly in QEMU with a blank 256 MB disk
+(`test_target.img`) for testing installtod. The script also looks in the default install
+folders, so PATH edits are usually unnecessary.
+
+On Windows, `build.bat` builds `kittix.iso` and installs Kittix to this PC's EFI partition.
+`run-vm.bat` boots `kittix.iso` in a QEMU virtual machine with UEFI firmware, without installing
+anything; `run-vm.bat bios` boots it the old BIOS way. Both scripts work with a double-click.
+
+## Optional: bootable ISO
+
+    python build.py --iso
+
+Needs xorriso (MSYS2: `pacman -S xorriso`) and a Limine binary release unpacked into
+`.\limine` or pointed to by `LIMINE_DIR`.
+
+## UEFI
+
+The ISO boots on UEFI machines too (Limine's `BOOTX64.EFI`). UEFI has no text mode, so the
+kernel asks Limine for a framebuffer and draws its 80x25 console into it, scaled up and
+centred. `wm` then runs at the firmware's screen size (no live resolution change; screens
+bigger than 1920x1080 show a centred 1920x1080 desktop). BIOS boots still use real text mode
+(`textmode: yes` in `limine.conf`).
+
+    python build.py --uefi
+
+builds the ISO and boots it in qemu's bundled 64-bit UEFI firmware. The kernel now loads at
+16 MB instead of 1 MB, because UEFI firmware often reserves memory below that. The default run
+boots `kittix-qemu.bin`, a copy with the framebuffer request cleared, since qemu's `-kernel`
+loader refuses it.
+
+## Linux / macOS
+
+Install clang, lld, nasm, qemu, python (plus xorriso + limine for `--iso`), then
+`./build.sh`.
+
+## desktop (`wm`): graphics + mouse
+
+**desktop extras.** drag a window to the left or right screen edge to fill that half, or to the
+top to maximize (a blue preview shows where it lands). hold alt and press tab to pick a window
+from live thumbnails; let go of alt to switch. click the clock for a calendar (< and > change the
+month). right-click the desktop for a quick menu (terminal, files, photos, wallpaper, tile, task
+manager). the scroll wheel scrolls the file manager, web pages and the photos grid. small
+notifications show at the top right (welcome, wallpaper changed, phone connected). the
+applications menu has two new apps: a **calculator** (mouse or keyboard: digits, + - * / = ,
+backspace, esc clears; 6 decimals) and a **task manager** (uptime, memory, every window with an
+"end" button; click a row to jump to it).
+
+**photos.** the photos app (desktop icon or applications menu) shows the .jpg and .png pictures
+it finds on fat partitions (the top folder, `/pictures`, and `/EFI/limine/pictures`): a grid of
+thumbnails, click one to see it big (arrow keys: next / previous), and "set as wallpaper" (also
+on the login screen; "cat wallpaper" goes back). put pictures in this project's `pictures` folder:
+`build.bat` copies what fits onto the efi partition (it is small, often 100 mb), `run-vm.bat`
+gives them to the vm as a disk (`tools/makefat.py`). phone photos are turned the right way up
+(exif). baseline jpeg only, not progressive; up to about 30 megapixels.
+
+**phone remote.** type `remote` in a terminal: it prints an address and a 6-digit pin. open the
+address in a phone's browser on the same network, enter the pin, and the page shows the desktop
+live: tap to click, drag to drag, type in its text box (plus esc, tab, enter, arrows). it only
+works while the desktop runs; `remote off` stops it, and 20 wrong pins lock it until you run
+`remote` again. in `run-vm.bat`'s vm, open http://localhost:8080 on this pc instead.
+
+when graphics are available, kittix boots to a graphical login screen (the wallpaper, a big clock,
+the cat, a user name and a password field and a log in button: click a field or use tab / enter to
+move between them, enter or the button logs in, esc clears). logging in opens the desktop. without graphics it asks at the text `login:` prompt instead.
+
+all text is smooth (anti-aliased): lato for the desktop, cascadia mono for terminals. both are under
+the sil open font license (`assets/fonts`); `tools/makefont.ps1` turns them into `src/font_data.h`.
+
+from the text console, run `wm` (or `wm 1920x1080`, any `WxH` from 640x480 up to 1920x1080 that fits video memory; the last size used is remembered). it switches the display to 32-bit colour and starts a
+a dark, modern xfce-style desktop: a top panel (the kittix cat opens the applications menu,
+then one button per window, a desktop switcher, the clock and the user), a teal wallpaper
+with the cat, launcher icons on the left, windows with round corners and soft shadows, and a
+see-through dock at the bottom (show desktop, terminal,
+files, web browser, control center, notepad). leaving it (F10 or applications > logout) puts
+the normal text console back. the cat picture is `assets/cat.jpg`; `src/cat_logo.h` is made from it.
+
+the gui uses a bochs-vbe display when there is one (qemu's default `-vga std`, which
+`build.py` uses, bochs, virtualbox). on real hardware it falls back to the video bios (vesa vbe
+via int 10h), so boot in legacy bios / csm mode, not uefi; the size must be one the bios
+offers in 32-bit colour (1024x768 almost always is). booted through uefi, it uses the
+framebuffer the firmware set up (see the uefi section above). in the qemu window, click once to capture the mouse and press
+ctrl+alt+g to release it.
+
+### the file system
+
+the vfs lives in memory. without kittix storage (below) it is rebuilt at every boot. boot creates:
+
+```
+/            bin  boot  dev  etc  home  mnt  root  sbin  tmp  usr  var
+/etc         hostname  os-release  motd  issue  passwd (generated, no passwords)
+/dev         one file per detected ata disk (model + size)
+/home/<name> one home per user, made by `sudo useradd`; root's is /root
+/usr         bin  share            /var   log (boot.log)  tmp
+```
+
+paths work in every command and the file manager: absolute (`/etc/motd`), relative (`docs/a`, `../x`)
+and `~` (your home). the prompt shows `~` at home and `/` at the root. you start in your home after login.
+
+- `ls [path]`, `cd [path]` (no path = home), `cat`, `rm`, `touch`, `mkdir [-p] <path>`
+- `tree [path]` draws a directory tree, `mv <from> <to>` moves/renames, `cp <from> <to>` copies a file
+- the top-level system folders (and homes) can't be removed, renamed or moved by anyone
+- superusers may change anything else; normal users may only create/edit/delete inside their home and `/tmp`
+  (shell, `>` redirection, viw, notepad and the file manager all obey this)
+
+### keeping files across reboots (kittix storage)
+
+give kittix a partition once and it keeps every file, folder and user there: saved after every
+shell command and every few seconds in the desktop (only when something changed), loaded at boot.
+`/tmp` and `/dev` still start fresh. ide disks (qemu, vms) and nvme ssds (most laptops) work.
+
+1. `lsblk` lists disks and partitions, e.g. `nvme0p4: 1024 MB, basic data`
+2. `sudo mkkfs nvme0p4` erases that partition and makes it kittix storage (type the name again to confirm)
+3. `sync` saves right away and says how much was written
+
+on a laptop that also runs windows: in Disk Management, shrink a volume, create a new partition in
+the freed space and pick "do not format". 64 MB is plenty. mkkfs refuses anything that looks formatted
+(ntfs, fat, exfat, bitlocker, ext, luks, a partition table) and the efi, microsoft-reserved and
+recovery partitions. a blank disk with no partition table (like a fresh qemu image) can be used whole.
+
+each save goes into the older of two copies and is checked with a crc, so losing power mid-save
+keeps the previous save. passwords are stored as salted sha-256 hashes, never as text.
+
+### networking (`ping`, web browser)
+
+`ping <ip or name> [count]`, e.g. `ping 1.1.1.1` or `ping google.com`. the first network use brings
+the card up and gets an address and dns server by dhcp; while kittix waits for an answer it also
+answers arp and pings sent to it. needs a wired intel e1000-family card (qemu's default, the onboard
+ethernet of many laptops) or a realtek rtl8125 (2.5 gbe on many desktop boards). no wi-fi.
+
+the desktop has a **web browser** (desktop icon, the dock, or the applications menu): type an address or words to search
+for, press enter, click blue links, `<` goes back. http and https both work: https uses
+[bearssl](https://bearssl.org) (tls 1.2, in `third_party/bearssl`) and checks every site's certificate
+against mozilla's list of trusted authorities (`third_party/certs/cacert.pem`, from curl.se; build.py
+turns it into `src/ca_roots.c`, so replace that file to update the list). searches go to
+[frogfind](http://frogfind.com), a simple search page. no javascript.
+pages load in the background (the desktop keeps running) and may use all free ram. jpeg images are
+shown, and png; other formats (gif, webp, svg) show their alt text.
+basic styling: big headings, bold, italic, centering and text colours, from tags and style="" attributes
+(not from stylesheets). forms work: click a field (or press tab) and type, enter or a button sends it; checkboxes,
+radio buttons and dropdowns (click to step through the choices). plain http:// sends form data unencrypted;
+https:// encrypts it.
+
+### games
+
+two games on the desktop and in the applications menu. **snake**: arrow keys steer, eat the red squares, don't hit
+the walls or yourself; p pauses, enter starts again. **mines**: click to open a square, right-click to
+mark a mine; numbers count the mines next to a square; enter starts a new game. best scores last
+until you log out.
+
+### mouse
+
+| action | what it does |
+|--------|--------------|
+| click a window | focus + raise it |
+| drag a title bar | move the window |
+| drag an edge or corner | resize (cursor changes shape) |
+| double-click a title bar | maximize / restore |
+| title bar buttons | minimize, maximize, close |
+| taskbar button | raise a window; click the focused one to minimize; click a minimized one to restore |
+| double-click a desktop icon | launch terminal / file manager / control center / notepad |
+| the cat (applications), dock | open the menu, start programs |
+| desktop switcher (4 boxes, top right) | switch virtual desktop |
+| control center sidebar | pick a page |
+| notepad [save] button / ctrl+s | save to the file it was opened from (or `~/note.txt` for a new note) |
+| control center > display | click a resolution button to change the screen size live |
+
+### file manager (F12, or the folder launcher)
+
+folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view.
+double-click opens a folder, or a file in notepad. keys: arrows, home/end, pgup/pgdn, enter = open, backspace = up,
+delete = delete (asks to confirm). deleting something other windows are using is safe: they fall back to `/` or
+show "(file was deleted)".
+
+### keyboard (still works)
+
+| key | action |
+|-----|--------|
+| F1  | focus next window |
+| F2  | new terminal (runs normal shell commands, pipes and `>` work) |
+| F3  | new control center |
+| F9  | new notepad (ctrl+s saves `note.txt`) |
+| F4  | close focused window (`exit` also closes a terminal) |
+| F5 / F6 | move / resize with arrow keys, enter or esc to finish |
+| F7  | maximize / restore |
+| F8  | tile all windows on this desktop |
+| F11 | applications menu (up/down, enter, esc) |
+| Ctrl+F1..F4 | switch to desktop one..four |
+| Shift+F1..F4 | send the focused window to desktop one..four |
+| F10 | quit back to the text shell |
+
+switching desktops turns a 3d cube with a desktop on each side, and windows zoom and fade
+in and out. both are drawn in software from two screen snapshots (with the wallpaper, 24 mb of ram;
+with less than 88 mb free the effects are skipped and the wallpaper is a plain gradient).
+
+inside a terminal window, `viw`, `su`, `passwd` and `installtod` are refused because
+they take over the whole text screen; run them after leaving `wm`.
+
+see `CODE_KEY.md` for a map of the source files and what each part does.
+
+### programs
+
+Programs are separate executables that run on top of Kittix. Each one is a single C file in `programs/`. `build.py` compiles it, and Kittix copies the result into `/bin` at every boot. To run one, type its name in a terminal, for example `hello`, `guess` or `stopwatch`. A path such as `/home/me/thing` works too.
+
+- In the desktop, up to 4 programs run at the same time, each started from its own terminal window. Typing in a program's window goes to that program, and closing the window ends it.
+- Protection: programs run in user mode (ring 3) with paging on. Each one gets its own 16 MB of memory and can't reach the kernel, the hardware or another program. Try `crash`, `crash ports` or `crash zero`: Kittix stops the program and keeps running.
+- Programs reach the kernel only through `int 0x80` system calls (`src/syscalls.h`): print, keys, sleep, time, read and write files, clear the screen, random numbers. `programs/kittix.h` wraps them for C.
+- The timer takes a busy program off the CPU after 10 ms, so one stuck in a loop can't freeze Kittix.
+- Graphical programs: in the desktop, a program can open its own window (`open_window`), draw into a pixel array and show it (`present`), and read the mouse over the window (`mouse`). Examples: `paint` (draw with the mouse; 1-8 pick a colour) and `pong` (up and down arrows, against the computer). Run from the text shell, they say they need the desktop.
+- To write a new program, add `programs/name.c` with `#include "kittix.h"` and a `main`, then rebuild.
+- Limits: 4 programs at once (fewer if RAM is short), 64 KB per file, 16 MB of memory per program.
+
+### the c compiler
+
+`cc` is a C compiler that runs inside Kittix (`programs/cc.c`). It compiles straight to x86 machine code and writes a Kittix program, with no assembler or linker. Example sources are in `/src`:
+
+```
+cd /src
+cc mandel.c
+./mandel
+```
+
+The samples are `hello.c`, `primes.c`, `mandel.c` (click to zoom), `life.c` and `cctest.c`, the compiler's own test. Write your own in notepad and compile it the same way.
+
+- Supported: int, char, void, pointers, arrays, structs (`.`, `->`, arrays of structs), enums, functions, globals, static locals, if/else, while, do, for, break, continue, every C operator, strings, casts, sizeof, `#define NAME value`. The Kittix library (print, getkey, open_window, present, mouse, fill_rect, RGB...) is built in.
+- Not supported: unions, switch, floats, function pointers, macros with arguments, copying structs or passing them by value. `unsigned` is treated as `int`.
+
+The compiler can compile itself. Its own source is in `/src/cc.c`:
+
+```
+cd /src
+cc cc.c -o cc1        the compiler builds itself
+./cc1 cc.c -o cc2     the new compiler builds itself again
+cmp cc1 cc2           same (44456 bytes): it reproduces itself exactly
+./cc2 cctest.c        and the copy works like the original
+```

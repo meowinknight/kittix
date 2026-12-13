@@ -1,0 +1,14 @@
+kittix.bin
+kittix.iso
+test_target.img
+mbr_boot.bin
+qemu.log
+iso_root/
+*.o
+rm_int10.bin
+kittix-qemu.bin
+build/
+*.img
+qemu.log
+pictures/*
+!pictures/README.txt
