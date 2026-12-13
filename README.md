@@ -2,6 +2,25 @@
 
 Small 32-bit x86 hobby OS (multiboot kernel, optional Limine ISO).
 
+## Kittix 1.0
+
+an independent, self-maintaining operating system. what 1.0 means, and where each part lives:
+
+- boots on its own: bios or uefi, from the iso or installed to the efi partition
+- a graphical desktop: windows, a dock, an applications menu, files, notepad, photos, games
+- programs run apart from the kernel: each in its own paged memory, checked at every system call
+- keeps your files: kittix storage on a partition (`mkkfs`, `sync`), saved with checksums in two copies
+- networking and a web browser: dhcp, dns, tcp, https with certificate checks, html, css and javascript
+- compiles its own programs: `cc hello.c -o hello`
+- its own package manager, `pkg`, with a desktop window (applications > packages)
+- installs and updates software from its own signed online repository (`repository/` in this repo)
+
+tested for 1.0 in qemu, start to finish: `pkg refresh`, `search hello`, `install hello`, `hello`,
+`list`, `upgrade`, `remove hello`, then a reboot with kittix storage: the installed packages, their
+files (`pkg verify`) and the removals were all as left. known limits: the desktop waits while pkg
+downloads; the packages window does not scroll (about 8 packages fit); packages are 32-bit kittix
+programs and data only.
+
 ## Windows (native, no WSL/MSYS2)
 
 Install once, in PowerShell:

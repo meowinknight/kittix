@@ -747,7 +747,7 @@ static void draw_info(struct Win* w) {
         n = 0; b[0] = '\0'; sb_str(b, &n, users[current_user].name);
         if (users[current_user].is_superuser) sb_str(b, &n, " (superuser)");
         cc_row(px, ty, "user:", b);
-        cc_row(px, ty + 20, "system:", "kittix (i686)");
+        cc_row(px, ty + 20, "system:", "kittix " KITTIX_VERSION " (i686)");
         cc_row(px, ty + 40, "kernel:", "kittix-kernel");
         cc_row(px, ty + 60, "processor:", wm_cpu);
         n = 0; b[0] = '\0';

@@ -1922,7 +1922,7 @@ void cmd_catfetch(const char* args) {
     strcpy(info_lines[0], user_line);
     strcpy(info_lines[1], "------------------------");
     strcpy(info_lines[2], "OS: Kittix (i686, bare metal)");
-    strcpy(info_lines[3], "Kernel: kittix-kernel (custom, not Linux)");
+    strcpy(info_lines[3], "Kernel: kittix-kernel " KITTIX_VERSION " (custom, not Linux)");
     strcpy(info_lines[4], "Shell: kittix-sh");
     strcpy(info_lines[5], "Resolution: 80x25 (VGA text mode)");
     // The remaining lines are built with print_uint below since this
