@@ -38,7 +38,7 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 | `gfx_w/gfx_h`, `gfx_set_mode()`, `gfx_mode_ok()` | runtime resolution; `gfx_set_mode` switches live and reverts on failure |
 | `bb[]` | the back buffer (8 mb, sized for 1920x1080). all drawing goes here first |
 | `gfx_clip_push/pop` | clip rectangle stack; every primitive only touches pixels inside it |
-| `gfx_fill / hline / vline / frame / line / bevel / vgradient` | rectangles, lines, kde-style raised bevels, gradients |
+| `gfx_fill / hline / vline / frame / line / bevel / vgradient` | rectangles, lines, raised bevels, gradients |
 | `gfx_text / text_font / text_mono / glyph` | smooth text: lato (`font_ui`, `font_bold`, `font_med`, `font_big`) and cascadia mono (8x16 cells), glyphs in `font_data.h` |
 | `gfx_rrect16 / ring16 / line16` | smooth (anti-aliased) rounded rectangles, circles and thick lines in 1/16 pixel, for the icons |
 | `gfx_mask / blend / blit / mix` | the cat logo (a scaled coverage mask), see-through fills, copying the wallpaper |

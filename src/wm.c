@@ -138,7 +138,7 @@ static int wm_order[win_max];     // back-to-front; the last one on this desktop
 static int wm_count = 0;
 static int wm_cur = 0;            // current virtual desktop
 static int wm_mode = 0;           // keyboard-only mode: 0 normal, 1 moving, 2 resizing
-static int wm_menu = 0;           // k menu open
+static int wm_menu = 0;           // applications menu open
 static int wm_menu_sel = -1;
 static int wm_quit = 0;
 static uint32_t wm_serial = 0;
@@ -808,7 +808,7 @@ static void draw_info(struct Win* w) {
     } else {
         draw_logo(px, ty - 6);
         gfx_text(px, ty + 100, "kittix window manager", col_black, gfx_none);
-        gfx_text(px, ty + 120, "styled after kde 1.x", col_text_dim, gfx_none);
+        gfx_text(px, ty + 120, "styled after xfce", col_text_dim, gfx_none);
         gfx_text(px, ty + 150, "drag title bars to move, edges to resize.", col_black, gfx_none);
         gfx_text(px, ty + 170, "double-click a title bar to maximize.", col_black, gfx_none);
     }

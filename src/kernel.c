@@ -2043,7 +2043,7 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                                             "and kernel info. Uptime comes from a real PIT-driven timer.",
                                                                                             0, cmd_catfetch },
                                                                                             { "wm", "start the graphical window manager (mouse, up to 1920x1080)",
-                                                                                                "wm [WIDTHxHEIGHT] - starts the Kittix desktop, styled after KDE 1.x: a 32-bit\n"
+                                                                                                "wm [WIDTHxHEIGHT] - starts the Kittix desktop, styled after Xfce: a 32-bit\n"
                                                                                                 "framebuffer (default 1024x768, e.g. `wm 1920x1080`; the resolution can also be\n"
                                                                                                 "changed live in the control center), ps/2 mouse, movable / resizable /\n"
                                                                                                 "minimizable windows (terminal, file manager, control center, notepad) on four desktops.\n"
@@ -2051,7 +2051,7 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                                                 "a title bar to maximize, click the K button for the menu, double-click\n"
                                                                                                 "desktop icons to launch.\n"
                                                                                                 "keys: F1 next window, F2 terminal, F3 control center, F9 notepad, F12 file manager,\n"
-                                                                                                "F4 close, F5 move, F6 resize, F7 maximize, F8 tile, F11 K menu,\n"
+                                                                                                "F4 close, F5 move, F6 resize, F7 maximize, F8 tile, F11 applications menu,\n"
                                                                                                 "Ctrl+F1-F4 switch desktop, Shift+F1-F4 send window to desktop, F10 quit.\n"
                                                                                                 "needs a bochs-vbe display (qemu -vga std, the default).",
                                                                                                 0, cmd_wm },
