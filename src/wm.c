@@ -2126,7 +2126,7 @@ static int cursor_shape(void) {
 // links, and a status line. pages come from http_get() (net.c); the html is boiled down to text here.
 // pages load in the background (net_fetch_* in net.c) and every buffer is carved out of the free ram
 // the bootloader reported, so page size is limited only by memory.
-// https goes through tls (src/tls.c, bearssl). searches use frogfind.com, a search page for old computers.
+// https goes through tls (src/tls.c, bearssl). searches use duckduckgo's html version, which needs no javascript.
 // pages run their javascript (src/js.c): see "javascript" after the browser.
 enum { web_bar_h = 30, web_status_h = 20, web_sb_w = 14 };
 #define col_link 0x1A4FB0
@@ -2895,6 +2895,18 @@ static void web_resolve(const char* href, char* out) {
         web_cat(out, href);
     }
     for (int i = 0; out[i]; i++) if (out[i] == '#') { out[i] = 0; break; }
+    // duckduckgo's result links go through duckduckgo.com/l/?uddg=<the address>: go straight there
+    const char* u = !memcmp(out, "https://duckduckgo.com/l/?", 26) ? out + 26 : 0;
+    while (u && *u && memcmp(u, "uddg=", 5)) { while (*u && *u != '&') u++; if (*u) u++; }
+    if (u && *u) {
+        char t[256]; int n = 0;
+        for (u += 5; *u && *u != '&' && n < 255; u++) {
+            int h = u[0] == '%' && u[1] && u[2] ? (lc(u[1]) <= '9' ? u[1] - '0' : lc(u[1]) - 87) * 16 + (lc(u[2]) <= '9' ? u[2] - '0' : lc(u[2]) - 87) : -1;
+            if (h >= 0) { t[n++] = (char)h; u += 2; } else t[n++] = *u == '+' ? ' ' : *u;
+        }
+        t[n] = 0;
+        if (!memcmp(t, "http://", 7) || !memcmp(t, "https://", 8)) strcpy(out, t);
+    }
 }
 
 // what was typed in the address bar -> an address: a url, a bare host name, or words to search for
@@ -2905,7 +2917,7 @@ static void web_from_input(const char* in, char* out) {
     if (!memcmp(in, "https://", 8) || !memcmp(in, "http://", 7)) web_cat(out, in);
     else if (dot && !space) { strcpy(out, "http://"); web_cat(out, in); }
     else {
-        strcpy(out, "http://frogfind.com/?q=");
+        strcpy(out, "https://html.duckduckgo.com/html/?q=");
         int n = (int)strlen(out);
         for (const char* c = in; *c && n < 250; c++) {
             if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9')) out[n++] = *c;
@@ -2928,8 +2940,8 @@ static const char web_start[] =
     "<title>kittix web</title><center><h1>kittix web</h1></center>"
     "<p>type an address or some words to search for in the bar above, then press enter.</p>"
     "<p>http:// and https:// sites open directly; https certificates are checked against mozilla's list "
-    "of trusted authorities. searches go to frogfind, a simple search page.</p>"
-    "<ul><li><a href=\"http://frogfind.com/\">frogfind</a> - search the web"
+    "of trusted authorities. searches go to duckduckgo (its version without javascript).</p>"
+    "<ul><li><a href=\"https://html.duckduckgo.com/html/\">duckduckgo</a> - search the web"
     "<li><a href=\"http://68k.news/\">68k.news</a> - news headlines"
     "<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">info.cern.ch</a> - the first website"
     "<li><a href=\"http://example.com/\">example.com</a>"
