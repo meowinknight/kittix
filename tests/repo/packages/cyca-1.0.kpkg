@@ -1,0 +1,9 @@
+KPKG 1
+name=cyca
+version=1.0
+desc=test: depends on cycb, which depends on cyca
+arch=any
+maintainer=kittix
+depends=cycb
+optdepends=
+

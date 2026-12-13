@@ -1,0 +1,2 @@
+version=1.0
+desc=kittix test program (crash, isolation and system call checks)

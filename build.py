@@ -175,34 +175,36 @@ if "--repo" in args:
     pub = ecdsa_p256.public_key(key).hex()
     if pub not in Path("src/pkg.c").read_text().replace('"', "").replace("\n", "").replace(" ", ""):
         sys.exit("--repo: the signing key doesn't match repo_key in src/pkg.c")
-    out = Path("repository/packages"); out.mkdir(parents=True, exist_ok=True)
-    index = [f"KREPO 1\ngenerated={int(time.time())}\n"]
-    for d in sorted(p for p in Path("repository/src").iterdir() if p.is_dir()):
-        info = dict(l.split("=", 1) for l in d.joinpath("PKGINFO").read_text().splitlines() if "=" in l)
-        name, files = d.name, []
-        for c in d.glob("*.c"):
-            o, elf = Path("build/prog") / ("repo_" + c.stem + ".o"), Path("build/prog") / ("repo_" + c.stem)
-            run([need("clang"), *prog_cflags, "-c", c, "-o", o])
-            run([need("ld.lld", "ld"), "-m", "elf_i386", "-N", "--strip-all", "-T", "programs/prog.ld", "-o", elf, o])
-            files.append((f"/usr/bin/{c.stem}", elf.read_bytes()))
-        for f in sorted(d.joinpath("share").rglob("*")) if d.joinpath("share").exists() else []:
-            if f.is_file(): files.append((f"/usr/share/{name}/" + f.relative_to(d / "share").as_posix(), f.read_bytes().replace(b"\r\n", b"\n")))
-        for f in d.glob("*.desktop"):
-            files.append((f"/usr/share/applications/{f.name}", f.read_bytes().replace(b"\r\n", b"\n")))
-        arch = "i686" if any(p.startswith("/usr/bin/") for p, _ in files) else "any"
-        head = (f"KPKG 1\nname={name}\nversion={info['version']}\ndesc={info.get('desc', '')}\narch={arch}\n"
-                f"maintainer={info.get('maintainer', 'kittix')}\ndepends={info.get('depends', '')}\noptdepends={info.get('optdepends', '')}\n")
-        head += "".join(f"file={p} {len(b)} {hashlib.sha256(b).hexdigest()}\n" for p, b in files) + "\n"
-        kpkg = head.encode() + b"".join(b for _, b in files)
-        fn = f"{name}-{info['version']}.kpkg"
-        out.joinpath(fn).write_bytes(kpkg)
-        index.append(f"name={name}\nversion={info['version']}\ndesc={info.get('desc', '')}\narch={arch}\n"
-                     f"depends={info.get('depends', '')}\nfile=packages/{fn}\nsize={len(kpkg)}\nsha256={hashlib.sha256(kpkg).hexdigest()}\n")
-    db = "\n".join(index).encode()
-    sig = ecdsa_p256.sign(key, db)
-    assert ecdsa_p256.verify(bytes.fromhex(pub), db, sig)
-    Path("repository/repo.db").write_bytes(db + b"\nsig=" + sig.hex().encode() + b"\n")
-    print(f"repository: {len(index) - 1} packages, index signed")
+    # repository/: the official one. tests/repo/: packages for the test plan (tests/README.md), same key
+    for root in [Path("repository")] + ([Path("tests/repo")] if Path("tests/repo/src").exists() else []):
+        out = root / "packages"; out.mkdir(parents=True, exist_ok=True)
+        index = [f"KREPO 1\ngenerated={int(time.time())}\n"]
+        for d in sorted(p for p in (root / "src").iterdir() if p.is_dir()):
+            info = dict(l.split("=", 1) for l in d.joinpath("PKGINFO").read_text().splitlines() if "=" in l)
+            name, files = d.name, []
+            for c in d.glob("*.c"):
+                o, elf = Path("build/prog") / ("repo_" + c.stem + ".o"), Path("build/prog") / ("repo_" + c.stem)
+                run([need("clang"), *prog_cflags, "-c", c, "-o", o])
+                run([need("ld.lld", "ld"), "-m", "elf_i386", "-N", "--strip-all", "-T", "programs/prog.ld", "-o", elf, o])
+                files.append((f"/usr/bin/{c.stem}", elf.read_bytes()))
+            for f in sorted(d.joinpath("share").rglob("*")) if d.joinpath("share").exists() else []:
+                if f.is_file(): files.append((f"/usr/share/{name}/" + f.relative_to(d / "share").as_posix(), f.read_bytes().replace(b"\r\n", b"\n")))
+            for f in d.glob("*.desktop"):
+                files.append((f"/usr/share/applications/{f.name}", f.read_bytes().replace(b"\r\n", b"\n")))
+            arch = "i686" if any(p.startswith("/usr/bin/") for p, _ in files) else "any"
+            head = (f"KPKG 1\nname={name}\nversion={info['version']}\ndesc={info.get('desc', '')}\narch={arch}\n"
+                    f"maintainer={info.get('maintainer', 'kittix')}\ndepends={info.get('depends', '')}\noptdepends={info.get('optdepends', '')}\n")
+            head += "".join(f"file={p} {len(b)} {hashlib.sha256(b).hexdigest()}\n" for p, b in files) + "\n"
+            kpkg = head.encode() + b"".join(b for _, b in files)
+            fn = f"{name}-{info['version']}.kpkg"
+            out.joinpath(fn).write_bytes(kpkg)
+            index.append(f"name={name}\nversion={info['version']}\ndesc={info.get('desc', '')}\narch={arch}\n"
+                         f"depends={info.get('depends', '')}\nfile=packages/{fn}\nsize={len(kpkg)}\nsha256={hashlib.sha256(kpkg).hexdigest()}\n")
+        db = "\n".join(index).encode()
+        sig = ecdsa_p256.sign(key, db)
+        assert ecdsa_p256.verify(bytes.fromhex(pub), db, sig)
+        (root / "repo.db").write_bytes(db + b"\nsig=" + sig.hex().encode() + b"\n")
+        print(f"{root.as_posix()}: {len(index) - 1} packages, index signed")
 
 # 1-2. Compile + link. SSE/MMX/FPU disabled: the CPU boots with them off.
 #      every src/*.c file is compiled (kernel, gfx, input, wm, mem, font) and linked with boot.s.

@@ -153,6 +153,7 @@ void usb_poll(void);
 int  usb_has_mouse(void);
 extern uint32_t ram_free_base, ram_free_size;   // biggest free ram block (kernel.c, from the boot memory map)
 int  http_get(char* url, char* buf, int max, const char** err);
+extern void (*http_progress)(uint32_t got);   // net.c: called with the bytes so far while http_get downloads
 int  net_fetch_post(char* url, const char* body, char* buf, int max);   // a form post, else like net_fetch_start
 int  net_fetch_start(char* url, char* buf, int max);       // http_get in the background; 0 = one is running
 int  net_fetch_poll(int* len, const char** err, uint32_t* got);   // call every loop: 1 = still loading   // net.c: body length or -1; url follows redirects (256 bytes)

@@ -12,3 +12,5 @@
 *.img binary
 repository/repo.db -text
 repository/packages/** -text
+tests/repo/repo.db -text
+tests/repo/packages/** -text

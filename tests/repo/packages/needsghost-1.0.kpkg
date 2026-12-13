@@ -1,0 +1,9 @@
+KPKG 1
+name=needsghost
+version=1.0
+desc=test: depends on a package that does not exist
+arch=any
+maintainer=kittix
+depends=ghost
+optdepends=
+

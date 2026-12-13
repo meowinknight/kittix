@@ -1,0 +1,11 @@
+KPKG 1
+name=badsum
+version=1.0
+desc=test
+arch=any
+maintainer=tests
+depends=
+optdepends=
+file=/usr/share/badsum/a 1 0000000000000000000000000000000000000000000000000000000000000000
+
+x

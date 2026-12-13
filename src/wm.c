@@ -128,6 +128,7 @@ static void tasks_press(struct Win* w);
 static void draw_pkgs(struct Win* w);   // package manager, further down
 static void pkgs_press(struct Win* w);
 static void pkgs_load(void);
+static void pkgs_key(struct Win* w, int k);
 static void notify(const char* msg);    // desktop extras (snapping, alt+tab, calendar, right-click menu), further down
 static void extras_draw(void);
 static int  extras_press(void);
@@ -5293,6 +5294,7 @@ static void wm_handle_key(int k) {
     else if (wins[f].type == win_mines) { mines_key(k); inv_win(&wins[f]); }
     else if (wins[f].type == win_photos) { photos_key(&wins[f], k); inv_win(&wins[f]); }
     else if (wins[f].type == win_calc) { calc_key(k); inv_win(&wins[f]); }
+    else if (wins[f].type == win_pkgs) pkgs_key(&wins[f], k);
 }
 
 // ---------------------------------------------------------------- entry point
@@ -5853,10 +5855,20 @@ enum { pk_max = 64, pk_bar = 44, pk_row_h = 40, pk_foot = 70 };
 static struct pkg_row pk_rows[pk_max];
 static int pk_n, pk_avail;
 static char pk_msg[3][100];
+static char pk_find[32];                              // the search box
+static int pk_show[pk_max], pk_nshow;                 // the rows that match it
+static int pk_has(const char* s, const char* q) {
+    int n = (int)strlen(q);
+    for (; *s; s++) { int k = 0; while (k < n && (s[k] | 32) == (q[k] | 32)) k++; if (k == n) return 1; }
+    return !n;
+}
 static void pkgs_load(void) {
     pk_n = pkg_rows(pk_rows, pk_max);
-    pk_avail = 0;
-    for (int i = 0; i < pk_n; i++) if (pk_rows[i].avail[0]) pk_avail = 1;
+    pk_avail = 0; pk_nshow = 0;
+    for (int i = 0; i < pk_n; i++) {
+        if (pk_rows[i].avail[0]) pk_avail = 1;
+        if (pk_has(pk_rows[i].name, pk_find) || pk_has(pk_rows[i].desc, pk_find)) pk_show[pk_nshow++] = i;
+    }
 }
 static void pk_button(int x, int y, int bw, const char* t, uint32_t c) {
     gfx_rrect16(x * 16, y * 16, bw * 16, 24 * 16, 12 * 16, c, c, 256, 16);
@@ -5872,12 +5884,14 @@ static void draw_pkgs(struct Win* w) {
     gfx_fill(ox, oy, cw, ch, 0x1E1E1E);
     pk_button(ox + 12, oy + 10, 110, "refresh list", 0x3A3A3A);
     pk_button(ox + 130, oy + 10, 110, "upgrade all", 0x3A3A3A);
-    if (!pk_avail) gfx_text(ox + 256, oy + 14, "refresh to see what you can install", 0x8A8A8A, gfx_none);
+    gfx_rrect16((ox + 252) * 16, (oy + 10) * 16, (cw - 264) * 16, 24 * 16, 12 * 16, 0x2A2A2A, 0x444444, 256, 16);
+    gfx_text(ox + 266, oy + 14, pk_find[0] ? pk_find : pk_avail ? "type to search" : "refresh to see what you can install", pk_find[0] ? col_white : 0x8A8A8A, gfx_none);
+    if (pk_find[0]) gfx_fill(ox + 267 + gfx_text_w(pk_find), oy + 15, 2, 15, col_white);
     gfx_hline(ox, oy + pk_bar, cw, 0x333333);
-    for (int i = 0; i < pk_n; i++) {
+    for (int i = 0; i < pk_nshow; i++) {
         int y = pk_row_y(w, i);
         if (y < 0) break;
-        struct pkg_row* r = &pk_rows[i];
+        struct pkg_row* r = &pk_rows[pk_show[i]];
         gfx_text_font(font_bold, ox + 12, y + 2, r->name, col_white);
         gfx_clip_push(ox + 12, y + 18, cw - 250, 20);
         gfx_text(ox + 12, y + 20, r->desc, 0x8A8A8A, gfx_none);
@@ -5885,17 +5899,32 @@ static void draw_pkgs(struct Win* w) {
         char v[80]; int n = 0; v[0] = 0;
         if (r->inst[0]) { sb_str(v, &n, r->inst); sb_str(v, &n, pkg_newer(r->avail, r->inst) ? " -> " : " installed"); if (pkg_newer(r->avail, r->inst)) sb_str(v, &n, r->avail); }
         else sb_str(v, &n, r->avail);
-        gfx_text(ox + cw - 106 - gfx_text_w(v), y + 10, v, col_bar_text, gfx_none);
+        int up = pkg_newer(r->avail, r->inst);
+        gfx_text(ox + cw - 106 - (up ? 88 : 0) - gfx_text_w(v), y + 10, v, col_bar_text, gfx_none);
+        if (up) pk_button(ox + cw - 180, y + 6, 80, "update", col_accent);
         pk_button(ox + cw - 92, y + 6, 80, r->inst[0] ? "remove" : "install", r->inst[0] ? 0x8C2B2B : col_accent);
     }
     gfx_hline(ox, oy + ch - pk_foot, cw, 0x333333);
     for (int k = 0; k < 3; k++) gfx_text(ox + 12, oy + ch - pk_foot + 8 + k * 20, pk_msg[k], col_bar_text, gfx_none);
 }
+static struct Win* pk_win;
+static uint32_t pk_tick;
+static void pk_progress(uint32_t got) {               // while pkg downloads: how much has arrived
+    if (pit_ticks - pk_tick < PIT_HZ / 10) return;
+    pk_tick = pit_ticks;
+    char t[48]; int n = 0; t[0] = 0;
+    sb_str(t, &n, "downloading: "); sb_num(t, &n, got / 1024); sb_str(t, &n, " kb");
+    strcpy(pk_msg[1], t);
+    inv_win(pk_win); render();
+}
 static void pkgs_do(struct Win* w, const char* cmd) {
     static char out[2048];
-    strcpy(pk_msg[0], "working..."); pk_msg[1][0] = pk_msg[2][0] = 0;
+    { int n = 0; pk_msg[0][0] = 0; sb_str(pk_msg[0], &n, "working: pkg "); sb_str(pk_msg[0], &n, cmd); }
+    pk_msg[1][0] = pk_msg[2][0] = 0;
     inv_win(w); render();                             // show it before the download blocks
+    pk_win = w; pk_tick = 0; http_progress = pk_progress;
     pkg_run(cmd, out, sizeof out);
+    http_progress = 0;
     pk_msg[0][0] = 0;
     for (const char* l = out; *l; ) {                 // keep the last three lines
         int k = 0;
@@ -5913,15 +5942,26 @@ static void pkgs_press(struct Win* w) {
     int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w);
     if (in_rect(mx, my, ox + 12, oy + 10, 110, 24)) { pkgs_do(w, "refresh"); return; }
     if (in_rect(mx, my, ox + 130, oy + 10, 110, 24)) { pkgs_do(w, "upgrade"); return; }
-    for (int i = 0; i < pk_n; i++) {
+    for (int i = 0; i < pk_nshow; i++) {
         int y = pk_row_y(w, i);
         if (y < 0) break;
-        if (!in_rect(mx, my, ox + cw - 92, y + 6, 80, 24)) continue;
+        struct pkg_row* r = &pk_rows[pk_show[i]];
+        int up = pkg_newer(r->avail, r->inst) && in_rect(mx, my, ox + cw - 180, y + 6, 80, 24);
+        if (!up && !in_rect(mx, my, ox + cw - 92, y + 6, 80, 24)) continue;
         char c[48]; int n = 0; c[0] = 0;
-        sb_str(c, &n, pk_rows[i].inst[0] ? "remove " : "install "); sb_str(c, &n, pk_rows[i].name);
+        sb_str(c, &n, r->inst[0] && !up ? "remove " : "install "); sb_str(c, &n, r->name);   // install of an installed package = update it
         pkgs_do(w, c);
         return;
     }
+}
+static void pkgs_key(struct Win* w, int k) {           // typing goes to the search box
+    int n = (int)strlen(pk_find);
+    if (k == '\b' && n) pk_find[n - 1] = 0;
+    else if (k == 27) pk_find[0] = 0;
+    else if (k >= 32 && k < 127 && n < 30) { pk_find[n] = (char)k; pk_find[n + 1] = 0; }
+    else return;
+    pkgs_load();
+    inv_win(w);
 }
 
 // ---------------------------------------------------------------- photos
@@ -6315,6 +6355,9 @@ void cmd_wm(const char* args) {
     remote_frame = remote_frame_make;
     rm_w = 0;                                         // the phone gets a whole screen first
     { char hi[48]; int n = 0; hi[0] = 0; sb_str(hi, &n, "welcome, "); sb_str(hi, &n, users[current_user].name); notify(hi); }
+    pkgs_load();                                      // updates known from the last pkg refresh (no network here)
+    { int up = 0; for (int i = 0; i < pk_n; i++) if (pkg_newer(pk_rows[i].avail, pk_rows[i].inst)) up++;
+      if (up) { char t[64]; int n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)up); sb_str(t, &n, up == 1 ? " package update: applications > packages" : " package updates: applications > packages"); notify(t); } }
     inv_all();
     render();
     gfx_cursor(mx, my, cur_arrow);

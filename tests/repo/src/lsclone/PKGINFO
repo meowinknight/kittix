@@ -1,0 +1,2 @@
+version=1.0
+desc=test: tries to install /usr/bin/ls over the built-in ls

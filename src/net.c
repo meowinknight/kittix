@@ -712,6 +712,7 @@ static int tls_wr(void* ctx, const unsigned char* data, size_t len) {
     return tcp_write(data, (uint32_t)len) ? (int)len : -1;
 }
 
+void (*http_progress)(uint32_t got);                 // if set: told the bytes received so far, while a download runs
 int http_get(char* url, char* buf, int max, const char** err) {
     const char* body = http_body;
     http_body = 0;
@@ -752,7 +753,7 @@ int http_get(char* url, char* buf, int max, const char** err) {
                 return -1;
             }
             len = 0;
-            for (int got; len < half - 1 && (got = tls_read(buf + len, half - 1 - len)) > 0; ) len += got;
+            for (int got; len < half - 1 && (got = tls_read(buf + len, half - 1 - len)) > 0; ) { len += got; if (http_progress) http_progress((uint32_t)len); }
             tcp_seg(tc.fin ? 17 : 4, 0, 0);
             tc.open = 0;
             if (!tls_ended_ok() || (!len && tls_error())) { *err = tls_error(); return -1; }
@@ -764,6 +765,7 @@ int http_get(char* url, char* buf, int max, const char** err) {
                 volatile int never = 0;
                 poll_until(&never, PIT_HZ);
                 quiet = tc.len == last ? quiet + 1 : 0;
+                if (http_progress) http_progress(tc.len);
                 last = tc.len;
             }
             tcp_seg(tc.fin ? 17 : 4, 0, 0);           // fin + ack, or reset if the server never finished
