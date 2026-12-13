@@ -826,6 +826,49 @@ static void cmd_clean(void) {
     kfs_save(0);
 }
 
+// ---- for the desktop's package manager (wm.c)
+// every package installed or in the repository, by name: what is installed and what is available
+int pkg_rows(struct pkg_row* r, int max) {
+    int n = 0;
+    if (nR < 0) index_load(1);
+    for (int i = 0; nR > 0 && i < nR && n < max; i++) {
+        memset(&r[n], 0, sizeof r[n]);
+        strcpy(r[n].name, R[i].name); strcpy(r[n].avail, R[i].version);
+        int dl = (int)strlen(R[i].desc); if (dl > 95) dl = 95;
+        memcpy(r[n].desc, R[i].desc, (uint32_t)dl);
+        n++;
+    }
+    struct FSNode* d = db_dir();
+    for (struct FSNode* c = d ? d->first_child : 0; c && n < max; c = c->next_sibling) {
+        if (c->is_dir || !db_load(c->name)) continue;
+        int k = 0;
+        while (k < n && strcmp(r[k].name, P.name)) k++;
+        if (k == n) {
+            memset(&r[n], 0, sizeof r[n]); strcpy(r[n].name, P.name);
+            int dl = (int)strlen(P.desc); if (dl > 95) dl = 95;
+            memcpy(r[n].desc, P.desc, (uint32_t)dl);
+            n++;
+        }
+        strcpy(r[k].inst, P.version);
+    }
+    for (int i = 1; i < n; i++) for (int j = i; j > 0 && strcmp(r[j - 1].name, r[j].name) > 0; j--) { struct pkg_row t = r[j]; r[j] = r[j - 1]; r[j - 1] = t; }
+    return n;
+}
+int pkg_newer(const char* avail, const char* inst) { return avail[0] && inst[0] && vercmp(avail, inst) > 0; }
+// runs a pkg command line ("install hello") with what it prints going into out
+extern char redir_buffer[];
+extern int redir_pos;
+void redir_start(void);
+void redir_stop(void);
+void pkg_run(const char* args, char* out, int max) {
+    redir_start();
+    cmd_pkg(args);
+    redir_stop();
+    int n = redir_pos < max - 1 ? redir_pos : max - 1;
+    memcpy(out, redir_buffer, (uint32_t)n);
+    out[n] = 0;
+}
+
 void cmd_pkg(const char* args) {
     while (*args == ' ') args++;
     char sub[16]; int k = 0;

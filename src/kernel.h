@@ -102,6 +102,10 @@ int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
 void cmd_pkg(const char* args);                 // pkg.c: the package manager
+struct pkg_row { char name[32], inst[32], avail[32], desc[96]; };   // inst / avail: "" = not installed / not in the repository
+int  pkg_rows(struct pkg_row* r, int max);      // installed and available packages, by name
+int  pkg_newer(const char* avail, const char* inst);   // avail is a newer version than inst
+void pkg_run(const char* args, char* out, int max);    // a pkg command, its output into out
 struct FSNode* ensure_path(const char* path, int check);   // makes missing folders (check: permissions)
 
 // --- networking (net.c) ---

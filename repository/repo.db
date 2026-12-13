@@ -1,14 +1,14 @@
 KREPO 1
-generated=1797172876
+generated=1797173551
 
 name=catfact
-version=1.0
+version=1.1
 desc=prints a random cat fact
 arch=i686
 depends=catfacts
-file=packages/catfact-1.0.kpkg
-size=927
-sha256=caccfe752f4e475f6defb75c2f4af2ef56fcb883d1e17a6817a3ba12caff3f45
+file=packages/catfact-1.1.kpkg
+size=1083
+sha256=f552b68ca7dfd98c3691d61f76622ff671010ff63e8c2ab6ffea76daf36c4b7a
 
 name=catfacts
 version=1.0
@@ -28,4 +28,4 @@ file=packages/hello-1.1.kpkg
 size=787
 sha256=5a03f265496568378a4b0016082c29f611293b99e7fab364c20a80ad89a53c61
 
-sig=750bc52f0772bed4f1b486f2e8c9cd8706f6b72fd44727fa7f87a9b26483ffd3685c6b4bdbd221190e7d2ff731b77220dde7ac6a0e20797038aebc146d8d1b87
+sig=4dccf479c664ebd9b945797e6797b6248d6e9c4d5b5d0b41d912f4110eb4cc761085b2f28cd7f88826db943423e7d5447b1fa931b1188d5d13b1aa788d83ac42

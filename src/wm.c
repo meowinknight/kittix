@@ -36,7 +36,7 @@ enum {
     win_min_w = 240, win_min_h = 140,
     note_bar_h = 24,           // notepad status bar
 
-    win_term = 1, win_info = 2, win_note = 3, win_files = 4, win_web = 5, win_snake = 6, win_mines = 7, win_app = 8, win_photos = 9, win_calc = 10, win_tasks = 11,
+    win_term = 1, win_info = 2, win_note = 3, win_files = 4, win_web = 5, win_snake = 6, win_mines = 7, win_app = 8, win_photos = 9, win_calc = 10, win_tasks = 11, win_pkgs = 12,
 
     // title bar buttons (right side): close, maximize, minimize
     btn_w = 18, btn_h = 16,
@@ -125,6 +125,9 @@ static void calc_press(struct Win* w);
 static void calc_key(int k);
 static void draw_tasks(struct Win* w);
 static void tasks_press(struct Win* w);
+static void draw_pkgs(struct Win* w);   // package manager, further down
+static void pkgs_press(struct Win* w);
+static void pkgs_load(void);
 static void notify(const char* msg);    // desktop extras (snapping, alt+tab, calendar, right-click menu), further down
 static void extras_draw(void);
 static int  extras_press(void);
@@ -438,7 +441,7 @@ static void fx_zoom(int slot, int opening);
 // programs started from terminal windows run beside the desktop, several at once (src/prog.c).
 // per task: the terminal its text goes to, and the window it may open (win_app), whose picture is
 // width*height pixels in the program's own memory
-static int t_term[PROG_MAX] = { -1, -1, -1, -1 }, t_app[PROG_MAX] = { -1, -1, -1, -1 };
+static int t_term[PROG_MAX] = { [0 ... PROG_MAX - 1] = -1 }, t_app[PROG_MAX] = { [0 ... PROG_MAX - 1] = -1 };
 static int t_w[PROG_MAX], t_h[PROG_MAX];
 static const uint32_t* t_px[PROG_MAX];
 static void inv_win(const struct Win* w);
@@ -1102,7 +1105,7 @@ static void fm_do_button(struct Win* w, int b) {
 
 // ---------------------------------------------------------------- window management
 static int wm_new(int type) {
-    if (type == win_web || type == win_snake || type == win_mines || type == win_photos || type == win_calc || type == win_tasks)   // one of each: bring it here instead
+    if (type == win_web || type == win_snake || type == win_mines || type == win_photos || type == win_calc || type == win_tasks || type == win_pkgs)   // one of each: bring it here instead
         for (int i = 0; i < win_max; i++)
             if (wins[i].used && wins[i].type == type) { wins[i].desk = wm_cur; wins[i].minimized = 0; wm_raise(i); inv_all(); return i; }
     int slot = -1;
@@ -1141,6 +1144,7 @@ static int wm_new(int type) {
     else if (type == win_photos) { w->w = big ? 1000 : 760; w->h = big ? 700 : 520; strcpy(w->title, "photos"); }
     else if (type == win_calc)   { w->w = 300; w->h = 430; strcpy(w->title, "calculator"); }
     else if (type == win_tasks)  { w->w = big ? 640 : 580; w->h = big ? 520 : 440; strcpy(w->title, "task manager"); }
+    else if (type == win_pkgs)   { w->w = big ? 680 : 600; w->h = big ? 520 : 440; strcpy(w->title, "packages"); pkgs_load(); }
     else if (type == win_mines) { w->w = mn_cell * mn_n + 2 * win_border + 24; w->h = mn_cell * mn_n + 22 + 2 * win_border + title_h + 24; strcpy(w->title, "mines"); }
     else                        { w->w = big ? 620 : 480; w->h = big ? 420 : 332; strcpy(w->title, "notepad"); }
     w->x = 150 + (n * 32) % 160;      // cascade, clear of the desktop icons
@@ -1331,6 +1335,10 @@ static void icon_draw(int type, int x, int y, int size) {
         R(6, 10, 84, 72, 12, 0x3D3846, 0x241F31);
         L(16, 56, 32, 56, 5, 0x57E389); L(32, 56, 40, 30, 5, 0x57E389); L(40, 30, 50, 70, 5, 0x57E389);
         L(50, 70, 58, 46, 5, 0x57E389); L(58, 46, 80, 46, 5, 0x57E389);
+    } else if (type == win_pkgs) {                    // packages: a cardboard box
+        R(12, 34, 72, 52, 6, 0xCDAB8F, 0x986A44);
+        R(6, 20, 84, 20, 4, 0xE5C9A8, 0x986A44);
+        L(48, 22, 48, 52, 8, 0xF6F5F4);
     } else if (type == win_photos) {                  // a photo card: sky, sun, hills
         R(6, 12, 84, 72, 10, 0xFFFFFF, 0xDEDDDA);
         gfx_clip_push(X(13) >> 4, Y(19) >> 4, (U(70) >> 4) + 1, (U(50) >> 4) + 1);
@@ -1752,6 +1760,7 @@ static void draw_win(struct Win* w, int focused) {
     else if (w->type == win_photos) draw_photos(w);
     else if (w->type == win_calc) draw_calc(w);
     else if (w->type == win_tasks) draw_tasks(w);
+    else if (w->type == win_pkgs) draw_pkgs(w);
     else if (w->type == win_app) draw_app(w);
     else draw_cells(w, focused);
     gfx_clip_pop();
@@ -1818,25 +1827,49 @@ static void draw_taskbar(int fi) {
 struct kitem { const char* label; const char* key; };
 static const struct kitem k_items[] = {
     { "terminal", "F2" }, { "file manager", "F12" }, { "control center", "F3" }, { "notepad", "F9" }, { "web browser", "" }, { "snake", "" }, { "mines", "" }, { "photos", "" },
-    { "calculator", "" }, { "task manager", "" },
+    { "calculator", "" }, { "task manager", "" }, { "packages", "" },
     { (const char*)0, "" },
     { "next window", "F1" }, { "tile windows", "F8" },
     { (const char*)0, "" },
     { "logout", "F10" },
 };
 #define k_items_n ((int)(sizeof(k_items) / sizeof(k_items[0])))
+// installed apps: /usr/share/applications/*.desktop (Name= and Exec=), listed after "packages"
+enum { k_apps_at = desk_icons + 3, ma_max = 16 };
+static char ma_name[ma_max][32], ma_exec[ma_max][64];
+static int ma_n;
+static void menu_apps_load(void) {
+    ma_n = 0;
+    struct FSNode* d = vfs_lookup("/usr/share/applications");
+    for (struct FSNode* c = d && d->is_dir ? d->first_child : 0; c && ma_n < ma_max; c = c->next_sibling) {
+        int nl = (int)strlen(c->name);
+        if (c->is_dir || nl < 9 || strcmp(c->name + nl - 8, ".desktop")) continue;
+        ma_name[ma_n][0] = ma_exec[ma_n][0] = 0;
+        for (const char* l = c->data; *l; ) {
+            char* to = !strncmp(l, "Name=", 5) ? ma_name[ma_n] : !strncmp(l, "Exec=", 5) ? ma_exec[ma_n] : 0;
+            int lim = to == ma_name[ma_n] ? 31 : 63, k = 0;
+            if (to) { l += 5; while (l[k] && l[k] != '\n' && l[k] != '\r' && k < lim) { to[k] = l[k]; k++; } to[k] = 0; }
+            while (*l && *l != '\n') l++;
+            if (*l) l++;
+        }
+        if (ma_name[ma_n][0] && ma_exec[ma_n][0]) ma_n++;
+    }
+}
+static int menu_n(void) { return k_items_n + ma_n; }
+static const char* menu_label(int i) { return i < k_apps_at ? k_items[i].label : i < k_apps_at + ma_n ? ma_name[i - k_apps_at] : k_items[i - ma_n].label; }
+static const char* menu_key(int i) { return i < k_apps_at ? k_items[i].key : i < k_apps_at + ma_n ? "" : k_items[i - ma_n].key; }
 enum { menu_w = 240, menu_item_h = 26, menu_sep_h = 9, menu_pad = 5, menu_x = 2 };
 #define menu_top (taskbar_h + 2)
 
 static int menu_height(void) {
     int h = 2 * menu_pad;
-    for (int i = 0; i < k_items_n; i++) h += k_items[i].label ? menu_item_h : menu_sep_h;
+    for (int i = 0; i < menu_n(); i++) h += menu_label(i) ? menu_item_h : menu_sep_h;
     return h;
 }
 
 static int menu_item_y(int idx) {            // y of item idx relative to the menu top
     int y = menu_pad;
-    for (int i = 0; i < idx; i++) y += k_items[i].label ? menu_item_h : menu_sep_h;
+    for (int i = 0; i < idx; i++) y += menu_label(i) ? menu_item_h : menu_sep_h;
     return y;
 }
 
@@ -1844,8 +1877,8 @@ static int menu_item_y(int idx) {            // y of item idx relative to the me
 static int menu_item_at(int px, int py) {
     int top = menu_top;
     if (!in_rect(px, py, menu_x, top, menu_w, menu_height())) return -1;
-    for (int i = 0; i < k_items_n; i++) {
-        if (!k_items[i].label) continue;
+    for (int i = 0; i < menu_n(); i++) {
+        if (!menu_label(i)) continue;
         if (in_rect(px, py, menu_x + 3, top + menu_item_y(i), menu_w - 6, menu_item_h)) return i;
     }
     return -1;
@@ -1855,15 +1888,15 @@ static void draw_menu(void) {
     int h = menu_height(), top = menu_top;
     gfx_fill(menu_x, top, menu_w, h, col_bar);
     gfx_frame(menu_x, top, menu_w, h, col_bar_line);
-    for (int i = 0; i < k_items_n; i++) {
+    for (int i = 0; i < menu_n(); i++) {
         int iy = top + menu_item_y(i);
-        if (!k_items[i].label) { gfx_hline(menu_x + 8, iy + 4, menu_w - 16, 0x444444); continue; }
+        if (!menu_label(i)) { gfx_hline(menu_x + 8, iy + 4, menu_w - 16, 0x444444); continue; }
         int on = (i == wm_menu_sel);
         if (on) gfx_fill(menu_x + 3, iy, menu_w - 6, menu_item_h, col_accent);
-        if (i < desk_icons + 2) draw_mini_icon(i < desk_icons ? launcher_type[i] : i == desk_icons ? win_calc : win_tasks, menu_x + 10, iy + 5);
-        gfx_text(menu_x + 34, iy + 5, k_items[i].label, on ? col_white : col_bar_text, gfx_none);
-        int kw = gfx_text_w(k_items[i].key);
-        gfx_text(menu_x + menu_w - 12 - kw, iy + 5, k_items[i].key, on ? col_white : col_bar_dim, gfx_none);
+        if (i < k_apps_at + ma_n) draw_mini_icon(i < desk_icons ? launcher_type[i] : i == desk_icons ? win_calc : i == desk_icons + 1 ? win_tasks : i == desk_icons + 2 ? win_pkgs : win_term, menu_x + 10, iy + 5);
+        gfx_text(menu_x + 34, iy + 5, menu_label(i), on ? col_white : col_bar_text, gfx_none);
+        int kw = gfx_text_w(menu_key(i));
+        gfx_text(menu_x + menu_w - 12 - kw, iy + 5, menu_key(i), on ? col_white : col_bar_dim, gfx_none);
     }
 }
 
@@ -4827,6 +4860,19 @@ static void games_poll(void) {
 
 // ---------------------------------------------------------------- mouse: actions
 static void wm_menu_action(int i) {
+    if (i >= k_apps_at && i < k_apps_at + ma_n) {     // an installed app: run it in a new terminal
+        const char* e = ma_exec[i - k_apps_at];
+        int s = wm_new(win_term);
+        if (s < 0) return;
+        for (const char* c = e; *c; c++) term_putc(&wins[s], *c);
+        term_putc(&wins[s], '\n');
+        int r = term_try_prog(&wins[s], e);
+        if (r == 0) { for (const char* c = "not installed any more\n"; *c; c++) term_putc(&wins[s], *c); }
+        if (r != 1) term_prompt(&wins[s]);
+        inv_all();
+        return;
+    }
+    if (i >= k_apps_at) i -= ma_n;
     switch (i) {
         case 0: wm_new(win_term); break;
         case 1: wm_new(win_files); break;
@@ -4838,9 +4884,10 @@ static void wm_menu_action(int i) {
         case 7: wm_new(win_photos); break;
         case 8: wm_new(win_calc); break;
         case 9: wm_new(win_tasks); break;
-        case 11: wm_cycle(); break;
-        case 12: wm_tile(); break;
-        case 14: wm_quit = 1; break;
+        case 10: wm_new(win_pkgs); break;
+        case 12: wm_cycle(); break;
+        case 13: wm_tile(); break;
+        case 15: wm_quit = 1; break;
         default: break;
     }
     inv_all();
@@ -4878,7 +4925,7 @@ static void panel_click(void) {                       // the dock
 }
 
 static void taskbar_click(void) {                     // the top panel
-    if (mx < apps_w) { wm_menu = !wm_menu; wm_menu_sel = -1; inv_all(); return; }
+    if (mx < apps_w) { wm_menu = !wm_menu; wm_menu_sel = -1; menu_apps_load(); inv_all(); return; }
     for (int d = 0; d < win_desks; d++) {
         int px, py;
         pager_pos(d, &px, &py);
@@ -5065,6 +5112,8 @@ static void window_press(int slot) {
         calc_press(w);
     } else if (w->type == win_tasks) {
         tasks_press(w);
+    } else if (w->type == win_pkgs) {
+        pkgs_press(w);
     } else if (w->type == win_note) {
         int sx, sy;
         note_button_rect(w, &sx, &sy);
@@ -5181,7 +5230,7 @@ static void wm_menu_key(int k) {
     if (k == KEY_UP || k == KEY_DOWN) {
         int d = (k == KEY_DOWN) ? 1 : -1;
         int i = wm_menu_sel < 0 ? (d > 0 ? -1 : 0) : wm_menu_sel;
-        do { i = (i + d + k_items_n) % k_items_n; } while (k_items[i].label == (const char*)0);
+        do { i = (i + d + menu_n()) % menu_n(); } while (menu_label(i) == (const char*)0);
         wm_menu_sel = i;
     } else if (k == '\n' && wm_menu_sel >= 0) {
         int s = wm_menu_sel;
@@ -5228,7 +5277,7 @@ static void wm_handle_key(int k) {
         case wk_f(6): if (f >= 0) wm_mode = 2; return;
         case wk_f(7): if (f >= 0) wm_toggle_max(&wins[f]); return;
         case wk_f(8): wm_tile(); return;
-        case wk_f(11): wm_menu = 1; wm_menu_sel = 0; return;
+        case wk_f(11): wm_menu = 1; wm_menu_sel = 0; menu_apps_load(); return;
         default: break;
     }
 
@@ -5793,6 +5842,85 @@ static void tasks_press(struct Win* w) {
         tasks_row(w, row++, &x, &y);
         if (&wins[i] != w && in_rect(mx, my, cl_x(w) + cl_w(w) - 70, y, 56, 24)) { wm_close(i); inv_all(); return; }
         if (in_rect(mx, my, x, y, cl_w(w) - 100, 26)) { wins[i].desk = wm_cur; focus_window(i); inv_all(); return; }
+    }
+}
+
+// ---------------------------------------------------------------- packages
+// a window over pkg (pkg.c): every package installed or in the repository, with install / remove,
+// and refresh / upgrade all. pkg does the work exactly as on the command line; its last lines show
+// at the bottom. it runs in the foreground, so the desktop waits while it downloads.
+enum { pk_max = 64, pk_bar = 44, pk_row_h = 40, pk_foot = 70 };
+static struct pkg_row pk_rows[pk_max];
+static int pk_n, pk_avail;
+static char pk_msg[3][100];
+static void pkgs_load(void) {
+    pk_n = pkg_rows(pk_rows, pk_max);
+    pk_avail = 0;
+    for (int i = 0; i < pk_n; i++) if (pk_rows[i].avail[0]) pk_avail = 1;
+}
+static void pk_button(int x, int y, int bw, const char* t, uint32_t c) {
+    gfx_rrect16(x * 16, y * 16, bw * 16, 24 * 16, 12 * 16, c, c, 256, 16);
+    gfx_text(x + (bw - gfx_text_w(t)) / 2, y + 4, t, col_white, gfx_none);
+}
+// y of row i, or -1 when it doesn't fit. shortcut: no scrolling, fine for ~8 packages; add a scroll bar when the repository outgrows the window
+static int pk_row_y(struct Win* w, int i) {
+    int y = cl_y(w) + pk_bar + 8 + i * pk_row_h;
+    return y + pk_row_h > cl_y(w) + cl_h(w) - pk_foot ? -1 : y;
+}
+static void draw_pkgs(struct Win* w) {
+    int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w), ch = cl_h(w);
+    gfx_fill(ox, oy, cw, ch, 0x1E1E1E);
+    pk_button(ox + 12, oy + 10, 110, "refresh list", 0x3A3A3A);
+    pk_button(ox + 130, oy + 10, 110, "upgrade all", 0x3A3A3A);
+    if (!pk_avail) gfx_text(ox + 256, oy + 14, "refresh to see what you can install", 0x8A8A8A, gfx_none);
+    gfx_hline(ox, oy + pk_bar, cw, 0x333333);
+    for (int i = 0; i < pk_n; i++) {
+        int y = pk_row_y(w, i);
+        if (y < 0) break;
+        struct pkg_row* r = &pk_rows[i];
+        gfx_text_font(font_bold, ox + 12, y + 2, r->name, col_white);
+        gfx_clip_push(ox + 12, y + 18, cw - 250, 20);
+        gfx_text(ox + 12, y + 20, r->desc, 0x8A8A8A, gfx_none);
+        gfx_clip_pop();
+        char v[80]; int n = 0; v[0] = 0;
+        if (r->inst[0]) { sb_str(v, &n, r->inst); sb_str(v, &n, pkg_newer(r->avail, r->inst) ? " -> " : " installed"); if (pkg_newer(r->avail, r->inst)) sb_str(v, &n, r->avail); }
+        else sb_str(v, &n, r->avail);
+        gfx_text(ox + cw - 106 - gfx_text_w(v), y + 10, v, col_bar_text, gfx_none);
+        pk_button(ox + cw - 92, y + 6, 80, r->inst[0] ? "remove" : "install", r->inst[0] ? 0x8C2B2B : col_accent);
+    }
+    gfx_hline(ox, oy + ch - pk_foot, cw, 0x333333);
+    for (int k = 0; k < 3; k++) gfx_text(ox + 12, oy + ch - pk_foot + 8 + k * 20, pk_msg[k], col_bar_text, gfx_none);
+}
+static void pkgs_do(struct Win* w, const char* cmd) {
+    static char out[2048];
+    strcpy(pk_msg[0], "working..."); pk_msg[1][0] = pk_msg[2][0] = 0;
+    inv_win(w); render();                             // show it before the download blocks
+    pkg_run(cmd, out, sizeof out);
+    pk_msg[0][0] = 0;
+    for (const char* l = out; *l; ) {                 // keep the last three lines
+        int k = 0;
+        while (l[k] && l[k] != '\n') k++;
+        if (k) {
+            memcpy(pk_msg[0], pk_msg[1], 100); memcpy(pk_msg[1], pk_msg[2], 100);
+            int c = k < 99 ? k : 99; memcpy(pk_msg[2], l, (uint32_t)c); pk_msg[2][c] = 0;
+        }
+        l += k; if (*l) l++;
+    }
+    pkgs_load();
+    inv_win(w);
+}
+static void pkgs_press(struct Win* w) {
+    int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w);
+    if (in_rect(mx, my, ox + 12, oy + 10, 110, 24)) { pkgs_do(w, "refresh"); return; }
+    if (in_rect(mx, my, ox + 130, oy + 10, 110, 24)) { pkgs_do(w, "upgrade"); return; }
+    for (int i = 0; i < pk_n; i++) {
+        int y = pk_row_y(w, i);
+        if (y < 0) break;
+        if (!in_rect(mx, my, ox + cw - 92, y + 6, 80, 24)) continue;
+        char c[48]; int n = 0; c[0] = 0;
+        sb_str(c, &n, pk_rows[i].inst[0] ? "remove " : "install "); sb_str(c, &n, pk_rows[i].name);
+        pkgs_do(w, c);
+        return;
     }
 }
 
