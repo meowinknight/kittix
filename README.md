@@ -325,8 +325,10 @@ kittix sees it (github's cdn can take a few minutes). raise `version=` to publis
 ### updating
 
 `sudo update` does it all: it gets the package list, upgrades your packages, and if there is a newer
-kittix it puts it in place for the next restart. `sudo pkg update` only shows what is new; the desktop
-also tells you at login when package updates are waiting.
+kittix it puts it in place for the next restart. `sudo pkg update` only shows what is new. in the desktop,
+the packages window has kittix as its first row, with an "update" button when a newer one is out
+(`sudo pkg upgrade kittix` does the same), and a notice at login tells about new versions. both know what
+the last refresh found: kittix doesn't check by itself, so click "refresh list" now and then.
 
 kittix itself (one file, `kittix.bin`, with the kernel, desktop and `/bin`) comes from the repository's
 `system.db`, signed with the same key as the package list. its checksum is checked, then it is written to

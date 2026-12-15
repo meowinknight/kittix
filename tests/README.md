@@ -36,6 +36,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 |---|---|
 | refresh, search, install, run, list, upgrade, remove, reboot (official repository, `hello`) | pass (1.0) |
 | system update: `pkg update` reports kittix 9.9.9 (`tests/repo/system.db`), `update` writes it to a throwaway fat32 image with `/EFI/LIMINE/KITTIX.BIN`; checked outside kittix: new file byte for byte, both fat copies equal, old clusters freed, other files intact, no lost clusters | pass (1.0.5). booting the updated partition with uefi not tried |
+| packages window: the kittix row shows 9.9.9 after "refresh list", "update" writes it (image checked the same way), then the row says to restart; notice at the next login; no efi install: refused with advice; `pkg clean` keeps the list | pass (1.0.6) |
 | path outside /usr (`/usr/bin/../../etc/passwd`, `/etc/evil2`) | refused before writing |
 | wrong architecture (arm) | refused |
 | file claims 2 gb, download shorter than claimed | refused ("cut short") |

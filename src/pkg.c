@@ -675,6 +675,7 @@ static int index_load(int quiet) {
 }
 static struct rent* index_find(const char* name) { for (int i = 0; i < nR; i++) if (!strcmp(R[i].name, name)) return &R[i]; return 0; }
 
+static int sys_refresh(void);
 static void cmd_refresh(void) {
     if (!need_root()) return;
     char base[256], url[300];
@@ -692,10 +693,11 @@ static void cmd_refresh(void) {
     if (ok) {
         struct FSNode* f = cache_file("repo.db", 1);
         if (!f || !vfs_write(f, db, (uint32_t)dl)) { print("pkg: out of file memory\n"); ok = 0; }
-        else { print("pkg: "); print_uint((uint32_t)nR); print(" packages available (signature checked)\n"); kfs_save(0); }
+        else { print("pkg: "); print_uint((uint32_t)nR); print(" packages available (signature checked)\n"); }
     }
     kfree(db);
-    if (!ok) nR = -1;
+    nR = -1;
+    if (ok) { sys_refresh(); index_load(1); kfs_save(0); }   // sys_refresh uses R
 }
 
 // what installing `name` takes, dependencies first, into order[]. skips what is installed (unless it
@@ -813,40 +815,71 @@ static void cmd_upgrade(void) {
 // (where install-windows.ps1 put it) for the next boot. uses R, so the package list is reloaded after.
 // shortcut: only an install made by install-windows.ps1 updates (not a usb stick or installtod disk),
 // and only the first one found; handle those if kittix gets other install routes.
-static void sys_update(int apply) {
-    char base[256], url[400];
-    repo_url(base);
-    if (strncmp(base, "https://", 8)) return;         // refresh already said why
-    url[0] = 0; cat(url, base); cat(url, "/system.db");
-    int dl;
+// the list is kept in /var/cache/pkg/system.db, so the desktop can tell about it without the network.
+static struct rent S;
+static int haveS = -1;                                // -1: not loaded, 0: none
+static char sys_done[32];                             // the version put in place since boot, waiting for a restart
+static int sys_parse(const char* db, uint32_t len) {
     uint32_t body;
+    int ok = sig_ok(db, len, &body) && index_parse(db, body) && nR == 1 && !strcmp(R[0].name, "kittix");
+    if (ok) { S = R[0]; haveS = 1; }
+    nR = -1;
+    return ok;
+}
+static int sys_refresh(void) {
+    char url[300];
+    repo_url(url);
+    if (strncmp(url, "https://", 8)) { print("pkg: /etc/pkg.conf: the repository must be an https:// address\n"); return 0; }
+    cat(url, "/system.db");
+    int dl;
     char* db = fetch(url, 0, &dl);
-    if (!db) return;
-    int ok = sig_ok(db, (uint32_t)dl, &body) && index_parse(db, body) && nR == 1 && !strcmp(R[0].name, "kittix");
-    struct rent e;
-    if (ok) e = R[0];
-    nR = -1; kfree(db);
-    if (!ok) { print("pkg: the kittix update list fails its signature check; ignored\n"); return; }
-    if (vercmp(e.version, KITTIX_VERSION) <= 0) { print("pkg: kittix " KITTIX_VERSION " is the newest version\n"); return; }
-    print("pkg: kittix "); print(e.version); print(" is out (this is " KITTIX_VERSION ")\n");
+    if (!db) return 0;
+    int ok = sys_parse(db, (uint32_t)dl);
+    if (!ok) print("pkg: the kittix update list fails its signature check; ignored\n");
+    else { struct FSNode* f = cache_file("system.db", 1); if (!f || !vfs_write(f, db, (uint32_t)dl)) print("pkg: out of file memory\n"); }
+    kfree(db);
+    return ok;
+}
+// for the packages window: 0 = this kittix is the newest known, 1 = *version is out, 2 = it waits for a restart
+int sys_newer(const char** version) {
+    if (haveS < 0) {
+        struct FSNode* f = cache_file("system.db", 0);
+        haveS = 0;
+        if (f) sys_parse(f->data, f->size ? f->size : (uint32_t)strlen(f->data));
+    }
+    if (haveS <= 0 || vercmp(S.version, KITTIX_VERSION) <= 0) return 0;
+    *version = S.version;
+    return strcmp(S.version, sys_done) ? 1 : 2;
+}
+static void sys_update(int apply) {
+    if (apply && !sys_refresh()) return;              // an old list may name a file that is gone
+    const char* v;
+    int st = sys_newer(&v);
+    if (!haveS) return;                               // refresh already said why
+    if (!st) { print("pkg: kittix " KITTIX_VERSION " is the newest version\n"); return; }
+    if (st == 2) { print("pkg: kittix "); print(v); print(" is already installed: restart to use it\n"); return; }
+    print("pkg: kittix "); print(v); print(" is out (this is " KITTIX_VERSION ")\n");
     if (!apply) return;
+    char base[256], url[400];
+    int dl;
+    repo_url(base);
     static const char path[] = "efi/limine/kittix.bin";
     struct Pic f;
     int part = 0;
     while (part < part_count && !fat_find(part, path, &f)) part++;
     if (part == part_count) { print("pkg: kittix isn't installed on this pc's efi partition (running from a usb stick or cd?):\n     get the new kittix.iso from github instead\n"); return; }
-    url[0] = 0; cat(url, base); cat(url, "/"); cat(url, e.file);
-    char* k = fetch(url, e.size, &dl);
+    url[0] = 0; cat(url, base); cat(url, "/"); cat(url, S.file);
+    char* k = fetch(url, S.size, &dl);
     if (!k) return;
     uint8_t h[32];
     sha256(k, (uint32_t)dl, h);
     int mb = 0;                                       // a multiboot kernel: the magic in its first 8 kb
     for (int i = 0; i + 4 <= dl && i < 8192 && !mb; i += 4) mb = *(uint32_t*)(k + i) == 0x1BADB002;
     const char* err = "";
-    if ((uint32_t)dl != e.size || memcmp(h, e.sum, 32)) print("pkg: the downloaded kittix doesn't match its checksum; nothing changed\n");
+    if ((uint32_t)dl != S.size || memcmp(h, S.sum, 32)) print("pkg: the downloaded kittix doesn't match its checksum; nothing changed\n");
     else if (!mb) print("pkg: the downloaded file isn't a kittix kernel; nothing changed\n");
     else if (!fat_replace(part, path, (const uint8_t*)k, (uint32_t)dl, &err)) { print("pkg: kittix update failed: "); print(err); print("\n     the old kittix is kept\n"); }
-    else { print("pkg: kittix "); print(e.version); print(" installed: restart to use it\n"); }
+    else { print("pkg: kittix "); print(S.version); print(" installed: restart to use it\n"); strcpy(sys_done, S.version); }
     kfree(k);
 }
 static void cmd_search(const char* q) {
@@ -870,7 +903,7 @@ static void cmd_clean(void) {
     int n = 0;
     for (struct FSNode* c = d ? d->first_child : 0; c; ) {
         struct FSNode* next = c->next_sibling;
-        if (!c->is_dir && strcmp(c->name, "repo.db") && vfs_delete(c)) n++;
+        if (!c->is_dir && strcmp(c->name, "repo.db") && strcmp(c->name, "system.db") && vfs_delete(c)) n++;
         c = next;
     }
     print("pkg: removed "); print_uint((uint32_t)n); print(" downloaded packages from /var/cache/pkg\n");
@@ -942,10 +975,12 @@ void cmd_pkg(const char* args) {
     else if (!strcmp(sub, "make")) cmd_make(rest);
     else if (!strcmp(sub, "refresh")) cmd_refresh();
     else if (!strcmp(sub, "update")) { cmd_refresh(); if (nR >= 0) { int n = upgradable(1); print(n ? "pkg: sudo pkg upgrade installs them\n" : "pkg: every package is up to date\n"); sys_update(0); } }
+    else if (!strcmp(sub, "upgrade") && !strcmp(rest, "kittix")) { if (need_root()) sys_update(1); }
     else if (!strcmp(sub, "upgrade")) { cmd_upgrade(); if (users[current_user].is_superuser) sys_update(1); }
     else if (!strcmp(sub, "search")) cmd_search(rest);
     else if (!strcmp(sub, "clean")) cmd_clean();
-    else print("usage: pkg refresh | update | search <words> | install <name or file.kpkg> | upgrade\n"
+    else print("usage: pkg refresh | update | search <words> | install <name or file.kpkg>\n"
+               "       pkg upgrade [kittix]   (kittix: only the system, not the packages)\n"
                "       pkg remove [-f] <name> | list | info <name or file> | verify [name] | clean\n"
                "       pkg make <name> <version> <program> [description]   (packages a program you built)\n");
 }

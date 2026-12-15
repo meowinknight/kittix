@@ -6010,7 +6010,7 @@ static void pk_button(int x, int y, int bw, const char* t, uint32_t c) {
 }
 // y of row i, or -1 when it doesn't fit. shortcut: no scrolling, fine for ~8 packages; add a scroll bar when the repository outgrows the window
 static int pk_row_y(struct Win* w, int i) {
-    int y = cl_y(w) + pk_bar + 8 + i * pk_row_h;
+    int y = cl_y(w) + pk_bar + 8 + (i + 1) * pk_row_h; // the first row is kittix itself
     return y + pk_row_h > cl_y(w) + cl_h(w) - pk_foot ? -1 : y;
 }
 static void draw_pkgs(struct Win* w) {
@@ -6022,6 +6022,18 @@ static void draw_pkgs(struct Win* w) {
     gfx_text(ox + 266, oy + 14, pk_find[0] ? pk_find : pk_avail ? "type to search" : "refresh to see what you can install", pk_find[0] ? col_white : 0x8A8A8A, gfx_none);
     if (pk_find[0]) gfx_fill(ox + 267 + gfx_text_w(pk_find), oy + 15, 2, 15, col_white);
     gfx_hline(ox, oy + pk_bar, cw, 0x333333);
+    {
+        const char* nv = 0;
+        int y = pk_row_y(w, -1), st = sys_newer(&nv), n = 0;
+        char v[80]; v[0] = 0;
+        sb_str(v, &n, KITTIX_VERSION); sb_str(v, &n, st ? " -> " : " installed"); if (st) sb_str(v, &n, nv);
+        if (y >= 0) {                                 // else the window is too small for any row
+        gfx_text_font(font_bold, ox + 12, y + 2, "kittix", col_white);
+        gfx_text(ox + 12, y + 20, st == 2 ? "installed: restart to use it" : "the system itself", 0x8A8A8A, gfx_none);
+        gfx_text(ox + cw - 106 - gfx_text_w(v), y + 10, v, col_bar_text, gfx_none);
+        if (st == 1) pk_button(ox + cw - 92, y + 6, 80, "update", col_accent);
+        }
+    }
     for (int i = 0; i < pk_nshow; i++) {
         int y = pk_row_y(w, i);
         if (y < 0) break;
@@ -6076,6 +6088,8 @@ static void pkgs_press(struct Win* w) {
     int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w);
     if (in_rect(mx, my, ox + 12, oy + 10, 110, 24)) { pkgs_do(w, "refresh"); return; }
     if (in_rect(mx, my, ox + 130, oy + 10, 110, 24)) { pkgs_do(w, "upgrade"); return; }
+    const char* nv;
+    if (in_rect(mx, my, ox + cw - 92, pk_row_y(w, -1) + 6, 80, 24) && sys_newer(&nv) == 1) { pkgs_do(w, "upgrade kittix"); return; }
     for (int i = 0; i < pk_nshow; i++) {
         int y = pk_row_y(w, i);
         if (y < 0) break;
@@ -6493,6 +6507,7 @@ void cmd_wm(const char* args) {
     pkgs_load();                                      // updates known from the last pkg refresh (no network here)
     { int up = 0; for (int i = 0; i < pk_n; i++) if (pkg_newer(pk_rows[i].avail, pk_rows[i].inst)) up++;
       if (up) { char t[64]; int n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)up); sb_str(t, &n, up == 1 ? " package update: applications > packages" : " package updates: applications > packages"); notify(t); } }
+    { const char* nv; if (sys_newer(&nv) == 1) { char t[64]; int n = 0; t[0] = 0; sb_str(t, &n, "kittix "); sb_str(t, &n, nv); sb_str(t, &n, " is out: open packages"); notify(t); } }
     inv_all();
     render();
     gfx_cursor(mx, my, cur_arrow);

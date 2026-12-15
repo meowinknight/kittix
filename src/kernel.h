@@ -103,7 +103,7 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.0.5"
+#define KITTIX_VERSION "1.0.6"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command
@@ -112,6 +112,7 @@ void cmd_update(const char* args);              // pkg.c: refresh, upgrade packa
 struct pkg_row { char name[32], inst[32], avail[32], desc[96]; };   // inst / avail: "" = not installed / not in the repository
 int  pkg_rows(struct pkg_row* r, int max);      // installed and available packages, by name
 int  pkg_newer(const char* avail, const char* inst);   // avail is a newer version than inst
+int  sys_newer(const char** version);           // a newer kittix: 0 none known, 1 out, 2 installed and waiting for a restart
 void pkg_run(const char* args, char* out, int max);    // a pkg command, its output into out
 struct FSNode* ensure_path(const char* path, int check);   // makes missing folders (check: permissions)
 

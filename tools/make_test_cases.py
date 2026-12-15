@@ -1,4 +1,4 @@
-# adds hand-made broken packages to tests/repo (after `python build.py --repo` builds the normal ones)
+# adds hand-made broken packages to tests/repo (run by `python build.py --repo`, after it builds the normal ones)
 # and signs the index again. every case is a correctly signed index entry whose package is bad in one
 # way, so the test shows pkg's own checks catching it, not just the signature. see tests/README.md.
 import hashlib, sys

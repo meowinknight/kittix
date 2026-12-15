@@ -205,6 +205,7 @@ if "--repo" in args:
         assert ecdsa_p256.verify(bytes.fromhex(pub), db, sig)
         (root / "repo.db").write_bytes(db + b"\nsig=" + sig.hex().encode() + b"\n")
         print(f"{root.as_posix()}: {len(index) - 1} packages, index signed")
+        if root != Path("repository"): run([sys.executable, "tools/make_test_cases.py"])   # its broken packages
 
 # 1-2. Compile + link. SSE/MMX/FPU disabled: the CPU boots with them off.
 #      every src/*.c file is compiled (kernel, gfx, input, wm, mem, font) and linked with boot.s.
