@@ -12,7 +12,7 @@ stage 1 happens in the 1.x releases, and finishing it makes 2.0. stage 6 is what
 | 5 | 5.0 -> 6.0 | browser | 10 |
 | 6 | 6.0 and later | general polish | 9 |
 
-a ticked box is done. "today" says what kittix 1.1.25 already has of an item.
+a ticked box is done. "today" says what kittix 1.1.26 already has of an item.
 
 ## 1.0 -> 2.0: everyday desktop comfort
 
@@ -50,7 +50,7 @@ a ticked box is done. "today" says what kittix 1.1.25 already has of an item.
 - [ ] date, time and timezone settings. today: the time zone (1.1.22)
 - [ ] user accounts in a window. today: `useradd`, `usermod` and `passwd`
 - [x] startup applications: 1.1.21
-- [ ] power management, and shutdown / restart menus
+- [ ] power management. today: restart and shut down, as commands and in the menu (1.1.26)
 - [ ] configurable themes, fonts and accent colours. today: the wallpaper, accent colours (1.1.23)
 
 ## 4.0 -> 5.0: file and application ecosystem

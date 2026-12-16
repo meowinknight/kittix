@@ -100,11 +100,14 @@ int  fat_replace(int part, const char* path, const uint8_t* data, uint32_t len, 
 
 // --- persistent storage (kfs.c) ---
 int  kfs_mount(void);              // at boot: 1 = the tree and users came from disk
+void power_zone(uint32_t base, uint32_t len);   // power.c
+void cmd_reboot(const char* args);
+void cmd_shutdown(const char* args);
 int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = failed
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.1.25"
+#define KITTIX_VERSION "1.1.26"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command

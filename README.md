@@ -213,6 +213,12 @@ address, ctrl+r reloads, ctrl+d bookmarks. forms work: click a field (or press t
 radio buttons and dropdowns. plain http:// sends form data unencrypted;
 https:// encrypts it.
 
+### restart and shut down
+
+applications > restart and > shut down, or `reboot` and `shutdown` in a terminal. both save everything to kittix storage first
+(if there is one) and stop when that fails; `reboot now` and `shutdown now` go on anyway. where acpi can't turn the pc off,
+kittix says so: hold the power button then.
+
 ### help
 
 applications > help (or `about:help` in the web browser) shows this text inside kittix, from "desktop" on, with a list of

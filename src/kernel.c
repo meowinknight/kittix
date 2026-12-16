@@ -1558,7 +1558,7 @@ struct Command {
     int requires_sudo;
     void (*handler)(const char* args);
 };
-#define COMMAND_COUNT 33
+#define COMMAND_COUNT 35
 extern struct Command command_table[COMMAND_COUNT];
 
 // Holds the text piped in from the previous pipeline stage (e.g. `ls | grep foo`).
@@ -2112,6 +2112,12 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                     "keyboard             shows the layout and the ones there are.\n"
                                                                     "sudo keyboard de     changes it, also for the next boot (with kittix storage).\n"
                                                                     "Letters with marks can't be typed yet. Your password is typed with the new layout too.", 0, cmd_keyboard },
+                                                                { "reboot", "restart the computer",
+                                                                    "reboot - saves everything to kittix storage (if there is one) and restarts.\n"
+                                                                    "reboot now - restarts even when saving fails.", 0, cmd_reboot },
+                                                                { "shutdown", "turn the computer off",
+                                                                    "shutdown - saves everything to kittix storage (if there is one) and turns the computer off.\n"
+                                                                    "shutdown now - turns it off even when saving fails.", 0, cmd_shutdown },
                                                                 { "whoami", "print the current user",
                                                                     "whoami - prints the name of the current user, and whether they're a superuser.", 0, cmd_whoami },
                                                                     { "users", "list all users",
@@ -2351,6 +2357,7 @@ static void ram_init(uint32_t magic, uint32_t info) {
             volatile uint32_t* e = (volatile uint32_t*)at;      // size, base (64), length (64), type
             uint32_t b = e[1], bhi = e[2], l = e[3], lhi = e[4], type = e[5];
             at += e[0] + 4;
+            if ((type == 3 || type == 4) && !bhi && !lhi) power_zone(b, l);   // acpi tables
             if (type != 1 || bhi) continue;                     // not plain ram, or above 4 gb
             unsigned long long top = (unsigned long long)b + ((unsigned long long)lhi << 32 | l);
             if (top > 0xFFFFF000u) top = 0xFFFFF000u;

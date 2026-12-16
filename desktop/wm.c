@@ -2182,7 +2182,7 @@ static const struct kitem k_items[] = {
     { (const char*)0, "" },
     { "next window", "" }, { "tile windows", "" }, { "help", "" },
     { (const char*)0, "" },
-    { "logout", "F10" },
+    { "logout", "F10" }, { "restart", "" }, { "shut down", "" },
 };
 #define k_items_n ((int)(sizeof(k_items) / sizeof(k_items[0])))
 // installed apps: /usr/share/applications/*.desktop (Name= and Exec=), listed after "ide"
@@ -5285,6 +5285,12 @@ static void wm_menu_action(int i) {
         case 15: wm_tile(); break;
         case 16: { int s = wm_new(win_web); if (s >= 0) web_go(&wins[s], "about:help", 1); break; }
         case 18: wm_quit = 1; break;
+        case 19: case 20: {                           // only comes back if it didn't work
+            static char said[512];
+            os_shell(i == 19 ? "reboot" : "shutdown", said, sizeof said, 0);
+            notify(i == 19 ? "could not restart" : "could not turn the pc off");
+            break;
+        }
         default: break;
     }
     inv_all();
