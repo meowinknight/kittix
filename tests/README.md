@@ -157,6 +157,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | search in files: results in two files, enter goes from one to the next (opening a tab), click on a result, wheel in the list, nothing found; a build error clicked | pass (1.1.14) |
 | completion: names from the file, the library and keywords; down + tab takes the second, esc closes the list, up then moves the cursor, nothing offered after `//`, list above the word on the last line, ctrl+z takes a completion back | pass |
 | project: ctrl+n makes one, another file added, unsaved files saved by the build, an error in another file opens it, click on a file and on the configuration, run with `args` | pass |
+| terminal in the ide (ctrl+t): starts in the file's folder, commands, a program that asks, one with a window (paint), select + copy + paste, ctrl+r runs there, `exit`, closing the ide ends what runs in it | pass |
 
 ### ide and hex viewer (1.0.7)
 

@@ -140,6 +140,8 @@ static void ide_press(struct Win* w);
 static void ide_key(struct Win* w, int k);
 static void ide_open(struct FSNode* f);
 static void ide_put(const char* s, int n);
+static int ide_term = -1;               // the terminal inside the ide: a window that is in no list (desk -1), -1 = not open
+static int ide_keys_to(int f, int k);
 static void ide_built(struct Win* w, const char* r);
 static void notify(const char* msg);    // desktop extras (snapping, alt+tab, calendar, right-click menu), further down
 static void extras_draw(void);
@@ -1442,7 +1444,10 @@ static int wm_open_file(struct FSNode* node) {
 }
 
 static void place_note(void);
+static void ide_term_gone(void);
 static void wm_close(int slot) {
+    if (wins[slot].type == win_ide && ide_term >= 0) wm_close(ide_term);
+    if (slot == ide_term) ide_term_gone(); else
     place_note();
     if (fx_open == slot) fx_open = -1;
     fx_zoom(slot, 0);                                 // while the window (and its program) still exists
@@ -1451,11 +1456,11 @@ static void wm_close(int slot) {
     else if (t >= 0) { prog_kill(t); t_term[t] = -1; if (t_app[t] >= 0) { int s = t_app[t]; t_app[t] = -1; wm_close(s); } }
     int idx = -1;
     for (int i = 0; i < wm_count; i++) if (wm_order[i] == slot) idx = i;
-    if (idx < 0) return;
-    for (int i = idx; i < wm_count - 1; i++) wm_order[i] = wm_order[i + 1];
-    wm_count--;
     wins[slot].used = 0;
     inv_all();
+    if (idx < 0) return;                              // the ide's terminal
+    for (int i = idx; i < wm_count - 1; i++) wm_order[i] = wm_order[i + 1];
+    wm_count--;
 }
 
 // brings the bottom-most visible window of this desktop to the front
@@ -5825,6 +5830,7 @@ static void wm_handle_key(int k) {
     }
     if (key_can(k)) return;                           // a shortcut nobody has: not for what is in the window
 
+    if (f >= 0) f = ide_keys_to(f, k);
     if (f < 0 || clip_key(&wins[f], k)) return;
     int t = task_of(f);
     if (t >= 0) { prog_key(t, k); return; }          // typing goes to the program
@@ -6865,7 +6871,7 @@ static void hex_key(struct Win* w, int k) {
 // error puts the cursor on its line. one window, a tab for each file; their text stays when the window closes, so nothing
 // unsaved is lost until another user opens it, or kittix stops. cc runs as a task (prog.c) whose output comes to ide_out.
 // a tab in a file, or pasted, becomes 4 spaces.
-enum { ide_top_h = 34, ide_bar = 60, ide_outh = 96, ide_foot = 22, ide_num = 48, ide_sidew = 150, ide_max = 1 << 20, ide_undo_n = 1 << 16 };
+enum { ide_top_h = 34, ide_bar = 60, ide_foot = 22, ide_num = 48, ide_sidew = 150, ide_max = 1 << 20, ide_undo_n = 1 << 16 };
 static char* ide_t; static int ide_n, ide_cap;        // the text
 static int ide_cur, ide_top, ide_left, ide_want;      // cursor, first line and column shown, the column up / down aim for
 static char ide_path[100], ide_open_path[100], ide_find[64], ide_repl[64];   // the path box, the file being edited, the find and replace boxes
@@ -6882,6 +6888,7 @@ static struct { int pos; char c, ins; uint16_t grp; } ide_un[ide_undo_n]; static
 enum { ide_tabs_max = 8 };
 static struct { char* t; void* un; int n, cap, cur, top, left, want, dirty, errline, un_n; uint16_t grp; char path[100]; } ide_doc[ide_tabs_max];
 static int ide_tab, ide_tabs = 1;
+static int ide_outh = 96;                             // the panel at the bottom: what the build said, or the terminal
 static int ide_gut = ide_num;                         // where the text starts: past the line numbers, and a project's file list
 // a project: a folder with a project.conf, which cc reads too (see programs/cc.c): lines "name = value", those after
 // [debug] only for the configuration debug. here: its files, its configurations, the program and what to run it with
@@ -7050,6 +7057,40 @@ static int ide_line_start(int l) {                    // past the last line: the
     while (l > 0 && p < ide_n) if (ide_t[p++] == '\n') l--;
     return ide_bol(p);
 }
+// the terminal in the panel at the bottom (ctrl+t). programs run there when it is open
+static int ide_term_on;                               // it is what the panel shows
+static int ide_keys_to(int f, int k) {                // the window that gets key k when f is in front
+    if (wins[f].type != win_ide || ide_focus != 6 || ide_term < 0 || k == wk_ctrl('t')) return f;
+    return task_of(ide_term) < 0 && (k == wk_ctrl_s || k == wk_ctrl('b') || k == wk_ctrl('r')) ? f : ide_term;
+}
+static void ide_panel(int term) { pj_find(); ide_term_on = term; ide_outh = term ? 200 : 96; if (!term && ide_focus == 6) ide_focus = 0; }
+static void ide_term_gone(void) { ide_term = -1; ide_panel(0); }
+static void ide_term_place(const struct Win* w) {     // where it is drawn, as if it were a window
+    struct Win* t = &wins[ide_term];
+    t->w = cl_w(w) - 16 + 2 * win_border; t->h = ide_outh - 8 + 2 * win_border + title_h;
+    t->x = cl_x(w) + 8 - win_border; t->y = cl_y(w) + cl_h(w) - ide_foot - ide_outh + 5 - win_border - title_h;
+}
+static void ide_term_open(const struct Win* w) {
+    int s = 0;
+    while (s < win_max && wins[s].used) s++;
+    if (s == win_max) { strcpy(ide_msg, "too many windows are open"); return; }
+    struct Win* t = &wins[s];
+    t->used = 1; t->type = win_term; t->desk = -1; t->minimized = t->maxed = t->prompt = t->scroll = t->page = 0;
+    t->cx = t->cy = 0;
+    strcpy(t->title, "terminal in the ide");
+    if (sel_slot == s) sel_slot = -1;
+    ide_term = s;
+    ide_panel(1);
+    ide_term_place(w);
+    win_clear(t, attr(c_gray, c_black));
+    struct FSNode* f = vfs_lookup(ide_open_path);
+    if (f && f->parent) {                             // starts where the file in front is
+        char cd[270] = "cd ", out[200];
+        fm_path(f->parent, cd + 3, 256);
+        os_shell(cd, out, sizeof out, 0);
+    }
+    term_prompt(t);
+}
 static int ide_rows(const struct Win* w) { int r = (cl_h(w) - ide_bar - ide_outh - ide_foot - 8) / 16; return r < 1 ? 1 : r; }
 static int ide_cols(const struct Win* w) { int c = (cl_w(w) - ide_gut - 8) / 8; return c < 1 ? 1 : c; }
 static void ide_see(const struct Win* w) {            // scrolls so the cursor shows
@@ -7184,6 +7225,7 @@ static void ide_build(struct Win* w, int run) {
     } else strcpy(line + 8, ide_open_path);
     int l = (int)strlen(pj_dir[0] ? pj_dir : ide_open_path);
     ide_on = 0; ide_out[0] = 0; ide_errline = 0;
+    ide_panel(0);
     if (!pj_dir[0] && (l < 3 || strcmp(ide_open_path + l - 2, ".c"))) { strcpy(ide_msg, "saved, but only .c files can be built"); return; }
     if (l > (pj_dir[0] ? 60 : 88)) { strcpy(ide_msg, "saved, but the path is too long for cc"); return; }
     for (int i = 0; i < l; i++) if ((pj_dir[0] ? pj_dir : ide_open_path)[i] == ' ') { strcpy(ide_msg, "saved, but cc can't take a path with spaces"); return; }
@@ -7204,6 +7246,13 @@ static void ide_built(struct Win* w, const char* r) {
         else { strcpy(cmd, ide_open_path); cmd[strlen(cmd) - 2] = 0; }
         int end = (int)strlen(cmd);
         if (pj_dir[0] && pj_args[0]) { pj_add(cmd, " "); pj_add(cmd, pj_args); }
+        if (ide_term >= 0 && task_of(ide_term) < 0) { // its own terminal is open, and nothing runs there
+            ide_panel(1); ide_focus = 6;
+            ide_term_place(w);
+            term_set_line(&wins[ide_term], cmd);
+            term_exec(&wins[ide_term]);
+            return;
+        }
         int s = term_launch(cmd);
         cmd[end] = 0;
         if (s < 0) { strcpy(ide_msg, "built, but there are too many windows open to run it"); return; }
@@ -7329,6 +7378,7 @@ static void ide_search(struct Win* w) {               // enter in the search box
         struct FSNode* f = vfs_lookup(ide_open_path), *dir = f ? f->parent : vfs_lookup(os.home);
         int m = 0;
         strcpy(last, ide_gfind);
+        ide_panel(0);
         ide_on = 0; ide_out[0] = 0; ide_sfiles = ide_sfound = ide_errline = 0;
         ide_grep(dir, ide_gfind);
         ide_msg[0] = 0;
@@ -7500,9 +7550,14 @@ static void draw_ide(struct Win* w) {
     int py = oy + ch - ide_foot - ide_outh, lines = 0;
     gfx_fill(ox, py, cw, ide_outh, 0x181818);
     gfx_hline(ox, py, cw, 0x333333);
+    if (ide_term >= 0) {                              // where a program draws from, even when it isn't shown
+        ide_term_place(w);
+        if (ide_term_on) { gfx_fill(ox, py + 1, cw, ide_outh - 1, col_black); draw_cells(&wins[ide_term], focused && ide_focus == 6); }
+    }
+    if (!ide_term_on) {
     gfx_clip_push(ox + 8, py, cw - 16, ide_outh);
     if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+h replace  ctrl+g search files  ctrl+o open  ctrl+w close", 0x7A7A7A, gfx_none);
-    if (!ide_out[0]) gfx_text(ox + 10, py + 28, "ctrl+n new project  ctrl+p next configuration  tab completes a name", 0x7A7A7A, gfx_none);
+    if (!ide_out[0]) gfx_text(ox + 10, py + 28, "ctrl+n new project  ctrl+p next configuration  ctrl+t terminal  tab completes a name", 0x7A7A7A, gfx_none);
     const char* op = ide_out;
     for (int i = 0; i < ide_otop && *op; ) if (*op++ == '\n') i++;
     for (const char* p = op; *p && lines < 5; lines++) {
@@ -7514,9 +7569,10 @@ static void draw_ide(struct Win* w) {
         p += k; if (*p == '\n') p++;
     }
     gfx_clip_pop();
+    }
     // status line
     int sy = oy + ch - ide_foot;
-    gfx_fill(ox, sy, cw, ide_foot, ide_focus >= 2 ? 0x3A3A3A : 0x2B2B2B);
+    gfx_fill(ox, sy, cw, ide_foot, ide_focus >= 2 && ide_focus < 6 ? 0x3A3A3A : 0x2B2B2B);
     n = 0; t[0] = 0;
     sb_str(t, &n, "line "); sb_num(t, &n, (uint32_t)cl + 1); sb_str(t, &n, ", column "); sb_num(t, &n, (uint32_t)(ide_cur - ide_bol(ide_cur)) + 1);
     gfx_text(ox + cw - 10 - gfx_text_w(t), sy + 3, t, col_bar_text, gfx_none);
@@ -7553,6 +7609,7 @@ static void ide_press(struct Win* w) {
         return;
     }
     int oy0 = cl_y(w) + cl_h(w) - ide_foot - ide_outh;
+    if (my >= oy0 && my < oy0 + ide_outh && ide_term_on) { ide_focus = 6; sel_mouse(&wins[ide_term], 1); return; }
     if (my >= oy0 && my < oy0 + ide_outh && ide_out[0]) {   // a line of the output that names a place
         int l = ide_otop + (my - oy0 - 6) / 17;
         if (l < ide_olines() && ide_jump(w, l) && ide_ohit >= 0) ide_ohit = l;
@@ -7596,6 +7653,13 @@ static void ide_key(struct Win* w, int k) {
     if (k == wk_ctrl('g')) { ide_focus = 4; return; }
     if (k == wk_ctrl('n')) { ide_focus = 5; pj_name[0] = 0; return; }
     if (k == wk_ctrl('p')) { pj_next(); return; }
+    if (k == wk_ctrl('t')) {                          // opens it, goes to it, and from it back to the text
+        if (ide_focus == 6) { ide_panel(0); return; }
+        if (ide_term < 0) ide_term_open(w); else ide_panel(1);
+        if (ide_term >= 0) ide_focus = 6;
+        ide_see(w);
+        return;
+    }
     if (k == wk_ctrl('w')) { ide_close_tab(w); return; }
     if (k == wk_ctrl_tab) { ide_go((ide_tab + 1) % ide_tabs); return; }
     if (k == wk_ctrl('o')) { ide_focus = 1; ide_path[0] = 0; return; }
@@ -7980,7 +8044,7 @@ static void wm_wheel(int dz) {
     }
     else if (w->type == win_pkgs) pk_top += dz;       // draw_pkgs keeps it in range
     else if (w->type == win_hex) { int m = ((int)hx_size(w) + 15) / 16 - hx_rows(w); w->scroll += dz * 3; if (w->scroll > m) w->scroll = m; if (w->scroll < 0) w->scroll = 0; }
-    else if (w->type == win_ide && ide_out[0] && my >= cl_y(w) + cl_h(w) - ide_foot - ide_outh) { int m = ide_olines() - 5; ide_otop += dz; if (ide_otop > m) ide_otop = m; if (ide_otop < 0) ide_otop = 0; }
+    else if (w->type == win_ide && !ide_term_on && ide_out[0] && my >= cl_y(w) + cl_h(w) - ide_foot - ide_outh) { int m = ide_olines() - 5; ide_otop += dz; if (ide_otop > m) ide_otop = m; if (ide_otop < 0) ide_otop = 0; }
     else if (w->type == win_ide) { int m = ide_line_at(ide_n); ide_top += dz * 3; if (ide_top > m) ide_top = m; if (ide_top < 0) ide_top = 0; }
     else if (w->type == win_photos && !ph_n) return;
     else if (w->type == win_photos && ph_view >= 0) { ph_view = (ph_view + (dz > 0 ? 1 : ph_n - 1)) % ph_n; ph_sel = ph_view; }
