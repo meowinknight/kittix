@@ -721,17 +721,19 @@ static int tcp_write(const void* data, uint32_t n) {
 // returns the body length, or -1 with net_err set. https needs tls, which kittix doesn't have.
 static const char* http_body;                         // set: the next http_get is a form post with this body
 
+// waits up to 10 s for more than `had` received bytes, then takes in what else is already here. 1 = there is more
+static int tcp_more(uint32_t had) {
+    for (uint32_t t0 = pit_ticks; tc.len == had && !tc.fin && !tc.rst && pit_ticks - t0 < 10 * PIT_HZ;)
+        if (!rx_one()) task_yield();
+    for (int i = 0; i < 32 && rx_one(); i++) {}
+    return tc.len != had;
+}
+
 // the raw tcp byte pipe under tls: received bytes pile up in tc.buf, tls_rpos is how far tls has read
 static uint32_t tls_rpos;
 static int tls_rd(void* ctx, unsigned char* out, size_t len) {
     (void)ctx;
-    for (int quiet = 0; tls_rpos == tc.len; quiet++) {
-        if (tc.fin || tc.rst || quiet >= 10) return -1;   // closed, or 10 s without a byte
-        volatile int never = 0;
-        uint32_t had = tc.len;
-        poll_until(&never, PIT_HZ);
-        if (tc.len != had) quiet = -1;
-    }
+    if (tls_rpos == tc.len && !tcp_more(tc.len)) return -1;   // closed, or 10 s without a byte
     uint32_t n = tc.len - tls_rpos;
     if (n > len) n = (uint32_t)len;
     memcpy(out, tc.buf + tls_rpos, n);
@@ -744,17 +746,68 @@ static int tls_wr(void* ctx, const unsigned char* data, size_t len) {
     return tcp_write(data, (uint32_t)len) ? (int)len : -1;
 }
 
+// cookies: kept in memory only, and only for pages the user opens (not images, styles or scripts), so
+// sites can keep a login or a setting but nobody follows along from other sites' pages.
+// shortcut: no paths, no dates (an expired cookie is one with max-age <= 0 or a date in 1970), and a site
+// under a shared ending like co.uk could set one for all of it; add the public suffix list if that matters.
+static struct { char dom[64], nv[600]; uint8_t sub, sec; } jar[48];
+static int jar_next, http_page;                       // http_page: the next http_get is such a page
+static int low(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int dom_fits(const char* host, const char* dom, int sub) {   // host is dom, or (sub) inside it
+    int h = (int)strlen(host), d = (int)strlen(dom);
+    if (h == d) return !strcmp(host, dom);
+    return sub && h > d && host[h - d - 1] == '.' && !strcmp(host + h - d, dom) && !(host[h - 1] >= '0' && host[h - 1] <= '9');
+}
+static void cookie_set(const char* v, const char* host, int tls) {   // v: a set-cookie header, up to its \r
+    static char nv[600]; char dom[64];
+    int n = 0, sub = 0, sec = 0, gone = 0, eq = -1;
+    for (; *v && *v != '\r' && *v != '\n' && *v != ';'; v++) {
+        if (n == (int)sizeof nv - 1) return;          // too long to keep
+        if (*v == '=' && eq < 0) eq = n;
+        nv[n++] = *v;
+    }
+    while (n && nv[n - 1] == ' ') n--;
+    nv[n] = 0;
+    if (eq < 1 || strlen(host) > 63) return;
+    strcpy(dom, host);
+    while (*v == ';') {
+        char a[12], b[80]; int k = 0, l = 0;
+        for (v++; *v == ' '; v++) {}
+        for (; *v && *v != '\r' && *v != ';' && *v != '='; v++) if (k < 11) a[k++] = (char)low(*v);
+        if (*v == '=') for (v++; *v && *v != '\r' && *v != ';'; v++) if (l < 79) b[l++] = (char)low(*v);
+        a[k] = b[l] = 0;
+        if (!strcmp(a, "secure")) sec = 1;
+        else if (!strcmp(a, "max-age")) gone |= b[0] == '0' || b[0] == '-';
+        else if (!strcmp(a, "expires")) { for (int i = 0; i + 4 <= l; i++) gone |= !memcmp(b + i, "1970", 4); }
+        else if (!strcmp(a, "domain") && b[0]) {
+            const char* d = b + (b[0] == '.'); int dots = 0;
+            for (const char* c = d; *c; c++) dots |= *c == '.';
+            if (!dots || strlen(d) > 63 || !dom_fits(host, d, 1)) return;   // not this site's to set
+            strcpy(dom, d); sub = 1;
+        }
+    }
+    if (sec && !tls) return;
+    int at = -1;
+    for (int i = 0; i < 48 && at < 0; i++) if (!strcmp(jar[i].dom, dom) && !strncmp(jar[i].nv, nv, (size_t)eq + 1)) at = i;
+    if (gone) { if (at >= 0) jar[at].dom[0] = 0; return; }
+    for (int i = 0; i < 48 && at < 0; i++) if (!jar[i].dom[0]) at = i;
+    if (at < 0) at = jar_next++ % 48;                 // full: the oldest goes
+    strcpy(jar[at].dom, dom); strcpy(jar[at].nv, nv); jar[at].sub = (uint8_t)sub; jar[at].sec = (uint8_t)sec;
+}
+
 void (*http_progress)(uint32_t got);                 // if set: told the bytes received so far, while a download runs
 int http_get(char* url, char* buf, int max, const char** err) {
     const char* body = http_body;
     http_body = 0;
+    int page = http_page;
+    http_page = 0;
     for (int hops = 0; hops < 6; hops++) {
         *err = "";
         int tls = memcmp(url, "https://", 8) == 0;
         if (!tls && memcmp(url, "http://", 7) != 0) { *err = "only http:// and https:// addresses work"; return -1; }
         char host[128]; int hn = 0;
         const char* u = url + 7 + tls;
-        while (*u && *u != '/' && *u != ':' && hn < 127) host[hn++] = *u++;
+        while (*u && *u != '/' && *u != ':' && hn < 127) host[hn++] = (char)low(*u++);
         host[hn] = 0;
         uint32_t port = tls ? 443 : 80;
         if (*u == ':') { port = 0; u++; while (*u >= '0' && *u <= '9') port = port * 10 + (uint32_t)(*u++ - '0'); }
@@ -763,17 +816,30 @@ int http_get(char* url, char* buf, int max, const char** err) {
 
         uint32_t ip;
         if (!net_up(0) || (!parse_ip(host, &ip) && !(ip = resolve(host))) || !tcp_connect(ip, (uint16_t)port)) { *err = net_err; return -1; }
-        // shortcut: the request goes out as one tcp segment, so a post body is capped at about 1 kb
-        static char req[1400];
+        static char req[16384], cook[8192], safe[3 * net_url_max];
+        int cl = 0, sn = 0;
+        if (*path != '/') safe[sn++] = '/';           // "http://host?a=b"
+        for (const char* c = path; *c && *c != '#' && sn < (int)sizeof safe - 4; c++)
+            if ((uint8_t)*c > 32 && (uint8_t)*c < 127) safe[sn++] = *c;
+            else { safe[sn++] = '%'; safe[sn++] = "0123456789ABCDEF"[(uint8_t)*c >> 4]; safe[sn++] = "0123456789ABCDEF"[*c & 15]; }
+        safe[sn] = 0;
+        for (int i = 0; page && i < 48; i++) {
+            int l = (int)strlen(jar[i].nv);
+            if (!jar[i].dom[0] || (jar[i].sec && !tls) || !dom_fits(host, jar[i].dom, jar[i].sub) || cl + l + 12 > (int)sizeof cook) continue;
+            strcpy(cook + cl, cl ? "; " : "Cookie: "); cl += (int)strlen(cook + cl);
+            strcpy(cook + cl, jar[i].nv); cl += l;
+        }
+        if (cl) { cook[cl++] = '\r'; cook[cl++] = '\n'; }
+        cook[cl] = 0;
         char clen[12]; int blen = body ? (int)strlen(body) : 0, cn = 0;
         { char t[12]; int tn = 0, v = blen; do { t[tn++] = (char)('0' + v % 10); v /= 10; } while (v); while (tn) clen[cn++] = t[--tn]; clen[cn] = 0; }
         int n = 0;
-        const char* parts[] = { body ? "POST " : "GET ", path, " HTTP/1.0\r\nHost: ", host,
-                                "\r\nUser-Agent: Kittix/1.0\r\nAccept: text/html, text/plain\r\nConnection: close\r\n",
+        const char* parts[] = { body ? "POST " : "GET ", safe, " HTTP/1.0\r\nHost: ", host,
+                                "\r\nUser-Agent: Kittix/1.0\r\nAccept: text/html, text/plain, image/jpeg, image/png, */*;q=0.5\r\nAccept-Language: en\r\nConnection: close\r\n", cook,
                                 body ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "", body ? clen : "",
                                 body ? "\r\n" : "", "\r\n", body ? body : "" };
-        for (int i = 0; i < 10; i++) for (const char* c = parts[i]; *c && n < (int)sizeof req - 1; c++) req[n++] = *c;
-        if (body && n >= (int)sizeof req - 1) { *err = "form too big to send"; tcp_seg(4, 0, 0); tc.open = 0; return -1; }
+        for (int i = 0; i < 11; i++) for (const char* c = parts[i]; *c && n < (int)sizeof req - 1; c++) req[n++] = *c;
+        if (n >= (int)sizeof req - 1) { *err = "form too big to send"; tcp_seg(4, 0, 0); tc.open = 0; return -1; }
         int len;
         if (tls) {                                    // https: encrypted bytes land in the top half of buf,
             int half = max / 2;                       // the decrypted answer in the bottom half
@@ -791,15 +857,9 @@ int http_get(char* url, char* buf, int max, const char** err) {
             if (!tls_ended_ok() || (!len && tls_error())) { *err = tls_error(); return -1; }
         } else {
             tc.buf = (uint8_t*)buf; tc.max = (uint32_t)max - 1; tc.len = 0;
-            if (!tcp_write(req, (uint32_t)n)) { tc.open = 0; *err = net_err; return -1; }
-            uint32_t last = 0, quiet = 0;
-            while (!tc.fin && !tc.rst && quiet < 10) {     // until the server closes, or 10 s without data
-                volatile int never = 0;
-                poll_until(&never, PIT_HZ);
-                quiet = tc.len == last ? quiet + 1 : 0;
-                if (http_progress) http_progress(tc.len);
-                last = tc.len;
-            }
+            for (int o = 0; o < n; o += 1200)
+                if (!tcp_write(req + o, (uint32_t)(n - o > 1200 ? 1200 : n - o))) { tc.open = 0; *err = net_err; return -1; }
+            while (!tc.fin && !tc.rst && tcp_more(tc.len)) if (http_progress) http_progress(tc.len);   // until the server closes
             tcp_seg(tc.fin ? 17 : 4, 0, 0);           // fin + ack, or reset if the server never finished
             tc.open = 0;
             len = (int)tc.len;
@@ -811,7 +871,7 @@ int http_get(char* url, char* buf, int max, const char** err) {
         if (len < 12 || hend < 0 || memcmp(buf, "HTTP/", 5) != 0) { *err = len ? "not an http answer" : "empty answer"; return -1; }
         for (int i = 9; i < 12; i++) status = status * 10 + (buf[i] - '0');
         // headers: location (redirect), transfer-encoding: chunked
-        char loc[256]; loc[0] = 0; int chunked = 0;
+        static char loc[net_url_max]; loc[0] = 0; int chunked = 0;
         for (int i = 0; i < hend; i++) {
             if (i && buf[i - 1] != '\n') continue;
             char name[24]; int k = 0;
@@ -819,14 +879,24 @@ int http_get(char* url, char* buf, int max, const char** err) {
             name[k] = 0;
             if (buf[i + k] != ':') continue;
             int v = i + k + 1; while (buf[v] == ' ') v++;
-            if (!strcmp(name, "location")) { int j = 0; while (j < 255 && buf[v + j] && buf[v + j] != '\r') { loc[j] = buf[v + j]; j++; } loc[j] = 0; }
+            if (!strcmp(name, "location")) { int j = 0; while (j < net_url_max - 1 && buf[v + j] && buf[v + j] != '\r') { loc[j] = buf[v + j]; j++; } loc[j] = 0; }
+            if (page && !strcmp(name, "set-cookie")) cookie_set(buf + v, host, tls);
             if (!strcmp(name, "transfer-encoding") && (buf[v] == 'c' || buf[v] == 'C')) chunked = 1;
         }
         if (status >= 300 && status < 400 && loc[0]) {
-            static char next[256];
-            if (memcmp(loc, "https://", 8) == 0 || memcmp(loc, "http://", 7) == 0) strcpy(next, loc);
-            else if (loc[0] == '/') { int j = 7 + tls; while (url[j] && url[j] != '/') j++; memcpy(next, url, (uint32_t)j); next[j] = 0; int m = j; for (int i = 0; loc[i] && m < 255; i++) next[m++] = loc[i]; next[m] = 0; }
-            else { *err = "odd redirect"; return -1; }
+            static char next[net_url_max];
+            int m = 0, to = 7 + tls;                  // how much of the old address stays
+            if (!memcmp(loc, "https://", 8) || !memcmp(loc, "http://", 7)) to = 0;
+            else if (loc[0] == '/' && loc[1] == '/') to -= 2;
+            else {
+                while (url[to] && url[to] != '/' && url[to] != '?') to++;
+                if (loc[0] == '?') while (url[to] && url[to] != '?') to++;
+                else if (loc[0] != '/') for (int i = to; url[i] && url[i] != '?'; i++) if (url[i] == '/') to = i + 1;
+            }
+            while (m < to) { next[m] = url[m]; m++; }
+            if (to > 8 && loc[0] != '/' && loc[0] != '?' && next[m - 1] != '/' && m < net_url_max - 1) next[m++] = '/';
+            for (int i = 0; loc[i] && m < net_url_max - 1; i++) next[m++] = loc[i];
+            next[m] = 0;
             strcpy(url, next);
             body = 0;                                     // after a post, a redirect is fetched with get
             continue;
@@ -863,12 +933,23 @@ static void fetch_task(void) {
     ctx_switch(&task_esp, main_esp);                  // finished: never resumed again
 }
 
-// starts fetching url (256 bytes, updated by redirects) into buf. 0 = a fetch is already running
+// starts fetching url (net_url_max bytes, updated by redirects) into buf. 0 = a fetch is already running
 // the same, but posts a form: body is "name=value&..." (must stay valid until the fetch ends)
 int net_fetch_post(char* url, const char* body, char* buf, int max) {
     if (task_live) return 0;
     http_body = body;
+    return net_fetch_start_page(url, buf, max);
+}
+int net_fetch_start_page(char* url, char* buf, int max) {
+    if (task_live) return 0;
+    http_page = 1;
     return net_fetch_start(url, buf, max);
+}
+// the task is simply never resumed: what it was working on is set up anew by the next fetch
+void net_fetch_stop(void) {
+    if (!task_live) return;
+    if (tc.open == 2) tcp_seg(4, 0, 0);
+    task_live = tc.open = 0; http_body = 0; http_page = 0;
 }
 
 int net_fetch_start(char* url, char* buf, int max) {

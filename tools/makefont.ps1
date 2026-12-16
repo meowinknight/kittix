@@ -53,10 +53,20 @@ function Make($name, $file, $px, $cellH, $base, $chars, $bold = $false) {
 }
 
 $ascii = -join (32..126 | ForEach-Object { [char]$_ })
-Make "ui"   "Lato-Regular.ttf"  14 18 13 $ascii       # panels, menus, labels: 16 px lines like the old font
-Make "bold" "Lato-Bold.ttf"     14 18 13 $ascii $true # window titles
+# 32..255 of windows-1252 (western accents, curly quotes, dashes, euro): what the browser's text uses
+$west = [System.Text.Encoding]::GetEncoding(1252).GetString([byte[]](32..255))
+$west = -join ($west.ToCharArray() | ForEach-Object { if (([int]$_ -ge 127 -and [int]$_ -le 160) -or [int]$_ -eq 173) { " " } else { $_ } })
+Make "ui"   "Lato-Regular.ttf"  14 18 13 $west        # panels, menus, labels: 16 px lines like the old font
+Make "bold" "Lato-Bold.ttf"     14 18 13 $west $true # window titles
 Make "mono" "CascadiaMono.ttf"  13 16 12 $ascii       # terminals and other 8 px grids
-Make "med"  "Lato-Regular.ttf"  22 28 21 $ascii       # the login screen
+Make "med"  "Lato-Regular.ttf"  22 28 21 $west        # the login screen, big text on web pages
 Make "big"  "Lato-Regular.ttf"  96 112 92 "0123456789:"   # the login clock
+Make "w13"  "Lato-Regular.ttf"  13 17 13 $west        # web pages: small, normal, bold, headings, code
+Make "w16"  "Lato-Regular.ttf"  16 20 15 $west
+Make "w16b" "Lato-Bold.ttf"     16 20 15 $west $true
+Make "w19b" "Lato-Bold.ttf"     19 24 18 $west $true
+Make "w24b" "Lato-Bold.ttf"     24 30 23 $west $true
+Make "w30b" "Lato-Bold.ttf"     30 37 29 $west $true
+Make "wmono" "CascadiaMono.ttf" 14 18 14 $west
 [System.IO.File]::WriteAllText((Join-Path $root "src\font_data.h"), $sb.ToString())
 "wrote src\font_data.h"

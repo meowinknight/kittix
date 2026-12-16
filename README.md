@@ -176,19 +176,20 @@ straight to the site.
 pages run their **javascript** with kittix's own interpreter (`src/js.c`, `src/js_lib.c`, written from scratch,
 no outside code): scripts can read and change the page (getElementById, querySelector, innerHTML, classList,
 style, createElement, ...), handle clicks, keys and form submits, and use timers and localStorage. numbers are
-fixed point (about 6 digits after the point), there is no layout (sizes read as 0), no canvas, and scripts
+fixed point (about 6 digits after the point), scripts see all sizes as 0, there is no canvas, and scripts
 can't fetch from the network. `about:console` shows what scripts logged and their errors. needs 192 mb of ram.
 pages load in the background (the desktop keeps running) and may use all free ram. jpeg images are
 shown, and png; other formats (gif, webp, svg) show their alt text.
-basic styling: big headings, bold, italic, centering, text colours and hiding (`display: none`,
-`visibility: hidden`), from tags, style="" attributes, `<style>` blocks and linked `.css` files (up to 8, when
-there is memory for scripts). selectors can use tags, `.class`, `#id`, mixes of those (`p.note`), inside (`div p`)
-and directly inside (`ul > li`); the most specific rule wins. `@media` counts for a screen about 900 px wide.
-rules with `+`, `~`, `[attr]` or pseudo-classes are skipped.
+pages are laid out with real fonts, sizes and colours: margins, borders, backgrounds, tables, floats, flex rows,
+grids (with named areas), and boxes that scroll by themselves (mouse wheel over them). styles come from tags, style="" attributes, `<style>` blocks
+and up to 24 linked `.css` files. selectors can use tags, `.class`, `#id`, `[attr]`, `:not()`, `:first-child`, inside (`div p`)
+and directly inside (`ul > li`), and `var()` works; rules with `+`, `~` or other pseudo-classes are skipped.
+`@media` sees the width of the window when the page was loaded. western european letters show; other scripts show as `?`.
+cookies are kept until kittix restarts and only go back to the site that set them.
 the buttons left of the address are back, forward, reload, the start page (it lists your bookmarks) and
 bookmark (kept in `~/bookmarks.txt`). ctrl+f finds words in the page (enter = next), ctrl+l goes to the
 address, ctrl+r reloads, ctrl+d bookmarks. forms work: click a field (or press tab) and type, enter or a button sends it; checkboxes,
-radio buttons and dropdowns (click to step through the choices). plain http:// sends form data unencrypted;
+radio buttons and dropdowns. plain http:// sends form data unencrypted;
 https:// encrypts it.
 
 ### ide
@@ -368,9 +369,9 @@ kittix storage, and the packages saved in it, carry over.
 ### known limitations
 
 - 32-bit, one cpu core, no sound, no usb storage, no wi-fi, no unicode font (other scripts show as `?`)
-- the browser is small: a subset of css (colours, bold, italic, centring, hiding; no layout
-  or fonts), no `fetch`, a subset of javascript. sites that need full javascript (google
-  search, for one) don't work
+- the browser reads most sites made of pages (wikipedia, github, news), but has no `fetch`, a subset of
+  javascript, and no `position: absolute`, gif, webp, svg or video. sites that are built by their own
+  javascript (google search, for one) don't work, and some sites turn it away with a bot check
 - the desktop waits while pkg downloads (the packages window shows how much has arrived)
 - packages are 32-bit kittix programs and data only; the system itself is updated by a new iso
 - kittix storage keeps the whole file tree in ram, so it is limited by memory (a quarter of free ram,

@@ -101,6 +101,10 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | stylesheets (`tests/web/css.html`: tag, class, id, comma lists, comments, later rule wins, inline wins, skipped combinators and @media) | 12 of 12 lines as described (1.0.2) |
 | linked stylesheets (`tests/web/linked.html`: descendant and child rules, specificity, `!important`, `rgb()`, `@media` widths, turning a style off, a missing file) | every line as described (1.0.7) |
 | browser: back, forward, start page, bookmark added and listed after a reboot, find (next, not found), a wikipedia article with its stylesheets | pass (1.0.7; bug found: the address of a `<script src>` was read after its memory was reused; fixed) |
+| layout (`tests/web/layout.html`: flex, floats, grids with areas and spans, lists, tables, form controls, a box that scrolls by itself, hidden parts; no line may say FAIL) | as described (1.0.8) |
+| real sites: wikipedia (Cat, 58 images), github (this repository), bbc news, hacker news, lite.cnn.com, python.org with its search form, duckduckgo | readable and usable (1.0.8). old.reddit.com asks for a login, wiki.osdev.org has a bot check |
+| browser: scroll bar drag, wheel, dropdown, `#part` links, back to the old place, maximize, a submit button whose click handler changes the page | pass (1.0.8) |
+| after the network change in 1.0.8: `sudo update` to the 9.9.9 test kernel on a throwaway image (checked byte for byte), a 3 mb package | pass (1.0.8) |
 | plain http page with javascript (`tests/web/js.html`) | 14 passed, 0 failed (bug found: `parentElement` of a list item added after others was wrong; fixed) |
 | no network card / link down | clear message in the browser, ping and pkg |
 | remote desktop (`remote`, `curl http://127.0.0.1:8080`) | page served; wrong pin 403; right pin a 1024x768 frame |

@@ -103,7 +103,7 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.0.7"
+#define KITTIX_VERSION "1.0.8"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command
@@ -159,11 +159,14 @@ void usb_init(void);                // xhci: usb keyboards + mice, needs the tim
 void usb_poll(void);
 int  usb_has_mouse(void);
 extern uint32_t ram_free_base, ram_free_size;   // biggest free ram block (kernel.c, from the boot memory map)
+enum { net_url_max = 1024 };                             // every url buffer here: a redirect writes the new address into it
 int  http_get(char* url, char* buf, int max, const char** err);
 extern void (*http_progress)(uint32_t got);   // net.c: called with the bytes so far while http_get downloads
 int  net_fetch_post(char* url, const char* body, char* buf, int max);   // a form post, else like net_fetch_start
 int  net_fetch_start(char* url, char* buf, int max);       // http_get in the background; 0 = one is running
-int  net_fetch_poll(int* len, const char** err, uint32_t* got);   // call every loop: 1 = still loading   // net.c: body length or -1; url follows redirects (256 bytes)
+void net_fetch_stop(void);                               // drops the running one
+int  net_fetch_start_page(char* url, char* buf, int max);   // a page the user opened: the only one that sends and keeps cookies
+int  net_fetch_poll(int* len, const char** err, uint32_t* got);   // call every loop: 1 = still loading   // net.c: body length or -1; url follows redirects
 void kbd_reset_state(void);        // forget the shell keyboard driver's last scancode
 
 #define HISTORY_SIZE 32

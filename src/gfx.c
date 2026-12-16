@@ -226,6 +226,13 @@ static const char* const arrow_art[] = {
     "      XX        ",
 };
 
+static const char* const hand_art[] = {
+    "     XX         ", "    X..X        ", "    X..X        ", "    X..X        ", "    X..XXX      ",
+    "    X..X..XXX   ", "    X..X..X..XX ", " XX X..X..X..X.X", "X..XX..........X", "X...X..........X",
+    " X.............X", "  X............X", "  X...........X ", "   X..........X ", "    X........X  ",
+    "    X........X  ", "    XXXXXXXXXX  ",
+};
+
 // draws a 1px white shape into spr[s], then wraps it in a black outline
 static void sprite_outline(int s) {
     static uint8_t tmp[spr_h][spr_w];
@@ -267,7 +274,9 @@ static void sprites_build(void) {
         spr[cur_nesw][2][13 - i] = 1; spr[cur_nesw][2 + i][13] = 1;
         spr[cur_nesw][13][2 + i] = 1; spr[cur_nesw][13 - i][2] = 1;
     }
-    for (int s = cur_ew; s < cur_shapes; s++) { sprite_outline(s); spr_hx[s] = 8; spr_hy[s] = 8; }
+    for (int y = 0; y < 17; y++) for (int x = 0; x < spr_w; x++) spr[cur_hand][y][x] = hand_art[y][x] == 'X' ? 2 : hand_art[y][x] == '.';
+    spr_hx[cur_hand] = 5; spr_hy[cur_hand] = 0;
+    for (int s = cur_ew; s < cur_hand; s++) { sprite_outline(s); spr_hx[s] = 8; spr_hy[s] = 8; }
 }
 
 static int cur_x = 0, cur_y = 0, cur_shape = 0, cur_visible = 0;
@@ -760,7 +769,7 @@ static void draw_glyph(int x, int y, unsigned char ch, uint32_t fg, uint32_t bg,
 struct gglyph { short adv; signed char lb; unsigned char w; unsigned off; };
 struct gfont { int h, base, first, n; const struct gglyph* g; const unsigned char* px; };
 #include "font_data.h"
-static const struct gfont* const fonts[] = { &F_ui, &F_bold, &F_mono, &F_med, &F_big };
+static const struct gfont* const fonts[] = { &F_ui, &F_bold, &F_mono, &F_med, &F_big, &F_w13, &F_w16, &F_w16b, &F_w19b, &F_w24b, &F_w30b, &F_wmono };
 
 static const struct gglyph* glyph_of(const struct gfont* f, unsigned char ch) {
     int i = ch - f->first;
@@ -803,6 +812,22 @@ int gfx_text_font_w(int font, const char* s) {
     return (w + 32) >> 6;
 }
 int gfx_font_h(int font) { return fonts[font]->h; }
+int gfx_font_base(int font) { return fonts[font]->base; }
+int gfx_adv(int font, uint8_t c) { return glyph_of(fonts[font], c)->adv; }
+void gfx_char(int font, int pen, int y, uint8_t c, uint32_t fg, int ital) {
+    const struct gfont* f = fonts[font];
+    const struct gglyph* g = glyph_of(f, c);
+    int x = (pen + 32) >> 6;
+    if (!ital) { sglyph(f, g, x, y, fg); return; }
+    for (int r = 0; r < f->h; ) {                     // in strips: a pixel further right every 5 rows up from the baseline
+        int up = f->base - r, d = up > 0 ? (up + 4) / 5 : 0, e = r;
+        while (e < f->h && (f->base - e > 0 ? (f->base - e + 4) / 5 : 0) == d) e++;
+        gfx_clip_push(0, y + r, gfx_w, e - r);
+        sglyph(f, g, x + d - 1, y, fg);
+        gfx_clip_pop();
+        r = e;
+    }
+}
 
 void gfx_glyph(int x, int y, char ch, uint32_t fg, uint32_t bg) {
     if (bg != gfx_none) gfx_fill(x, y, 8, 16, bg);

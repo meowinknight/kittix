@@ -23,6 +23,8 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 | uefi console | `gfx_use_boot_fb()` reads the framebuffer from the multiboot info; kernel.c then points `vga_buffer` at a ram copy and `update_cursor()` calls `gfx_con_draw()`, which repaints changed cells scaled into the framebuffer. `gfx_open()` uses that framebuffer as-is when it exists |
 | `src/rm_int10.asm` | **new.** real-mode trampoline: drops to real mode to call bios int 10h (vesa) and comes back; `build.py` embeds it as `rm_int10_blob.h`, gfx.c copies it to 0x7000. used when there's no bochs vbe (real hardware) |
 | `src/wm.c` | **new.** the window manager: windows, desktop, panel, menu, mouse handling, main loop |
+| `src/web_style.h` | the browser's css: rules, selectors, and the style of one element (`web_style()`). part of wm.c |
+| `src/web_layout.h` | the browser's layout: the tree of boxes, where they and their lines go (`web_lay()`), drawing, what is under the mouse. part of wm.c |
 | `tools/gen_font.py` | turns a linux console `.psf` font into `font8x16.c` (only needed to change the font) |
 | `build.py` | now compiles every `src/*.c` and links them with `boot.s` |
 

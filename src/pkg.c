@@ -585,7 +585,7 @@ static void repo_url(char* out) {                     // from /etc/pkg.conf (mad
 // downloads url. 0 = failed (said why); else the bytes (kfree them), *len set. expect: the size the
 // index promises (0: unknown, up to 4 mb)
 static char* fetch(const char* url, uint32_t expect, int* len) {
-    char u[256];
+    char u[net_url_max];
     int n = (int)strlen(url);
     if (n > 255) { say("pkg: address too long", 0, 0); return 0; }
     memcpy(u, url, (uint32_t)n + 1);

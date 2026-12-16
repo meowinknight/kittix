@@ -17,7 +17,7 @@ extern int gfx_w, gfx_h;
 #define gfx_none 0xFF000000u      // "no colour": used as a transparent text background
 
 // cursor shapes for gfx_cursor()
-enum { cur_arrow = 0, cur_ew, cur_ns, cur_nwse, cur_nesw, cur_shapes };
+enum { cur_arrow = 0, cur_ew, cur_ns, cur_nwse, cur_nesw, cur_hand, cur_shapes };
 
 int  gfx_open(int w, int h);      // find the display, switch it to w x h graphics. 1 = ok
 int  gfx_set_mode(int w, int h);  // change resolution while open (back buffer is cleared). 1 = ok
@@ -58,12 +58,16 @@ void gfx_bevel(int x, int y, int w, int h, uint32_t hi, uint32_t lo);  // 1px ra
 
 // text is smooth (anti-aliased, from tools/makefont.ps1). gfx_text: the proportional ui font (lato) on a
 // 16 px line; gfx_glyph / gfx_text_mono: cascadia mono in 8x16 cells (terminals, the web page grid)
-enum { font_ui = 0, font_bold, font_mono, font_med, font_big };
+enum { font_ui = 0, font_bold, font_mono, font_med, font_big,
+       font_w13, font_w16, font_w16b, font_w19b, font_w24b, font_w30b, font_wmono };   // the browser's (bold: b)
 int  gfx_text(int x, int y, const char* s, uint32_t fg, uint32_t bg);  // returns pixel width
 int  gfx_text_w(const char* s);
 int  gfx_text_font(int font, int x, int y, const char* s, uint32_t fg);  // y: top of the font's cell
 int  gfx_text_font_w(int font, const char* s);
 int  gfx_font_h(int font);                                              // cell height in pixels
+int  gfx_font_base(int font);                                           // the baseline, from the cell's top
+int  gfx_adv(int font, uint8_t c);                                      // one character's width in 1/64 px
+void gfx_char(int font, int pen, int y, uint8_t c, uint32_t fg, int ital);   // at pen (1/64 px); ital: slanted
 int  gfx_text_mono(int x, int y, const char* s, uint32_t fg, uint32_t bg);   // 8 px per character
 int  gfx_text_scaled(int x, int y, const char* s, uint32_t fg, int scale);   // the old bitmap font, scaled
 void gfx_glyph(int x, int y, char ch, uint32_t fg, uint32_t bg);

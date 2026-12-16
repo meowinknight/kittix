@@ -1,0 +1,36 @@
+<!doctype html><html><head><meta charset="utf-8"><title>layout test</title><style>
+:root { --accent: #2b6cb0; --gap: 16px }
+body { margin: 0; background: #f4f5f7; font-family: sans-serif }
+.top { background: var(--accent); color: white; display: flex; align-items: center; padding: 10px 20px; gap: var(--gap) }
+.top a { color: white; text-decoration: none } .top .right { margin-left: auto }
+.page { max-width: 760px; margin: 0 auto; padding: 20px; background: #fff }
+.cards { display: flex; gap: 12px } .card { flex: 1; border: 1px solid #ccc; padding: 10px; background: #eef4fb }
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px } .grid div { background: #ddd; padding: 6px; text-align: center }
+.side { float: right; width: 200px; background: #fff3cd; padding: 8px; margin: 0 0 8px 12px }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden } .badge { background: #c53030; color: #fff; padding: 0 6px }
+[data-state=closed], .menu:not(.open) { display: none } p:not(:hover).last { color: #2f855a }
+.areas { display: grid; grid-template: auto auto / 140px 1fr; grid-template-areas: 'side main' 'foot foot'; gap: 6px }
+.areas .m { grid-area: main; background: #e6fffa } .areas .s { grid-area: side; background: #fefcbf } .areas .f { grid-area: foot; background: #e9d8fd }
+.twelve { display: grid; grid-template-columns: repeat(12, 1fr); gap: 6px } .twelve div { background: #ddd }
+td, th { border: 1px solid #bbb } @media (max-width: 600px) { .wide { display: none } }
+</style></head><body>
+<div class="top"><b>Brand</b><a href="#one">one</a><a href="#end">the end</a><span class="right">right side</span></div>
+<div class="page"><h1 id="one">Heading one: Iași, café, “quotes” – €5</h1><span class="sr">FAIL: screen reader text</span>
+<div class="side"><b>Floating box</b><br>Text flows around me on the left, then under me.</div>
+<p>Normal paragraph with <b>bold</b>, <i>italic</i>, <code>code</code>, a <a href="css.html">link</a> and a <span class="badge">badge</span>. It is long enough to wrap around the yellow box on the right side and to continue below it once the box has ended, which shows that floats work the way they should.</p>
+<p class="wide">Shown in a wide window only.</p>
+<h2>Cards</h2><div class="cards"><div class="card">First card</div><div class="card">Second card, with more text in it so it is taller than the others are</div><div class="card">Third</div></div>
+<h3>Grid</h3><div class="grid"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div></div>
+<h3>Areas and spans</h3><div class="areas"><div class="m">main: to the right of the side, though it comes first</div><div class="s">side<br>two lines</div><div class="f">foot: below both</div></div>
+<br><div class="twelve"><div style="grid-column:span 8">span 8</div><div style="grid-column:span 4">span 4</div><div style="display:contents"><div style="grid-column:4 / 10">4 to 10</div></div></div>
+<div data-state="closed">FAIL: attribute rule</div><div class="menu">FAIL: :not rule</div><p class="last">This line is green.</p>
+<h3>Scrolls by itself</h3><div style="max-height:90px;overflow:auto;border:1px solid #888;padding:4px">line 1<br>line 2<br>line 3<br>line 4<br>line 5<br>line 6<br>line 7<br>line 8<br>line 9<br>line 10<br>line 11<br>line 12</div><div style="max-height:0;overflow:hidden">FAIL: folded up</div>
+<h3>Lists</h3><ul><li>bullet<ul><li>nested</ul><li>second</ul><ol><li>one<li>two</ol>
+<h3>Table</h3><table width="100%"><tr><th>Name<th>What it is<th>Price<tr><td>Lamp<td>A lamp that gives light to a desk or to a whole room<td align=right>12<tr><td colspan=2>Total<td align=right>12</table>
+<pre>
+int main(void) {
+    return 0;
+}</pre>
+<form action="/echo"><p>Name <input name="n" placeholder="your name"> <select name="s"><option value="r">red<option value="g" selected>green<option value="b">blue</select> <label><input type="checkbox" checked name="c"> ok</label> <input type="radio" name="x" checked> a <input type="radio" name="x"> b <button>Send</button></p></form>
+<blockquote>A quote, indented on both sides.</blockquote><hr><center>centred</center>
+<p id="end">The end. <a href="#top">back to the top</a></p></div></body></html>

@@ -1169,7 +1169,7 @@ static int wm_new(int type) {
     }
     else if (type == win_info)  { w->w = big ? 700 : 560; w->h = big ? 460 : 372; strcpy(w->title, "kittix control center"); }
     else if (type == win_files) { w->w = big ? 820 : 660; w->h = big ? 540 : 440; strcpy(w->title, "file manager"); }
-    else if (type == win_web)   { w->w = big ? 960 : 720; w->h = big ? 680 : 540; strcpy(w->title, "web browser"); }
+    else if (type == win_web)   { w->w = big ? 1180 : gfx_w >= 1000 ? 940 : 720; w->h = big ? 800 : gfx_w >= 1000 ? 640 : 540; strcpy(w->title, "web browser"); }
     else if (type == win_snake) { w->w = 16 * sn_w + 2 * win_border + 16; w->h = 16 * sn_h + 22 + 2 * win_border + title_h + 16; strcpy(w->title, "snake"); }
     else if (type == win_photos) { w->w = big ? 1000 : 760; w->h = big ? 700 : 520; strcpy(w->title, "photos"); }
     else if (type == win_calc)   { w->w = 300; w->h = 430; strcpy(w->title, "calculator"); }
@@ -2154,6 +2154,7 @@ static int shape_for_edges(int e) {
     return cur_ns;
 }
 
+static int web_hover = -1;                            // the link under the mouse
 static int cursor_shape(void) {
     if (drag == 2) return shape_for_edges(drag_edges);
     if (drag == 1 || wm_menu || my < desk_y || my >= panel_y) return cur_arrow;
@@ -2161,59 +2162,46 @@ static int cursor_shape(void) {
     if (slot >= 0) {
         int e;
         if (win_hit(&wins[slot], mx, my, &e) == hit_resize) return shape_for_edges(e);
+        if (wins[slot].type == win_web && web_hover >= 0) return cur_hand;
     }
     return cur_arrow;
 }
 
 // ---------------------------------------------------------------- web browser
-// one browser, so its state is global: an address bar, the page as wrapped text with clickable
-// links, and a status line. pages come from http_get() (net.c); the html is boiled down to text here.
+// one browser, so its state is global: an address bar, the page, and a status line. web_style.h has the
+// css, web_layout.h puts everything in its place and draws it. pages come from http_get() (net.c); web_html() here reads the html.
 // pages load in the background (net_fetch_* in net.c) and every buffer is carved out of the free ram
 // the bootloader reported, so page size is limited only by memory.
 // https goes through tls (src/tls.c, bearssl). searches use duckduckgo's html version, which needs no javascript.
 // pages run their javascript (src/js.c): see "javascript" after the browser.
-enum { web_bar_h = 30, web_status_h = 20, web_sb_w = 14 };
+enum { web_bar_h = 30, web_status_h = 20, web_sb_w = 14, web_url_max = net_url_max };
 #define col_link 0x1A4FB0
 struct web_link { int a, b, h; };                     // text range [a, b) and the href's offset in web_hrefs
 static char* web_page;   static int web_page_cap;     // raw http body
-static char* web_text;   static int web_text_max;     // the page as text, '\n' between lines
-static int* web_lines;   static int web_lines_cap;    // where each wrapped line starts (rebuilt on resize)
+static char* web_text;   static int web_text_max;     // the page as text (windows-1252), '\n' between blocks
 static struct web_link* web_links; static int web_links_max;
 static char* web_hrefs;  static int web_hrefs_cap;
 static int web_tlen, web_nlinks, web_hlen;
-static int web_nlines, web_lines_cols = -1;           // -1: rebuild the line index
 static int web_loading = 0;                           // fetching in the background: 1 a page, 2 an image, 3 a script, 4 a stylesheet
-// images: a '\1' line in web_text, loaded one by one after the page, decoded into web_pool
+// images: a '\1' in web_text, loaded one by one after the page, decoded into web_pool
 // shortcut: jpeg and png only; gif, webp and svg show their alt text
 enum { web_imgs_max = 512 };
-static struct { int at, src, alt, w, h, state; uint32_t* px; } web_imgs[web_imgs_max];   // state: 0 to load, 1 shown, 2 failed
+static struct { int at, src, alt, w, h, aw, ah, mw, state; uint32_t* px; } web_imgs[web_imgs_max];   // state: 0 to load, 1 shown, 2 failed. w, h: its own size; aw, ah, mw: what the page asks for (web_style.h's lengths)
 static int web_nimgs, web_img_next;
 static uint8_t* web_pool; static uint32_t web_pool_cap, web_pool_used;
-static char web_img_url[256], web_pending[256];       // web_pending: a page asked for while an image loads
-static char web_fetch_url[256];
+static char web_img_url[web_url_max], web_fetch_url[web_url_max];
 static uint32_t web_last_got, web_last_shown;
 static char web_title[32];
-static char web_cur[256];                             // address of the page shown
-static char web_addr[256];                            // the address bar
+static char web_cur[web_url_max];                            // address of the page shown
+static char web_addr[web_url_max];                          // the address bar
 static int web_alen, web_sel;                         // web_sel: the bar is selected, typing replaces it
 static char web_status[96];
-static int web_scroll;                                // first text line shown
-static char web_hist[16][256], web_fwd[16][256];      // pages behind and ahead of this one
+static int web_scroll;                                // pixels above the window
+static char web_frag[64];                             // the #part of the address: scrolled to as the page fills in
+static int web_want;                                  // or, after back and forward: where the page was scrolled to
+static struct web_past { char url[web_url_max]; int y; } web_hist[16], web_fwd[16];   // pages behind and ahead of this one
 static int web_hn, web_fn;
 static int web_finding, web_find_at, web_find_len; static char web_find[64];   // ctrl+f: the words, and the match shown
-static int web_row_off[160], web_row_len[160], web_row_x[160], web_row_cw[160], web_rows;   // what draw_web put on each row (for clicks)
-
-// styling: one byte of flags per text character, plus colour spans. comes from tags (h1-h6, b, i,
-// center, font color, align=) and inline style="" (color, text-align, font-weight, font-style).
-// <style> blocks add rules (web_css_load); they go through the same property code as style="".
-enum { s_bold = 1, s_big = 2, s_center = 4, s_ital = 8 };
-static uint8_t* web_sty;                              // web_text_max bytes, parallel to web_text
-static struct web_link* web_colr; static int web_colr_max, web_ncolr;   // [a, b) drawn in colour h
-static struct { char tag[12]; uint8_t flags; uint32_t rgb; } web_stk[48];  // open styling tags. flags: s_* to turn on, and << 4 to turn off (rgb 0: none)
-static int web_nstk;
-static uint8_t web_cur_sty;
-static uint32_t web_cur_rgb;                          // 0: default black
-
 // forms: each control is a run of '\2' characters in web_text (so it wraps and clicks like text),
 // drawn as a box over that run. values live in web_fval; names / options / actions in web_hrefs.
 // shortcut: textareas are one line, the caret sits at the end of a field, no file uploads or reset
@@ -2224,11 +2212,11 @@ static int web_nctls, web_focus = -1;                 // web_focus: the control 
 static struct { int action, post, src; } web_forms[web_forms_max];
 static int web_nforms, web_form_cur = -1;
 static char web_fval[web_ctls_max][web_fval_len];
-static char web_body[1024];                           // a form post waiting to be sent
+static char web_body[4096];                           // a form post waiting to be sent
 static int web_body_on;
 
 // javascript state that rendering fills in (the rest is with the javascript code, after the browser)
-static int web_js_on, web_js_dirty, web_again, web_tag_at = -1;   // web_tag_at: the tag being rendered (its '<' in web_doc)
+static int web_doc_on, web_js_on, web_js_dirty, web_again, web_tag_at = -1;   // web_tag_at: the tag being rendered (its '<' in web_doc). web_doc_on: web_doc has the page shown
 enum { web_scr_max = 256, web_spans_max = 4096, web_el_max = 2048, web_timers_max = 128, web_log_cap = 16384, web_ls_cap = 32768 };
 struct web_js_tables {                                // carved from free ram with the other browser buffers
     struct { int tag, a, b, end, src; } scr[web_scr_max];    // scripts not run yet, in page order: content [a, b)
@@ -2253,6 +2241,10 @@ static int web_has(const char* s, const char* x) {    // x somewhere in s
     for (int l = (int)strlen(x); *s; s++) if (!memcmp(s, x, (uint32_t)l)) return 1;
     return 0;
 }
+static struct Win* web_win(void) {
+    for (int i = 0; i < win_max; i++) if (wins[i].used && wins[i].type == win_web) return &wins[i];
+    return (struct Win*)0;
+}
 static void web_rerender(void);
 static void web_js_after(void);
 static void web_js_run(void);
@@ -2263,381 +2255,65 @@ static void web_log(const char* s, int n);
 static void web_show_console(void);
 static const char* const web_void_tags[] = { "br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "param", "source", "track", "wbr", 0 };
 
-static int web_last(void) { return web_tlen ? web_text[web_tlen - 1] : '\n'; }
-static void web_raw(char c) {
-    if (web_tlen >= web_text_max - 1) return;
-    uint32_t open = web_ncolr && web_colr[web_ncolr - 1].b == -1 ? (uint32_t)web_colr[web_ncolr - 1].h : 0;
-    if (web_cur_rgb != open) {                        // colour changed: close the open span, maybe start one
-        if (open) web_colr[web_ncolr - 1].b = web_tlen;
-        if (web_cur_rgb && web_ncolr < web_colr_max) { web_colr[web_ncolr].a = web_tlen; web_colr[web_ncolr].b = -1; web_colr[web_ncolr++].h = (int)web_cur_rgb; }
-    }
-    web_sty[web_tlen] = web_cur_sty;
-    web_text[web_tlen++] = c;
-}
-
 static int lc(int c);
 static int web_attr(const char* a, int n, const char* name, char* out, int max);
 static int web_is(const char* t, const char* const* list);
 static int web_num(const char* s);
 static void web_resolve(const char* href, char* out);
 
-static void web_restyle(void) {
-    web_cur_sty = 0; web_cur_rgb = 0;
-    for (int i = 0; i < web_nstk; i++) { web_cur_sty = (uint8_t)((web_cur_sty & ~(web_stk[i].flags >> 4)) | (web_stk[i].flags & 15)); if (web_stk[i].rgb) web_cur_rgb = web_stk[i].rgb; }
-}
+static const char* web_opt(int k, int j, int label);
+static int web_hstr(const char* str);
+#include "web_style.h"
+#include "web_layout.h"
 
-// "#rgb", "#rrggbb" or a basic colour name -> 0xRRGGBB; 0 = unknown, or too light to read on white
-static uint32_t web_color(const char* v) {
-    static const struct { const char* n; uint32_t c; } names[] = {
-        { "black", 0x000001 }, { "red", 0xC00000 }, { "green", 0x008000 }, { "blue", 0x0000E0 }, { "navy", 0x000080 },
-        { "maroon", 0x800000 }, { "purple", 0x800080 }, { "teal", 0x008080 }, { "gray", 0x808080 }, { "grey", 0x808080 },
-        { "olive", 0x808000 }, { "orange", 0xD07000 }, { "brown", 0x8B4513 }, { "darkred", 0x8B0000 },
-        { "darkgreen", 0x006400 }, { "darkblue", 0x00008B },
+// a unicode character -> what the fonts have (windows-1252), or something close. 0 = nothing to show
+static int web_byte(int cp) {
+    static const uint16_t win[32] = { 0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+                                      0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178 };
+    static const struct { int from, to, b; } near[] = {
+        { 0x218, 0x218, 'S' }, { 0x219, 0x219, 's' }, { 0x21A, 0x21A, 'T' }, { 0x21B, 0x21B, 't' }, { 0x2000, 0x200A, ' ' }, { 0x200B, 0x200F, 0 },
+        { 0x2010, 0x2012, '-' }, { 0x2015, 0x2015, 0x97 }, { 0x2028, 0x202E, 0 }, { 0x202F, 0x202F, 0xA0 }, { 0x2032, 0x2032, '\'' }, { 0x2033, 0x2033, '"' },
+        { 0x2044, 0x2044, '/' }, { 0x2060, 0x206F, 0 }, { 0x2190, 0x2190, '<' }, { 0x2192, 0x2192, '>' }, { 0x2193, 0x2193, 'v' }, { 0x2191, 0x2191, '^' }, { 0x2212, 0x2212, 0x96 },
+        { 0x2219, 0x2219, 0xB7 }, { 0x22C5, 0x22C5, 0xB7 }, { 0x25B6, 0x25BB, '>' }, { 0x25CB, 0x25CF, 0x95 }, { 0x2500, 0x2501, '-' }, { 0x2502, 0x2503, '|' },
+        { 0x2504, 0x27BF, 0 }, { 0x3000, 0x3000, ' ' }, { 0xE000, 0xF8FF, 0 }, { 0xFE00, 0xFE0F, 0 }, { 0xFEFF, 0xFEFF, 0 }, { 0x1F000, 0x10FFFF, 0 },
     };
-    while (*v == ' ') v++;
-    uint32_t c = 0;
-    if (*v == '#') {
-        int n = 0, d[6];
-        for (v++; n < 6 && ((*v >= '0' && *v <= '9') || (lc(*v) >= 'a' && lc(*v) <= 'f')); v++) d[n++] = *v <= '9' ? *v - '0' : lc(*v) - 87;
-        if (n == 3) c = (uint32_t)(d[0] * 17) << 16 | (uint32_t)(d[1] * 17) << 8 | (uint32_t)(d[2] * 17);
-        else if (n == 6) c = (uint32_t)(d[0] << 20 | d[1] << 16 | d[2] << 12 | d[3] << 8 | d[4] << 4 | d[5]);
-        else return 0;
-    } else if (lc(v[0]) == 'r' && lc(v[1]) == 'g' && lc(v[2]) == 'b') {   // rgb(1, 2, 3) or rgba(1, 2, 3, .5)
-        for (int i = 0; i < 3; i++) {
-            while (*v && *v != ';' && (*v < '0' || *v > '9')) v++;
-            int d = web_num(v);
-            c = c << 8 | (uint32_t)(d > 255 ? 255 : d);
-            while (*v >= '0' && *v <= '9') v++;
-        }
-    } else {
-        for (int i = 0; i < (int)(sizeof names / sizeof names[0]); i++) {
-            int k = 0;
-            while (names[i].n[k] && names[i].n[k] == lc(v[k])) k++;
-            if (!names[i].n[k] && !((lc(v[k]) >= 'a' && lc(v[k]) <= 'z'))) { c = names[i].c; break; }
-        }
-    }
-    if (((c >> 16) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) / 10 > 190) return 0;   // white-ish text, made for a dark page
-    return c ? c : 0x000001;                          // pure black still counts as a colour (overrides a parent)
+    if (cp < 32) return cp == '\n' || cp == '\t' || cp == '\r' ? ' ' : 0;
+    if (cp < 256) return cp == 127 || cp == 0xAD ? 0 : cp;
+    if (cp < 0x180 && cp != 0x152 && cp != 0x153 && cp != 0x160 && cp != 0x161 && cp != 0x178 && cp != 0x17D && cp != 0x17E)
+        return "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiJjJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs"[cp - 0x100];
+    for (int i = 0; i < 32; i++) if (win[i] == cp) return 128 + i;
+    for (int i = 0; i < (int)(sizeof near / sizeof near[0]); i++) if (cp >= near[i].from && cp <= near[i].to) return near[i].b;
+    return '?';                                       // shortcut: only western letters; needs fonts for the rest
 }
-
-// stylesheets: rules from the page's linked .css files, then its <style> blocks. a selector is up to four
-// parts, each a tag, .classes, #id or a mix (p.note), joined by a space (inside) or > (directly inside).
-// the most specific rule wins, then the later one, and style="" wins over all. only the properties the
-// page can show are kept. @media blocks count when they are for a screen about 900 px wide.
-// shortcut: rules with + ~ [attr] or a pseudo-class are skipped, !important lifts its whole rule, and "a b"
-// tries only the nearest a; go further if sites need it.
-enum { web_css_max = 3000, web_css_txt_max = 160 * 1024, web_anc_max = 128, web_sheets_max = 8 };
-struct web_css_part { int tag, cls, id, child; };     // strings in web_css_txt (0 = any); child: > before the part to its right
-static struct { struct web_css_part p[4]; int n, spec, a, b; } web_css[web_css_max];   // p[0]: the element. declarations: [a, b)
-static char web_css_txt[web_css_txt_max];             // [0] is the empty string
-static int web_ncss, web_css_len = 1, web_css_n0, web_css_len0 = 1;   // n0, len0: how much of it is from linked files
-static struct { char tag[16], cls[256], id[48]; } web_anc[web_anc_max];   // the open elements around the tag being rendered
-static int web_nanc;
-static char web_sheets[web_sheets_max][256];          // linked stylesheets, loaded one by one after the page (web_poll)
-static int web_nsheets, web_sheet_next;
-
-static int web_css_str(const char* p, int n) {        // keeps a string: its place, 0 = no room
-    if (web_css_len + n + 1 > web_css_txt_max) return 0;
-    int at = web_css_len;
-    memcpy(web_css_txt + at, p, (uint32_t)n); web_css_txt[at + n] = 0;
-    web_css_len += n + 1;
-    return at;
+static int web_entity(const char* s, int n, int* used);
+// the character at s: utf-8, an &entity; or, when it is neither, windows-1252. *used: its bytes
+static int web_dec(const char* s, int n, int* used) {
+    int b = (uint8_t)*s, len = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC2 ? 2 : 1, cp = b & (0x7F >> len);
+    *used = 1;
+    if (b == '&') { int u, e = web_entity(s, n, &u); if (e >= 0) { *used = u; return e; } }
+    if (len == 1) return b;
+    for (int k = 1; k < len; k++) { if (k >= n || (s[k] & 0xC0) != 0x80) return b; cp = cp << 6 | (s[k] & 63); }
+    *used = len;
+    return cp;
 }
-static int web_css_one(const char* p, int n, struct web_css_part* o, int* spec) {   // one part, lower case. 0 = can't
-    int i = 0;
-    o->tag = o->cls = o->id = 0;
-    if (i < n && p[i] == '*') i++;
-    while (i < n && ((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9'))) i++;
-    if (i > 15) return 0;
-    if (i && p[0] != '*') { if (!(o->tag = web_css_str(p, i))) return 0; *spec += 1; }
-    char cls[96]; int cn = 0;
-    while (i < n) {
-        char kind = p[i++];
-        int a = i;
-        while (i < n && ((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9') || p[i] == '-' || p[i] == '_')) i++;
-        if (i == a || (kind != '.' && kind != '#')) return 0;   // a pseudo-class, [attr], \escape...
-        if (kind == '#') { if (o->id || !(o->id = web_css_str(p + a, i - a))) return 0; *spec += 100; continue; }
-        if (cn + i - a + 2 > (int)sizeof cls) return 0;
-        if (cn) cls[cn++] = ' ';
-        memcpy(cls + cn, p + a, (uint32_t)(i - a)); cn += i - a;
-        *spec += 10;
-    }
-    return !cn || (o->cls = web_css_str(cls, cn)) != 0;
-}
-static int web_css_ws(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
-static void web_css_sel(const char* s, int n, int a, int b, int spec) {   // adds the rule "s { [a, b) }"
-    char low[160];
-    int from[4], to[4], child[4], k = 0, gt = 0;
-    while (n && web_css_ws(*s)) { s++; n--; }
-    if (!n || n >= (int)sizeof low || web_ncss >= web_css_max) return;
-    for (int i = 0; i < n; i++) low[i] = (char)lc(s[i]);
-    for (int i = 0; i < n; ) {
-        if (web_css_ws(low[i])) { i++; continue; }
-        if (low[i] == '>') { gt = 1; i++; continue; }
-        if (k == 4) return;
-        from[k] = i;
-        while (i < n && !web_css_ws(low[i]) && low[i] != '>') i++;
-        to[k] = i; child[k++] = gt; gt = 0;
-    }
-    if (!k) return;
-    int keep = web_css_len;
-    for (int i = 0; i < k; i++) {                     // right to left: the element first
-        int j = k - 1 - i;
-        struct web_css_part* o = &web_css[web_ncss].p[i];
-        if (!web_css_one(low + from[j], to[j] - from[j], o, &spec)) { web_css_len = keep; return; }
-        o->child = i ? child[j + 1] : 0;
-    }
-    web_css[web_ncss].n = k; web_css[web_ncss].spec = spec; web_css[web_ncss].a = a; web_css[web_ncss++].b = b;
-}
-// the declarations of one rule that the page can show, as "name:value;" in web_css_txt. 0 = none
-static int web_css_decls(const char* s, int n, int* a, int* b, int* imp) {
-    static const char* const known[] = { "color", "text-align", "font-weight", "font-style", "display", "visibility", 0 };
-    *a = web_css_len; *imp = 0;
-    for (int i = 0; i < n; i++) {
-        while (i < n && web_css_ws(s[i])) i++;
-        char nm[16], v[48]; int k = 0, l = 0;
-        while (i < n && s[i] != ':' && s[i] != ';') { if (k < 15 && !web_css_ws(s[i])) nm[k++] = (char)lc(s[i]); i++; }
-        nm[k] = 0;
-        if (i >= n || s[i] == ';') continue;
-        i++;
-        while (i < n && web_css_ws(s[i])) i++;
-        while (i < n && s[i] != ';') { if (s[i] == '!') *imp = 1; if (!*imp && l < 47) v[l++] = web_css_ws(s[i]) ? ' ' : (char)lc(s[i]); i++; }
-        if (!web_is(nm, known) || web_css_len + k + l + 3 > web_css_txt_max) continue;
-        memcpy(web_css_txt + web_css_len, nm, (uint32_t)k); web_css_len += k; web_css_txt[web_css_len++] = ':';
-        memcpy(web_css_txt + web_css_len, v, (uint32_t)l); web_css_len += l; web_css_txt[web_css_len++] = ';';
-    }
-    *b = web_css_len;
-    return *b > *a;
-}
-static int web_css_media(const char* s, int n) {      // does "@media ..." count here?
-    static const char* const no[] = { "print", "speech", "max-", "not ", "prefers", "hover", "pointer", "height", "orientation", "resolution", "<", ">", 0 };
-    char t[160]; int k = 0;
-    if (n < 6 || n >= (int)sizeof t) return 0;
-    for (int i = 0; i < n; i++) t[k++] = (char)lc(s[i]);
-    t[k] = 0;
-    if (memcmp(t, "@media", 6)) return 0;
-    for (int i = 0; no[i]; i++) if (web_has(t, no[i])) return 0;
-    for (int i = 0; i + 9 < k; i++) if (!memcmp(t + i, "min-width", 9)) {
-        for (i += 9; t[i] == ' ' || t[i] == ':'; ) i++;
-        int v = web_num(t + i);
-        while ((t[i] >= '0' && t[i] <= '9') || t[i] == '.') i++;
-        if ((t[i] == 'p' ? v : v * 16) > 900) return 0;   // px, else em / rem
-    }
-    return 1;
-}
-static void web_css_block(const char* s, int n) {    // the text of one stylesheet
-    int i = 0;
-    while (i < n) {
-        while (i < n && (web_css_ws(s[i]) || s[i] == '}')) i++;
-        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {   // a comment
-            for (i += 2; i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'); i++) {}
-            i += 2;
-            continue;
-        }
-        if (i + 1 < n && s[i] == '<' && s[i + 1] == '!') { i += 4; continue; }   // <!-- around old stylesheets
-        if (i + 2 < n && s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '>') { i += 3; continue; }
-        int sa = i, depth = 1;
-        while (i < n && s[i] != '{' && s[i] != ';') i++;
-        if (i >= n) return;
-        int se = i;
-        if (s[i] == ';') { i++; continue; }           // @import ...;
-        int da = ++i;
-        for (; i < n && depth; i++) { if (s[i] == '{') depth++; else if (s[i] == '}') depth--; }
-        int de = depth ? n : i - 1, a, b, imp, keep = web_css_len;
-        if (s[sa] == '@') { if (web_css_media(s + sa, se - sa)) web_css_block(s + da, de - da); continue; }   // other @rules: skipped
-        if (!web_css_decls(s + da, de - da, &a, &b, &imp)) { web_css_len = keep; continue; }
-        for (int x = sa; x < se; ) {                  // each selector of a comma list
-            int y = x; while (y < se && s[y] != ',') y++;
-            web_css_sel(s + x, y - x, a, b, imp ? 1000 : 0);
-            x = y + 1;
-        }
-    }
-}
-static void web_css_load(const char* s, int n) {      // every <style> block of the page, in order
-    web_ncss = web_css_n0; web_css_len = web_css_len0;
-    for (int i = 0; i + 7 < n; i++) {
-        if (s[i] != '<' || lc(s[i + 1]) != 's' || lc(s[i + 2]) != 't' || lc(s[i + 3]) != 'y' || lc(s[i + 4]) != 'l' || lc(s[i + 5]) != 'e') continue;
-        if (s[i + 6] != '>' && s[i + 6] != ' ' && s[i + 6] != '\n' && s[i + 6] != '\t') continue;
-        int a = i + 6;
-        while (a < n && s[a] != '>') a++;
-        int b = ++a;
-        while (b + 7 < n && !(s[b] == '<' && s[b + 1] == '/' && lc(s[b + 2]) == 's' && lc(s[b + 3]) == 't' && lc(s[b + 4]) == 'y')) b++;
-        if (b + 7 >= n) return;
-        web_css_block(s + a, b - a);
-        i = b;
-    }
-}
-static void web_css_reset(void) { web_css_n0 = 0; web_css_len0 = 1; web_nsheets = web_sheet_next = 0; }   // a new page
-static void web_css_linked(char* s, int n) {          // a linked stylesheet arrived: its rules go before the page's own
-    int k = 0;
-    for (int i = 0; i < n; i++) {                     // without its comments
-        if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') { for (i += 2; i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'); i++) {} i++; continue; }
-        s[k++] = s[i];
-    }
-    web_ncss = web_css_n0; web_css_len = web_css_len0;
-    web_css_block(s, k);
-    web_css_n0 = web_ncss; web_css_len0 = web_css_len;
-}
-static void web_css_link(const char* a, int an) {     // a <link> tag: remember it if it is a stylesheet for screens
-    char v[256], to[256];
-    if (!web_attr(a, an, "rel", v, sizeof v)) return;
-    for (int i = 0; v[i]; i++) v[i] = (char)lc(v[i]);
-    if (!web_has(v, "stylesheet") || web_has(v, "alternate")) return;
-    if (web_attr(a, an, "media", v, sizeof v)) { for (int i = 0; v[i]; i++) v[i] = (char)lc(v[i]); if (web_has(v, "print") || web_has(v, "max-") || web_has(v, "prefers")) return; }
-    if (web_nsheets == web_sheets_max || !web_attr(a, an, "href", v, sizeof v)) return;
-    web_resolve(v, to);
-    if (!to[0]) return;
-    for (int i = 0; i < web_nsheets; i++) if (!strcmp(web_sheets[i], to)) return;   // known: the page is only being drawn again
-    strcpy(web_sheets[web_nsheets++], to);
-}
-
-static int web_has_word(const char* list, const char* w, int wl) {   // w is one of the space-separated words of list
-    for (const char* p = list; *p; ) {
-        while (*p == ' ') p++;
-        const char* e = p; while (*e && *e != ' ') e++;
-        if (e - p == wl && !memcmp(p, w, (uint32_t)wl)) return 1;
-        p = e;
-    }
-    return 0;
-}
-static int web_css_fits(const struct web_css_part* r, const char* tag, const char* cls, const char* id) {
-    if (r->tag && strcmp(web_css_txt + r->tag, tag)) return 0;
-    if (r->id && strcmp(web_css_txt + r->id, id)) return 0;
-    for (const char* w = web_css_txt + r->cls; *w; ) {   // every class it names
-        int l = 0; while (w[l] && w[l] != ' ') l++;
-        if (!web_has_word(cls, w, l)) return 0;
-        w += l; if (*w) w++;
-    }
-    return 1;
-}
-static void web_low_attr(const char* a, int an, const char* name, char* out, int max) {
-    if (!web_attr(a, an, name, out, max)) out[0] = 0;
-    for (int i = 0; out[i]; i++) out[i] = web_css_ws(out[i]) ? ' ' : (char)lc(out[i]);
-}
-// the open elements, for "a b" and "a > b" rules: called after a tag's own style was looked up
-static void web_anc_tag(const char* t, int close, const char* a, int an) {
-    if (close) { for (int i = web_nanc - 1; i >= 0; i--) if (!strcmp(web_anc[i].tag, t)) { web_nanc = i; break; } return; }
-    if (web_is(t, web_void_tags) || web_is(t, (const char* const[]){ "textarea", "button", "select", "option", 0 })) return;
-    if (web_nanc && !strcmp(web_anc[web_nanc - 1].tag, t) && web_is(t, (const char* const[]){ "p", "li", "td", "th", "tr", "dt", "dd", 0 })) web_nanc--;   // the last one was never closed
-    if (web_nanc == web_anc_max) return;
-    strcpy(web_anc[web_nanc].tag, t);
-    web_low_attr(a, an, "class", web_anc[web_nanc].cls, sizeof web_anc[0].cls);
-    web_low_attr(a, an, "id", web_anc[web_nanc].id, sizeof web_anc[0].id);
-    web_nanc++;
-}
-// the declarations that apply to this tag: matching stylesheet rules, weakest first, then style="". 0 if none
-static int web_style_of(const char* t, const char* a, int an, char* out, int max) {
-    static char cls[256], id[48];
-    int hit[48], nh = 0, n = 0;
-    web_low_attr(a, an, "class", cls, sizeof cls);
-    web_low_attr(a, an, "id", id, sizeof id);
-    for (int r = 0; r < web_ncss && nh < 48; r++) {
-        if (!web_css_fits(&web_css[r].p[0], t, cls, id)) continue;
-        int up = web_nanc, k = 1;
-        for (; k < web_css[r].n; k++) {
-            const struct web_css_part* q = &web_css[r].p[k];
-            do up--; while (up >= 0 && !q->child && !web_css_fits(q, web_anc[up].tag, web_anc[up].cls, web_anc[up].id));
-            if (up < 0 || (q->child && !web_css_fits(q, web_anc[up].tag, web_anc[up].cls, web_anc[up].id))) break;
-        }
-        if (k < web_css[r].n) continue;
-        int j = nh++;
-        for (; j > 0 && web_css[hit[j - 1]].spec > web_css[r].spec; j--) hit[j] = hit[j - 1];
-        hit[j] = r;
-    }
-    out[0] = 0;
-    for (int j = 0; j < nh; j++) {
-        int l = web_css[hit[j]].b - web_css[hit[j]].a;
-        if (n + l + 1 >= max) break;
-        memcpy(out + n, web_css_txt + web_css[hit[j]].a, (uint32_t)l); n += l;
-    }
-    out[n] = 0;
-    if (n + 2 < max && web_attr(a, an, "style", out + n, max - n - 1)) { n += (int)strlen(out + n); out[n++] = ';'; out[n] = 0; }
-    return n > 0;
-}
-
-static void web_flag_set(uint8_t* f, int s, int on) { *f = (uint8_t)((*f & ~(s | s << 4)) | (on ? s : s << 4)); }
-// what a tag's attributes ask for: align=center, color=, style="..." and stylesheet rules
-static void web_tag_style(const char* t, const char* a, int an, uint8_t* flags, uint32_t* rgb) {
-    static char v[2048];
-    int block = web_is(t, (const char* const[]){ "p", "div", "section", "article", "main", "header", "footer", "ul", "ol", "li", "td", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "center", "table", 0 });
-    if (block && web_attr(a, an, "align", v, sizeof v) && lc(v[0]) == 'c') *flags |= s_center;
-    if (web_attr(a, an, "color", v, sizeof v)) *rgb = web_color(v);
-    if (!web_style_of(t, a, an, v, sizeof v)) return;
-    for (int i = 0; v[i]; i++) v[i] = (char)lc(v[i]);
-    for (int i = 0; v[i]; i++) {
-        const char* r = v + i;
-        if (!memcmp(r, "color", 5) && (i == 0 || v[i - 1] == ';' || v[i - 1] == ' ')) {
-            const char* c = r + 5; while (*c == ' ') c++;
-            if (*c == ':') *rgb = web_color(c + 1);
-        }
-        if (block && !memcmp(r, "text-align", 10)) { const char* c = r + 10; while (*c == ' ' || *c == ':') c++; if (memcmp(c, "inherit", 7)) web_flag_set(flags, s_center, !memcmp(c, "center", 6)); }
-        if (!memcmp(r, "font-weight", 11)) { const char* c = r + 11; while (*c == ' ' || *c == ':') c++; if (memcmp(c, "inherit", 7)) web_flag_set(flags, s_bold, !memcmp(c, "bold", 4) || (*c >= '6' && *c <= '9')); }
-        if (!memcmp(r, "font-style", 10)) { const char* c = r + 10; while (*c == ' ' || *c == ':') c++; if (memcmp(c, "inherit", 7)) web_flag_set(flags, s_ital, !memcmp(c, "italic", 6)); }
-    }
-}
-
-// opening / closing tags that style what's inside them
-static void web_style_tag(const char* t, int close, const char* a, int an) {
-    static const char* const styled[] = { "b", "strong", "i", "em", "cite", "h1", "h2", "h3", "h4", "h5", "h6", "th",
-                                          "center", "font", "p", "div", "span", "td", "table", "blockquote",
-                                          "section", "article", "main", "header", "footer", "aside", "nav", "label", "small", "code", "ul", "ol", "li", 0 };
-    if (web_is(t, (const char* const[]){ "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "table", "tr", "ul", "ol", 0 }))
-        while (web_nstk && !strcmp(web_stk[web_nstk - 1].tag, "p")) web_nstk--;   // a block ends an unclosed <p>
-    if (!web_is(t, styled)) { web_restyle(); return; }
-    if (!close && web_nstk && !strcmp(t, "li") && !strcmp(web_stk[web_nstk - 1].tag, "li")) web_nstk--;   // and <li> an unclosed <li>
-    if (close) {
-        for (int i = web_nstk - 1; i >= 0; i--) if (!strcmp(web_stk[i].tag, t)) { web_nstk = i; break; }
-    } else if (web_nstk < 48) {
-        uint8_t f = 0; uint32_t rgb = 0;
-        if (!strcmp(t, "b") || !strcmp(t, "strong") || !strcmp(t, "th") || (t[0] == 'h' && t[1] >= '3' && t[1] <= '6')) f |= s_bold;
-        if (!strcmp(t, "h1")) f |= s_big | s_bold;
-        if (!strcmp(t, "h2")) f |= s_big;
-        if (!strcmp(t, "i") || !strcmp(t, "em") || !strcmp(t, "cite")) f |= s_ital;
-        if (!strcmp(t, "center")) f |= s_center;
-        web_tag_style(t, a, an, &f, &rgb);
-        int k = 0;
-        while (t[k] && k < 11) { web_stk[web_nstk].tag[k] = t[k]; k++; }
-        web_stk[web_nstk].tag[k] = 0;
-        web_stk[web_nstk].flags = f; web_stk[web_nstk++].rgb = rgb;
-    }
-    web_restyle();
-}
-static void web_put(char c) {
-    if (c == ' ' && (web_last() == ' ' || web_last() == '\n')) return;   // html collapses white space
-    web_raw(c);
-}
-static void web_puts(const char* s) { while (*s) web_put(*s++); }
-static void web_nl(int blank) {                       // end the line; blank: and leave an empty one
-    while (web_tlen && web_text[web_tlen - 1] == ' ') web_tlen--;
-    if (!web_tlen) return;
-    if (web_last() != '\n') web_raw('\n');
-    if (blank && web_tlen >= 2 && web_text[web_tlen - 2] != '\n') web_raw('\n');
-}
-
-// unicode the font lacks -> something readable
-static void web_uni(uint32_t cp) {
-    if (cp < 128) { if (cp >= 32) web_put((char)cp); else if (cp == '\n' || cp == '\t') web_put(' '); return; }
-    if (cp == 0xA0) web_put(' ');
-    else if (cp == 0x2018 || cp == 0x2019 || cp == 0xB4) web_put('\'');
-    else if (cp == 0x201C || cp == 0x201D || cp == 0xAB || cp == 0xBB) web_put('"');
-    else if (cp == 0x2013 || cp == 0x2014 || cp == 0x2212) web_put('-');
-    else if (cp == 0x2026) web_puts("...");
-    else if (cp == 0xA9) web_puts("(c)");
-    else if (cp == 0x2022 || cp == 0xB7) web_put('*');
-    else if (cp >= 0xC0 && cp <= 0xFF) web_put("AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy"[cp - 0xC0]);
-    else web_put('?');
-}
+static void web_uni(int cp) { int b = web_byte(cp); if (b) web_put((char)b); }
 
 static int lc(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
 // &name; or &#123; at s (s[0] == '&'): the code point, and *used = bytes eaten. -1 = not an entity
 static int web_entity(const char* s, int n, int* used) {
     static const struct { const char* name; int cp; } ents[] = {
-        { "amp", '&' }, { "lt", '<' }, { "gt", '>' }, { "quot", '"' }, { "apos", '\'' }, { "nbsp", 0xA0 },
-        { "mdash", 0x2014 }, { "ndash", 0x2013 }, { "hellip", 0x2026 }, { "rsquo", 0x2019 }, { "lsquo", 0x2018 },
-        { "ldquo", 0x201C }, { "rdquo", 0x201D }, { "copy", 0xA9 }, { "middot", 0xB7 }, { "bull", 0x2022 },
-        { "laquo", 0xAB }, { "raquo", 0xBB },
+        { "amp", '&' }, { "lt", '<' }, { "gt", '>' }, { "quot", '"' }, { "apos", '\'' },
+        { "mdash", 0x2014 }, { "ndash", 0x2013 }, { "hellip", 0x2026 }, { "rsquo", 0x2019 }, { "lsquo", 0x2018 }, { "sbquo", 0x201A },
+        { "ldquo", 0x201C }, { "rdquo", 0x201D }, { "bdquo", 0x201E }, { "bull", 0x2022 }, { "euro", 0x20AC }, { "trade", 0x2122 },
+        { "lsaquo", 0x2039 }, { "rsaquo", 0x203A }, { "larr", 0x2190 }, { "rarr", 0x2192 }, { "uarr", 0x2191 }, { "darr", 0x2193 }, { "minus", 0x2212 },
+        { "ensp", 0x2002 }, { "emsp", 0x2003 }, { "thinsp", 0x2009 }, { "zwnj", 0x200C }, { "zwj", 0x200D }, { "oelig", 0x153 }, { "OElig", 0x152 },
+        { "scaron", 0x161 }, { "Scaron", 0x160 }, { "prime", 0x2032 }, { "check", 0x2713 }, { "dagger", 0x2020 }, { "NewLine", '\n' }, { "Tab", '\t' },
     };
+    static const char latin[] = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 "
+        "ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve "
+        "Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml "
+        "igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml ";   // 0xA0 to 0xFF
     int e = 1;
     while (e < n && e < 10 && s[e] != ';' && s[e] != '<' && s[e] != ' ') e++;
     if (e >= n || s[e] != ';') return -1;
@@ -2648,6 +2324,7 @@ static int web_entity(const char* s, int n, int* used) {
             int c = lc(s[i]), d = c >= '0' && c <= '9' ? c - '0' : (hex && c >= 'a' && c <= 'f') ? c - 87 : -1;
             if (d < 0) return -1;
             cp = cp * (hex ? 16 : 10) + d;
+            if (cp > 0x10FFFF) return '?';
         }
         return cp;
     }
@@ -2656,12 +2333,17 @@ static int web_entity(const char* s, int n, int* used) {
         while (ents[i].name[k] && ents[i].name[k] == s[1 + k]) k++;
         if (!ents[i].name[k] && 1 + k == e) return ents[i].cp;
     }
+    for (int cp = 0xA0, i = 0; latin[i]; cp++) {
+        int k = i; while (latin[k] != ' ') k++;
+        if (k - i == e - 1 && !memcmp(latin + i, s + 1, (uint32_t)(e - 1))) return cp;
+        i = k + 1;
+    }
     return -1;
 }
 
 // value of attribute `name` inside a tag's attribute text, entities decoded. 0 = not there
 static int web_attr(const char* a, int n, const char* name, char* out, int max) {
-    int nl = (int)strlen(name);
+    int nl = (int)strlen(name), url = web_is(name, (const char* const[]){ "href", "src", "data-src", "action", 0 });   // keeps its bytes, as %xx
     for (int i = 0; i + nl < n; i++) {
         if (i && a[i - 1] != ' ' && a[i - 1] != '\t' && a[i - 1] != '\n' && a[i - 1] != '"' && a[i - 1] != '\'') continue;
         int k = 0;
@@ -2675,10 +2357,14 @@ static int web_attr(const char* a, int n, const char* name, char* out, int max) 
         char q = (j < n && (a[j] == '"' || a[j] == '\'')) ? a[j++] : 0;
         int o = 0;
         while (j < n && o < max - 1 && (q ? a[j] != q : (a[j] != ' ' && a[j] != '>'))) {
-            int used, cp = a[j] == '&' ? web_entity(a + j, n - j, &used) : -1;
-            if (cp > 0) { out[o++] = cp < 128 ? (char)cp : (cp >= 0xC0 && cp <= 0xFF) ? "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy"[cp - 0xC0] : '?'; j += used; }
-            else if ((uint8_t)a[j] >= 0x80) { if ((uint8_t)a[j] >= 0xC0) out[o++] = '?'; j++; }   // utf-8: one '?' per letter
-            else out[o++] = a[j++];
+            int used, cp = web_dec(a + j, n - j, &used);
+            if (url && a[j] != '&' && used > 1) {
+                for (int k = 0; k < used && o < max - 4; k++) { out[o++] = '%'; out[o++] = "0123456789ABCDEF"[(uint8_t)a[j + k] >> 4]; out[o++] = "0123456789ABCDEF"[a[j + k] & 15]; }
+                if (o >= max - 4) break;
+            }
+            else if (cp < 128) out[o++] = (char)cp;
+            else if ((cp = web_byte(cp))) out[o++] = (char)cp;
+            j += used;
         }
         out[o] = 0;
         return 1;
@@ -2717,22 +2403,6 @@ static void web_el_close(const char* t) {
         while (web_nostk > i) { int sp = wj->ostk[--web_nostk].span; if (sp >= 0) wj->spans[sp].b = web_tlen; }
         return;
     }
-}
-// hidden by its attributes or the stylesheet: hidden, display: none or visibility: hidden (the last one wins)
-static int web_hidden(const char* t, const char* a, int an) {
-    static char v[2048];
-    if (web_flag(a, an, "hidden")) return 1;
-    if (!strcmp(t, "body") || !strcmp(t, "html")) return 0;   // hidden until scripts finish: show it anyway
-    if (!web_style_of(t, a, an, v, sizeof v)) return 0;
-    int k = 0;
-    for (int i = 0; v[i]; i++) if (v[i] != ' ') v[k++] = (char)lc(v[i]);
-    v[k] = 0;
-    int hid = 0;
-    for (int i = 0; v[i]; i++) {
-        if (!memcmp(v + i, "display:", 8) && (i == 0 || v[i - 1] == ';')) hid = !memcmp(v + i + 8, "none", 4);
-        if (!memcmp(v + i, "visibility:", 11) && (i == 0 || v[i - 1] == ';')) hid = !memcmp(v + i + 11, "hidden", 6);
-    }
-    return hid;
 }
 static int web_skip_to_end(const char* s, int n, int i, const char* name);
 // just past the close tag that ends the element whose start tag ended at i (same-name tags nest); i if none
@@ -2781,7 +2451,9 @@ static int web_hstr(const char* str) {                // copies str into web_hre
     return web_hlen - l - 1;
 }
 
-// a new form control, `width` characters wide in the text. -1 = too many
+static int web_ctl_w;                                 // the width css asks of the control being read (0: none)
+static int web_label_w(const char* s) { return (gfx_text_w(s) + 24 + 7) / 8; }   // a button's width
+// a new form control, `width` characters (8 px) wide in the text. -1 = too many
 static int web_ctl_add(int type, const char* name, const char* val, int width) {
     if (web_nctls >= web_ctls_max) return -1;
     int k = web_nctls, nm = web_hstr(name);
@@ -2794,7 +2466,10 @@ static int web_ctl_add(int type, const char* name, const char* val, int width) {
     int i = 0;
     while (val[i] && i < web_fval_len - 1) { web_fval[k][i] = val[i]; i++; }
     web_fval[k][i] = 0;
-    if (width > 60) width = 60;
+    if (type == f_submit || type == f_button) { if (web_ctl_w / 8 > width) width = web_ctl_w / 8; }   // never cuts its label
+    else if (web_ctl_w && type != f_check && type != f_radio) width = web_ctl_w / 8;
+    if (width > 100) width = 100;
+    if (width < 3) width = 3;
     if (type != f_hidden) web_put(' ');
     web_ctls[k].a = web_tlen;
     if (type != f_hidden) while (width-- > 0) web_raw('\2');
@@ -2810,9 +2485,9 @@ static void web_inner_text(const char* s, int i, int e, char* out, int max) {
         if (s[i] == '<') tag = 1;
         else if (s[i] == '>') tag = 0;
         else if (!tag) {
-            char c = s[i] == '\n' || s[i] == '\t' || s[i] == '\r' ? ' ' : s[i];
-            if (c == ' ' && (!o || out[o - 1] == ' ')) continue;
-            if ((uint8_t)c >= 32 && (uint8_t)c < 127) out[o++] = c;
+            int used, c = web_byte(web_dec(s + i, e - i, &used));
+            i += used - 1;
+            if (c && !(c == ' ' && (!o || out[o - 1] == ' '))) out[o++] = (char)c;
         }
     }
     while (o && out[o - 1] == ' ') o--;
@@ -2827,7 +2502,7 @@ static int web_form_tag(const char* t, int close, const char* s, int n, int as, 
     if (!strcmp(t, "form")) {
         if (close) { web_form_cur = -1; return i; }
         if (web_nforms >= web_forms_max) return i;
-        char act[256];
+        static char act[web_url_max];
         if (!web_attr(a, an, "action", act, sizeof act)) act[0] = 0;
         if (!web_attr(a, an, "method", ty, sizeof ty)) ty[0] = 0;
         web_forms[web_nforms].action = web_hstr(act);
@@ -2850,10 +2525,14 @@ static int web_form_tag(const char* t, int close, const char* s, int n, int as, 
             if (k >= 0) web_ctls[k].checked = web_flag(a, an, "checked");
         } else if (!strcmp(ty, "submit") || !strcmp(ty, "button") || !strcmp(ty, "reset")) {
             if (!val[0]) strcpy(val, ty[0] == 's' ? "submit" : ty[0] == 'r' ? "reset" : "button");
-            web_ctl_add(ty[0] == 's' ? f_submit : f_button, ty[0] == 's' ? name : "", val, (int)strlen(val) + 2);
-        } else if (!strcmp(ty, "image")) web_ctl_add(f_submit, "", "submit", 8);
+            web_ctl_add(ty[0] == 's' ? f_submit : f_button, ty[0] == 's' ? name : "", val, web_label_w(val));
+        } else if (!strcmp(ty, "image")) web_ctl_add(f_submit, "", "submit", web_label_w("submit"));
         else if (!strcmp(ty, "file")) web_puts("[file upload not supported]");
-        else web_ctl_add(!strcmp(ty, "password") ? f_pass : f_text, name, val, size);   // text, search, email, ...
+        else {                                        // text, search, email, ...
+            char hint[64];
+            int k = web_ctl_add(!strcmp(ty, "password") ? f_pass : f_text, name, val, size);
+            if (k >= 0 && web_attr(a, an, "placeholder", hint, sizeof hint)) web_ctls[k].opt0 = web_hstr(hint);
+        }
         return i;
     }
     if (!strcmp(t, "textarea")) {
@@ -2869,11 +2548,11 @@ static int web_form_tag(const char* t, int close, const char* s, int n, int as, 
         int e = web_skip_to_end(s, n, i, "button");
         char label[64];
         web_inner_text(s, i, e - 9 > i ? e - 9 : i, label, sizeof label);
-        if (!label[0]) strcpy(label, "submit");
+        if (!label[0] && !web_attr(a, an, "aria-label", label, sizeof label) && !web_attr(a, an, "title", label, sizeof label)) strcpy(label, "submit");
         if (!web_attr(a, an, "type", ty, sizeof ty)) ty[0] = 0;
         if (!web_attr(a, an, "value", val, sizeof val)) val[0] = 0;
         int sub = !ty[0] || lc(ty[0]) == 's';
-        int k = web_ctl_add(sub ? f_submit : f_button, sub ? name : "", val, (int)strlen(label) + 2);
+        int k = web_ctl_add(sub ? f_submit : f_button, sub ? name : "", val, web_label_w(label));
         if (k >= 0) web_ctls[k].opt0 = web_hstr(label);   // the label (the value is what gets sent)
         return e;
     }
@@ -2895,10 +2574,11 @@ static int web_form_tag(const char* t, int close, const char* s, int n, int as, 
             if (web_hstr(ov) < 0 || web_hstr(label) < 0) break;
             if (web_flag(s + oa, oe - oa, "selected")) web_ctls[k].sel = web_ctls[k].nopt;
             web_ctls[k].nopt++;
-            if ((int)strlen(label) + 3 > widest) widest = (int)strlen(label) + 3;
+            if (web_label_w(label) + 2 > widest) widest = web_label_w(label) + 2;
             m = le - 1;
         }
         if (widest > 40) widest = 40;
+        if (web_ctl_w >= 40) widest = web_ctl_w / 8;
         web_put(' ');
         web_ctls[k].a = web_tlen;
         while (widest--) web_raw('\2');
@@ -2916,148 +2596,190 @@ static const char* web_opt(int k, int j, int label) {
     return p;
 }
 
-// html -> web_text + web_links + web_title
+// html -> web_text, its boxes, links and controls, and web_title
+static void web_box_end(int depth) { if (web_deep) web_deep--; else while (web_nanc > depth) web_shut_top(); }   // depth: web_nanc before the box opened
+static void web_img_tag(const char* a, int an, struct web_st* st, struct web_bx* x) {
+    static char alt[80], src[web_url_max];
+    if (!web_attr(a, an, "alt", alt, sizeof alt)) alt[0] = 0;
+    if (!web_attr(a, an, "src", src, sizeof src) || !memcmp(src, "data:", 5)) if (!web_attr(a, an, "data-src", src, sizeof src)) src[0] = 0;
+    if (x->w <= 2 || x->h <= 2) return;               // a tracker
+    int sl = (int)strlen(src), al = (int)strlen(alt), e = 0;
+    if (!sl || src[0] == '#' || web_nimgs == web_imgs_max || web_hlen + sl + al + 2 >= web_hrefs_cap) { web_puts(alt); return; }
+    while (src[e] && src[e] != '?') e++;
+    if (e > 5 && (!memcmp(src + e - 4, ".svg", 4) || !memcmp(src + e - 4, ".gif", 4) || !memcmp(src + e - 5, ".webp", 5))) { web_puts(alt); return; }   // kinds we can't decode
+    int k = web_nimgs++, depth = web_nanc, box = x->disp >= d_block || x->flt;
+    web_imgs[k].w = web_imgs[k].h = 0; web_imgs[k].aw = x->w; web_imgs[k].ah = x->h; web_imgs[k].mw = x->maxw == w_auto || w_is_pct(x->maxw) ? 100000 : x->maxw;
+    if (box) {
+        if (x->m[1] == w_auto && x->m[3] == w_auto) st->align = 1;
+        x->w = x->h = x->maxw = w_auto;
+        web_open("img", a, an, "", "", st, x);
+    }
+    web_imgs[k].px = 0; web_imgs[k].state = 0;
+    web_imgs[k].src = web_hstr(src); web_imgs[k].alt = web_hstr(alt);
+    web_imgs[k].at = web_tlen;
+    web_raw('\1');
+    if (box) web_box_end(depth);
+}
 static void web_html(const char* s, int n) {
+    static const char* const skipped[] = { "svg", "template", "canvas", "iframe", "video", "audio", "object", "math", "xlimbo", "style", "datalist", 0 };
+    static const char* const controls[] = { "input", "textarea", "button", "select", 0 };
     if (n > web_text_max) n = web_text_max;           // text never outgrows its source by much; keep it bounded
-    static const char* const blank_tags[] = { "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "table", "blockquote", "pre", "form", "dl", 0 };
-    static const char* const line_tags[] = { "div", "tr", "dt", "dd", "section", "article", "header", "footer", "nav", "center",
-                                             "main", "aside", "figure", "caption", "address", "li", "br", "hr", 0 };
-    web_tlen = web_nlinks = web_hlen = web_nimgs = web_img_next = web_ncolr = web_nstk = 0;
-    web_nctls = web_nforms = 0; web_form_cur = web_focus = -1;
+    web_tlen = web_nlinks = web_hlen = web_nimgs = web_img_next = 0;
+    web_nctls = web_nforms = 0; web_form_cur = web_focus = web_hover = web_pop = -1;
     web_nscr = web_nspans = web_nostk = 0;
-    web_cur_sty = 0; web_cur_rgb = 0;
     if (!web_again) web_pool_used = 0;                // a script's change keeps the images already loaded
     web_title[0] = 0;
     if (!web_again) web_css_reset();
-    web_nanc = 0;
+    struct Win* win = web_win();
+    if (win) web_vw = web_view_w(win);                // shortcut: @media sees the width the page was loaded at
+    web_build_start();
     web_css_load(s, n);
-    int pre = 0, open_link = -1, plain = 1;
+    int open_link = -1, plain = 1, body = 0;
     for (int i = 0; i < n && i < 2048; i++) if (s[i] == '<') { plain = 0; break; }   // no tags at all: plain text
+    if (plain) { web_anc[0].st.mono = web_anc[0].st.ws = 1; for (int i = 0; i < 4; i++) web_nd[0].p[i] = 10; }
     for (int i = 0; i < n;) {
-        char c = s[i];
-        if (plain) { web_raw(c == '\t' ? ' ' : c); i++; continue; }
-        if (c == '<') {
-            web_tag_at = i;
-            if (i + 3 < n && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {   // comment
-                i += 4;
-                while (i + 2 < n && !(s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '>')) i++;
-                i += 3;
-                continue;
-            }
-            if (i + 1 < n && (s[i + 1] == '!' || s[i + 1] == '?')) {   // <!doctype ...>, <?xml ...?>
-                while (i < n && s[i] != '>') i++;
-                i++;
-                continue;
-            }
-            int j = i + 1, close = 0;
-            if (j < n && s[j] == '/') { close = 1; j++; }
-            char t[16]; int tn = 0;
-            while (j < n && tn < 15 && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9'))) t[tn++] = (char)lc(s[j++]);
-            t[tn] = 0;
-            int as = j; char q = 0;
-            while (j < n && (q || s[j] != '>')) { if (s[j] == '"' || s[j] == '\'') q = q == s[j] ? 0 : (q ? q : s[j]); j++; }
-            int an = j - as;
-            i = j + 1;
-            if (!tn) { web_put('<'); i = as; continue; }  // a lone "<" in text
-            if (!close && (!strcmp(t, "script") || !strcmp(t, "xcript"))) {   // xcript: a script that already ran
-                int e = web_skip_to_end(s, n, i, "script"), b = e;
-                while (b > i && s[b - 1] != '<') b--;
-                char ty[40], src[256];
-                if (!web_attr(s + as, an, "type", ty, sizeof ty)) ty[0] = 0;
-                for (int k = 0; ty[k]; k++) ty[k] = (char)lc(ty[k]);
-                int js = !ty[0] || web_has(ty, "javascript") || !strcmp(ty, "module") || !strcmp(ty, "text/jscript");
-                if (t[0] == 's' && web_js_on && js && web_nscr < web_scr_max) {
-                    int k = web_nscr++;
-                    wj->scr[k].tag = web_tag_at; wj->scr[k].a = i; wj->scr[k].b = b > i ? b - 1 : i; wj->scr[k].end = e;
-                    wj->scr[k].src = web_attr(s + as, an, "src", src, sizeof src) && src[0] ? web_hstr(src) : -1;
-                }
-                i = e;
-                continue;
-            }
-            if (!close && (!strcmp(t, "style") || !strcmp(t, "xlimbo") || (web_js_on && !strcmp(t, "noscript")))) { i = web_skip_to_end(s, n, i, t); continue; }
-            if (!close && web_hidden(t, s + as, an)) {   // display: none
-                if (!web_is(t, web_void_tags)) i = web_match_close(s, n, i, t);
-                continue;
-            }
-            if (!close && !strcmp(t, "title")) {
-                int e = web_skip_to_end(s, n, i, "title"), k = 0;
-                for (int m = i; m < e && s[m] != '<' && k < 31; m++) if (s[m] >= 32 && s[m] < 127) web_title[k++] = s[m];
-                web_title[k] = 0;
-                i = e;
-                continue;
-            }
-            if (web_is(t, blank_tags)) web_nl(1);
-            else if (web_is(t, line_tags)) web_nl(0);
-            web_style_tag(t, close, s + as, an);
-            web_anc_tag(t, close, s + as, an);
-            if (!close && !strcmp(t, "link")) web_css_link(s + as, an);
-            if (web_js_on) { if (close) web_el_close(t); else web_el_open(t, s + as, an); }
-            if (web_is(t, (const char* const[]){ "form", "input", "textarea", "button", "select", 0 })) { i = web_form_tag(t, close, s, n, as, an, i); web_el_void(); continue; }
-            if (!strcmp(t, "pre")) pre = !close;
-            if (!close && !strcmp(t, "li")) web_puts("* ");
-            if (!close && !strcmp(t, "hr")) { web_puts("--------------------------------"); web_nl(0); }
-            if (!strcmp(t, "td") || !strcmp(t, "th")) web_put(' ');
-            if (!close && !strcmp(t, "img")) {
-                char alt[64], src[256], num[8];
-                if (!web_attr(s + as, an, "alt", alt, sizeof alt)) alt[0] = 0;
-                int sl = web_attr(s + as, an, "src", src, sizeof src) ? (int)strlen(src) : 0, al = (int)strlen(alt);
-                if (sl && web_nimgs < web_imgs_max && web_hlen + sl + al + 2 < web_hrefs_cap) {
-                    int k = web_nimgs++;
-                    web_nl(0);
-                    web_imgs[k].at = web_tlen; web_imgs[k].state = 0; web_imgs[k].px = 0;
-                    web_imgs[k].w = web_attr(s + as, an, "width", num, sizeof num) ? web_num(num) : 0;
-                    web_imgs[k].h = web_attr(s + as, an, "height", num, sizeof num) ? web_num(num) : 0;
-                    web_imgs[k].src = web_hlen; strcpy(web_hrefs + web_hlen, src); web_hlen += sl + 1;
-                    web_imgs[k].alt = web_hlen; strcpy(web_hrefs + web_hlen, alt); web_hlen += al + 1;
-                    web_raw('\1'); web_raw('\n');
-                } else if (alt[0]) { web_put('['); web_puts(alt); web_put(']'); }
-            }
-            web_el_void();
-            if (!strcmp(t, "a")) {
-                if (open_link >= 0) {                // close the previous link
-                    web_links[open_link].b = web_tlen;
-                    if (web_links[open_link].b > web_links[open_link].a) web_nlinks++;
-                    open_link = -1;
-                }
-                char href[256];
-                if (!close && web_nlinks < web_links_max && web_attr(s + as, an, "href", href, sizeof href) &&
-                    web_hlen + (int)strlen(href) + 1 < web_hrefs_cap) {
-                    open_link = web_nlinks;
-                    web_links[open_link].a = web_tlen;
-                    web_links[open_link].h = web_hlen;
-                    strcpy(web_hrefs + web_hlen, href);
-                    web_hlen += (int)strlen(href) + 1;
-                }
-            }
+        if (s[i] != '<' || plain) {                   // text
+            int ws = web_anc[web_nanc - 1].st.ws == 1, used = 1, cp = plain && s[i] == '&' ? '&' : web_dec(s + i, n - i, &used);
+            i += used;
+            if (!ws) web_uni(cp);
+            else if (cp == '\n') { if (web_txt >= 0 || plain) web_raw('\n'); }   // the one right after <pre> doesn't count
+            else if (cp == '\t') for (int k = 0; k < 4; k++) web_raw(' ');
+            else if (cp == ' ') web_raw(' ');
+            else if (cp != '\r') web_uni(cp);
             continue;
         }
-        if (c == '&') {
-            int used, cp = web_entity(s + i, n - i, &used);
-            if (cp >= 0) { web_uni((uint32_t)cp); i += used; continue; }
-            web_put('&'); i++; continue;
-        }
-        if ((uint8_t)c >= 0x80) {                    // utf-8 sequence
-            uint8_t b = (uint8_t)c;
-            int len = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
-            uint32_t cp = len == 4 ? b & 7u : len == 3 ? b & 15u : len == 2 ? b & 31u : '?';
-            for (int k = 1; k < len && i + k < n; k++) cp = (cp << 6) | ((uint8_t)s[i + k] & 63u);
-            web_uni(cp);
-            i += len;
+        web_tag_at = i;
+        if (i + 3 < n && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {   // comment
+            i += 4;
+            while (i + 2 < n && !(s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '>')) i++;
+            i += 3;
             continue;
         }
-        if (pre) { if (c == '\t') web_raw(' '); else if (c != '\r') web_raw(c); }
-        else if (c == ' ' || c == '\n' || c == '\r' || c == '\t') web_put(' ');
-        else if ((uint8_t)c >= 32) web_put(c);
-        i++;
+        if (i + 1 < n && (s[i + 1] == '!' || s[i + 1] == '?')) {   // <!doctype ...>, <?xml ...?>
+            while (i < n && s[i] != '>') i++;
+            i++;
+            continue;
+        }
+        int j = i + 1, close = 0;
+        if (j < n && s[j] == '/') { close = 1; j++; }
+        char t[16]; int tn = 0;
+        while (j < n && tn < 15 && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9'))) t[tn++] = (char)lc(s[j++]);
+        t[tn] = 0;
+        int as = j; char q = 0;
+        while (j < n && (q || s[j] != '>')) { if (s[j] == '"' || s[j] == '\'') q = q == s[j] ? 0 : (q ? q : s[j]); j++; }
+        if (j == n && q) { j = as; while (j < n && s[j] != '>') j++; }   // a quote that never ends
+        const char* a = s + as; int an = j - as;
+        i = j + 1;
+        if (!tn) { web_put('<'); i = as; continue; }  // a lone "<" in text
+        if (close) {
+            if (!strcmp(t, "a") && open_link >= 0) {
+                web_links[open_link].b = web_tlen;
+                if (web_links[open_link].b > web_links[open_link].a) web_nlinks++;
+                open_link = -1;
+            }
+            if (!strcmp(t, "form")) web_form_cur = -1;
+            if (web_js_on) web_el_close(t);
+            if (!strcmp(t, "p")) { int in = 0; for (int k = 1; k < web_nanc; k++) in |= !strcmp(web_anc[k].tag, "p"); if (!in) continue; }
+            web_shut(t);
+            continue;
+        }
+        if (!strcmp(t, "script") || !strcmp(t, "xcript")) {   // xcript: a script that already ran
+            int e = web_skip_to_end(s, n, i, "script"), b = e;
+            while (b > i && s[b - 1] != '<') b--;
+            char ty[40]; static char src[web_url_max];
+            if (!web_attr(a, an, "type", ty, sizeof ty)) ty[0] = 0;
+            for (int k = 0; ty[k]; k++) ty[k] = (char)lc(ty[k]);
+            int js = !ty[0] || web_has(ty, "javascript") || !strcmp(ty, "module") || !strcmp(ty, "text/jscript");
+            if (t[0] == 's' && web_js_on && js && web_nscr < web_scr_max) {
+                int k = web_nscr++;
+                wj->scr[k].tag = web_tag_at; wj->scr[k].a = i; wj->scr[k].b = b > i ? b - 1 : i; wj->scr[k].end = e;
+                wj->scr[k].src = web_attr(a, an, "src", src, sizeof src) && src[0] ? web_hstr(src) : -1;
+            }
+            i = e;
+            continue;
+        }
+        if (!strcmp(t, "title")) {
+            int e = web_skip_to_end(s, n, i, "title"), b = e;
+            while (b > i && s[b - 1] != '<') b--;
+            web_inner_text(s, i, b > i ? b - 1 : i, web_title, sizeof web_title);
+            i = e;
+            continue;
+        }
+        if (web_is(t, skipped) || (web_js_on && !strcmp(t, "noscript"))) {
+            if (a[an - 1] != '/' || an < 1) { int e = web_match_close(s, n, i, t); i = e > i ? e : i; }
+            continue;
+        }
+        if (!strcmp(t, "link")) { web_css_link(a, an); continue; }
+        static char cls[web_cls_max], id[48];
+        struct web_st st; struct web_bx bx;
+        web_low_attr(a, an, "class", cls, sizeof cls);
+        web_low_attr(a, an, "id", id, sizeof id);
+        web_implied(t);
+        web_style(t, a, an, cls, id, &st, &bx);
+        char v[16];
+        body |= !strcmp(t, "body");
+        int page = !strcmp(t, "body") || !strcmp(t, "html");   // hidden until its scripts finish: show it anyway
+        if (web_flag(a, an, "hidden") || (!strcmp(t, "dialog") && !web_flag(a, an, "open"))) bx.hide = 1;
+        if (!strcmp(t, "input") && web_attr(a, an, "type", v, sizeof v) && lc(v[0]) == 'h') bx.hide = 0;   // type=hidden: the form sends it
+        if (bx.hide && !page) {
+            if (!web_is(t, web_void_tags)) i = web_match_close(s, n, i, t);
+            continue;
+        }
+        int depth = web_nanc, ctl = web_is(t, controls), empty = ctl || web_is(t, web_void_tags);
+        if (!empty) web_open(t, a, an, cls, id, &st, &bx);
+        if (web_js_on) web_el_open(t, a, an);
+        char name[48];
+        if (id[0] || (!strcmp(t, "a") && web_attr(a, an, "name", name, sizeof name))) {
+            const char* w = id;
+            if (!id[0]) { for (int k = 0; name[k]; k++) name[k] = (char)lc(name[k]); w = name; }
+            if (web_nanchors < 2048) { web_anchors[web_nanchors].hash = web_hash(w, (int)strlen(w)); web_anchors[web_nanchors++].at = web_tlen; }
+        }
+        if (!strcmp(t, "br") || !strcmp(t, "hr")) {
+            if (t[0] == 'h' || bx.clr || web_attr(a, an, "clear", v, sizeof v)) {
+                if (t[0] == 'b') { bx.disp = d_block; bx.clr = 1; }
+                web_open(t, a, an, cls, id, &st, &bx);
+                web_box_end(depth);
+            } else {
+                while (web_txt >= 0 && web_tlen > web_nd[web_txt].a && web_last() == ' ') web_tlen--;
+                web_raw('\n');
+            }
+        } else if (!strcmp(t, "img")) web_img_tag(a, an, &st, &bx);
+        else if (!strcmp(t, "form")) web_form_tag(t, 0, s, n, as, an, i);
+        else if (ctl) {
+            int box = bx.disp >= d_block || bx.flt;
+            web_ctl_w = bx.w == w_auto ? 0 : w_is_pct(bx.w) ? (t[0] == 'b' ? 0 : w_of(bx.w, 800)) : bx.w;
+            if (web_ctl_w < 24) web_ctl_w = 0;
+            if (box) {                                // on a line of its own, or floating
+                bx.bg = -1; bx.w = bx.h = bx.maxw = w_auto; bx.disp = d_block;
+                for (int k = 0; k < 4; k++) bx.p[k] = bx.b[k] = 0;
+                web_open(t, a, an, cls, id, &st, &bx);
+            }
+            i = web_form_tag(t, 0, s, n, as, an, i);
+            if (box) web_box_end(depth);
+        }
+        web_el_void();
+        if (!strcmp(t, "a")) {
+            static char href[web_url_max];
+            if (open_link >= 0) {                     // close the previous link
+                web_links[open_link].b = web_tlen;
+                if (web_links[open_link].b > web_links[open_link].a) web_nlinks++;
+                open_link = -1;
+            }
+            if (web_nlinks < web_links_max && web_attr(a, an, "href", href, sizeof href) && web_hlen + (int)strlen(href) + 1 < web_hrefs_cap) {
+                open_link = web_nlinks;
+                web_links[open_link].a = web_tlen;
+                web_links[open_link].h = web_hstr(href);
+            }
+        }
     }
     if (open_link >= 0) { web_links[open_link].b = web_tlen; if (web_links[open_link].b > web_links[open_link].a) web_nlinks++; }
     while (web_nostk) { int sp = wj->ostk[--web_nostk].span; if (sp >= 0) wj->spans[sp].b = web_tlen; }
+    web_build_end();
+    if (!body && !plain) for (int i = 0; i < 4; i++) web_nd[0].p[i] = 8;   // no <body>: its margin all the same
     web_text[web_tlen] = 0;
-    if (web_ncolr && web_colr[web_ncolr - 1].b == -1) web_colr[web_ncolr - 1].b = web_tlen;
-    web_lines_cols = -1;
 }
 
-static void web_cat(char* d, const char* s) { int n = (int)strlen(d); while (*s && n < 255) d[n++] = *s++; d[n] = 0; }
+static void web_cat(char* d, const char* s) { int n = (int)strlen(d); while (*s && n < web_url_max - 1) d[n++] = *s++; d[n] = 0; }   // d: web_url_max bytes
 
 
 // a link's href, relative to the page shown -> an address we can load ("" = can't)
@@ -3066,26 +2788,26 @@ static void web_resolve(const char* href, char* out) {
     int sec = !memcmp(web_cur, "https://", 8);        // the page's own scheme, for "//host/..." links
     if (!memcmp(href, "http://", 7) || !memcmp(href, "https://", 8)) web_cat(out, href);
     else if (href[0] == '/' && href[1] == '/') { strcpy(out, sec ? "https:" : "http:"); web_cat(out, href); }
-    else if (href[0] == '#' || !href[0]) return;
+    else if (!href[0]) return;
     else {
         for (const char* c = href; *c && *c != '/' && *c != '?'; c++) if (*c == ':') return;   // mailto:, javascript: ...
         if (memcmp(web_cur, "http://", 7) && !sec) return;
         int origin = 7 + sec; while (web_cur[origin] && web_cur[origin] != '/') origin++;
         int keep;
         if (href[0] == '/') keep = origin;
+        else if (href[0] == '#') keep = (int)strlen(web_cur);
         else if (href[0] == '?') { keep = origin; while (web_cur[keep] && web_cur[keep] != '?') keep++; }
         else { keep = origin; for (int i = origin; web_cur[i] && web_cur[i] != '?'; i++) if (web_cur[i] == '/') keep = i + 1; }
         memcpy(out, web_cur, (uint32_t)keep); out[keep] = 0;
-        if (href[0] != '/' && href[0] != '?' && keep == origin) web_cat(out, "/");
+        if (href[0] != '/' && href[0] != '?' && href[0] != '#' && keep == origin) web_cat(out, "/");
         web_cat(out, href);
     }
-    for (int i = 0; out[i]; i++) if (out[i] == '#') { out[i] = 0; break; }
     // duckduckgo's result links go through duckduckgo.com/l/?uddg=<the address>: go straight there
     const char* u = !memcmp(out, "https://duckduckgo.com/l/?", 26) ? out + 26 : 0;
     while (u && *u && memcmp(u, "uddg=", 5)) { while (*u && *u != '&') u++; if (*u) u++; }
     if (u && *u) {
-        char t[256]; int n = 0;
-        for (u += 5; *u && *u != '&' && n < 255; u++) {
+        char t[web_url_max]; int n = 0;
+        for (u += 5; *u && *u != '&' && n < web_url_max - 1; u++) {
             int h = u[0] == '%' && u[1] && u[2] ? (lc(u[1]) <= '9' ? u[1] - '0' : lc(u[1]) - 87) * 16 + (lc(u[2]) <= '9' ? u[2] - '0' : lc(u[2]) - 87) : -1;
             if (h >= 0) { t[n++] = (char)h; u += 2; } else t[n++] = *u == '+' ? ' ' : *u;
         }
@@ -3099,12 +2821,12 @@ static void web_from_input(const char* in, char* out) {
     int dot = 0, space = 0;
     for (const char* c = in; *c; c++) { if (*c == '.') dot = 1; if (*c == ' ') space = 1; }
     out[0] = 0;
-    if (!memcmp(in, "https://", 8) || !memcmp(in, "http://", 7)) web_cat(out, in);
+    if (!memcmp(in, "https://", 8) || !memcmp(in, "http://", 7) || !memcmp(in, "about:", 6)) web_cat(out, in);
     else if (dot && !space) { strcpy(out, "http://"); web_cat(out, in); }
     else {
         strcpy(out, "https://html.duckduckgo.com/html/?q=");
         int n = (int)strlen(out);
-        for (const char* c = in; *c && n < 250; c++) {
+        for (const char* c = in; *c && n < web_url_max - 4; c++) {
             if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9')) out[n++] = *c;
             else if (*c == ' ') out[n++] = '+';
             else { out[n++] = '%'; out[n++] = "0123456789ABCDEF"[(uint8_t)*c >> 4]; out[n++] = "0123456789ABCDEF"[*c & 15]; }
@@ -3127,12 +2849,14 @@ static const char web_start[] =
     "<p>http:// and https:// sites open directly; https certificates are checked against mozilla's list "
     "of trusted authorities. searches go to duckduckgo (its version without javascript).</p>"
     "<ul><li><a href=\"https://html.duckduckgo.com/html/\">duckduckgo</a> - search the web"
+    "<li><a href=\"https://en.wikipedia.org/wiki/Main_Page\">wikipedia</a> - the encyclopedia"
+    "<li><a href=\"https://news.ycombinator.com/\">hacker news</a> - computer news"
     "<li><a href=\"http://68k.news/\">68k.news</a> - news headlines"
     "<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">info.cern.ch</a> - the first website"
     "<li><a href=\"http://example.com/\">example.com</a>"
     "<li><a href=\"http://neverssl.com/\">neverssl.com</a></ul>"
-    "<p>keys: up / down / page up / page down / home / end scroll, esc undoes typing in the bar. "
-    "click a blue link to follow it, click the scroll bar to page.</p>"
+    "<p>keys: up / down / page up / page down / home / end scroll, esc stops loading and undoes typing in the bar. "
+    "click a blue link to follow it, drag the scroll bar or use the wheel.</p>"
     "<p>buttons: &lt; back, &gt; forward, r reload, h this page, * bookmark. ctrl+f finds words in the page, ctrl+l goes to the bar, ctrl+r reloads, ctrl+d bookmarks.</p>";
 
 static void web_show_start(void);
@@ -3147,14 +2871,16 @@ static void web_init(struct Win* w) {
             wj = (struct web_js_tables*)b;                      b += ((uint32_t)sizeof *wj + 15) & ~15u;
             n -= b - ram_free_base;
         }
-        web_page_cap = (int)(n / 100 * 25);                         web_page = (char*)b;  b += (uint32_t)web_page_cap;
-        web_text_max = (int)(n / 100 * 15);                         web_text = (char*)b;  b += (uint32_t)web_text_max;
-        web_sty = (uint8_t*)b;                                                            b += (uint32_t)web_text_max;
-        web_colr_max = (int)(n / 100 * 5 / sizeof(struct web_link)); web_colr = (struct web_link*)b; b += (uint32_t)web_colr_max * sizeof(struct web_link);
-        web_lines_cap = (int)(n / 100 * 15 / sizeof(int));          web_lines = (int*)b;  b += (uint32_t)web_lines_cap * sizeof(int);
-        web_links_max = (int)(n / 100 * 10 / sizeof(struct web_link)); web_links = (struct web_link*)b; b += (uint32_t)web_links_max * sizeof(struct web_link);
-        web_hrefs_cap = (int)(n / 100 * 10);                        web_hrefs = (char*)b;  b += (uint32_t)web_hrefs_cap;
-        web_pool_cap = n / 100 * 5;                // the shares add up to 100%                                web_pool = (uint8_t*)b;
+        #define PART(p, cap, type, pct) cap = (int)(n / 100 * pct / sizeof(type)); p = (type*)b; b += ((uint32_t)cap * sizeof(type) + 15) & ~15u
+        PART(web_page, web_page_cap, char, 20);       // the shares add up to 99%: the 15s above need a little
+        PART(web_text, web_text_max, char, 8);
+        PART(web_nd, web_nd_max, struct web_node, 14);
+        PART(web_runs, web_runs_max, struct web_run, 5);
+        PART(web_ln, web_ln_max, struct web_line, 10);
+        PART(web_links, web_links_max, struct web_link, 4);
+        PART(web_hrefs, web_hrefs_cap, char, 6);
+        PART(web_pool, web_pool_cap, uint8_t, 32);
+        #undef PART
     }
     if (!web_tlen && !web_cur[0]) web_show_start();
     web_title_set(w);
@@ -3178,7 +2904,7 @@ static void web_bm_toggle(void) {
     if (!f) { vfs_touch(web_bm_file); f = vfs_lookup(web_bm_file); }
     if (!f || f->is_dir || !vfs_can_write(f)) { strcpy(web_status, "can't write ~/bookmarks.txt"); return; }
     int n = (int)strlen(f->data), at = web_bm_line(f->data, web_cur);
-    char* t = (char*)kmalloc((size_t)n + 400);
+    char* t = (char*)kmalloc((size_t)n + 2 * web_url_max + 40);
     if (!t) { strcpy(web_status, "out of memory"); return; }
     memcpy(t, f->data, (uint32_t)n);
     if (at >= 0) {
@@ -3198,7 +2924,7 @@ static void web_bm_toggle(void) {
 }
 
 static void web_show_start(void) {
-    web_js_on = 0;
+    web_js_on = web_doc_on = 0;
     int n = (int)sizeof web_start - 1;
     memcpy(web_page, web_start, (uint32_t)n);
     struct FSNode* f = vfs_lookup(web_bm_file);
@@ -3211,7 +2937,7 @@ static void web_show_start(void) {
             for (int part = 0; part < 2; part++) {
                 PUT(part ? "\">" : "<li><a href=\"");
                 if (part && *e == ' ' && end > e + 1) { a = e + 1; b = end; }
-                for (const char* c = a; c < b && c - a < 300; c++) { if (*c == '<') PUT("&lt;"); else if (*c == '&') PUT("&amp;"); else if (*c == '"') PUT("&quot;"); else web_page[n++] = *c; }
+                for (const char* c = a; c < b && c - a < web_url_max; c++) { if (*c == '<') PUT("&lt;"); else if (*c == '&') PUT("&amp;"); else if (*c == '"') PUT("&quot;"); else web_page[n++] = *c; }
             }
             PUT("</a>");
             p = *end ? end + 1 : end;
@@ -3220,52 +2946,79 @@ static void web_show_start(void) {
         #undef PUT
     }
     web_html(web_page, n);
-    web_cur[0] = 0; web_set_addr(""); web_scroll = 0;
+    web_cur[0] = 0; web_set_addr(""); web_scroll = web_want = 0; web_frag[0] = 0;
     strcpy(web_status, "ready");
 }
 
-static void web_push(char st[16][256], int* n, const char* u) {   // full: forgets the oldest
-    if (*n == 16) { for (int i = 1; i < 16; i++) strcpy(st[i - 1], st[i]); (*n)--; }
-    strcpy(st[(*n)++], u);
+static void web_push(struct web_past* st, int* n) {     // remembers the page shown; full: forgets the oldest
+    if (*n == 16) { memmove(st, st + 1, 15 * sizeof *st); (*n)--; }
+    strcpy(st[*n].url, web_cur); st[(*n)++].y = web_scroll;
+}
+static void web_stop(void) { if (web_loading) net_fetch_stop(); web_loading = 0; }
+// a page grows while its styles and images arrive: keeps the place the user asked for in view, until they scroll
+static void web_settle(struct Win* w) {
+    if (!w || (!web_want && !web_frag[0])) return;
+    web_layout(w);
+    if (web_want) web_scroll = web_want;
+    else {
+        uint32_t h = web_hash(web_frag, (int)strlen(web_frag));
+        int i = 0; while (i < web_nanchors && web_anchors[i].hash != h) i++;
+        if (i < web_nanchors) web_scroll = web_y_of(web_anchors[i].at) - 4;
+        else if (!strcmp(web_frag, "top")) web_scroll = 0;
+    }
+    web_clamp(w);
 }
 static void web_go(struct Win* w, const char* url, int push) {
-    char* u = web_fetch_url;
-    int n = 0;
-    if (web_loading == 1) { strcpy(web_status, "still loading the last page..."); inv_win(w); return; }
-    while (url[n] && n < 255) { u[n] = url[n]; n++; }
+    static char u[web_url_max];
+    char frag[64];
+    int n = 0, f = 0;
+    for (; url[n] && url[n] != '#' && n < web_url_max - 1; n++) u[n] = url[n];
     u[n] = 0;
+    if (url[n] == '#') for (n++; url[n] && f < 63; n++) frag[f++] = (char)lc(url[n]);
+    frag[f] = 0;
     if (!u[0]) return;
+    if (f && !strcmp(u, web_cur) && !web_body_on) {   // another part of the same page
+        if (push) { web_push(web_hist, &web_hn); web_fn = 0; }
+        strcpy(web_frag, frag); web_want = 0;
+        web_settle(w); inv_win(w);
+        return;
+    }
+    web_stop();
     if (!strcmp(u, "about:console") && wj) {
-        if (push && web_cur[0]) { web_push(web_hist, &web_hn, web_cur); web_fn = 0; }
+        if (push && web_cur[0]) { web_push(web_hist, &web_hn); web_fn = 0; }
         web_show_console(); web_title_set(w); inv_all(); return;
     }
-    if (push && web_cur[0]) {
-        web_push(web_hist, &web_hn, web_cur);
-    }
-    if (push) web_fn = 0;
+    if (push) { if (web_cur[0]) web_push(web_hist, &web_hn); web_fn = 0; }
+    strcpy(web_frag, frag); web_want = 0;
     web_find_len = 0;
     web_set_addr(u);
     n = 0; web_status[0] = '\0';
     sb_str(web_status, &n, "loading "); sb_str(web_status, &n, u);
     inv_win(w);
     web_img_next = web_nimgs; web_sheet_next = web_nsheets;   // stop loading this page's images and stylesheets
-    if (web_loading) { strcpy(web_pending, u); return; }   // an image is mid-download: start when it's done
-    web_loading = web_body_on ? net_fetch_post(u, web_body, web_page, web_page_cap) : net_fetch_start(u, web_page, web_page_cap);
+    strcpy(web_fetch_url, u);
+    web_loading = web_body_on ? net_fetch_post(web_fetch_url, web_body, web_page, web_page_cap) : net_fetch_start_page(web_fetch_url, web_page, web_page_cap);
     web_body_on = 0;
     web_last_got = 0; web_last_shown = pit_ticks;
 }
 
 // the bar's buttons: 0 back, 1 forward, 2 reload, 3 the start page, 4 bookmark this page or not
 static void web_button(struct Win* w, int b) {
+    static struct web_past to;
     inv_win(w);
     if (b == 4) { web_bm_toggle(); return; }
-    if (web_loading == 1) { strcpy(web_status, "still loading the last page..."); return; }
-    if (b == 0 && web_hn) { if (web_cur[0]) web_push(web_fwd, &web_fn, web_cur); web_go(w, web_hist[--web_hn], 0); }
-    else if (b == 1 && web_fn) { if (web_cur[0]) web_push(web_hist, &web_hn, web_cur); web_go(w, web_fwd[--web_fn], 0); }
-    else if (b == 2 && web_cur[0]) web_go(w, web_cur, 0);
+    if ((b == 0 && web_hn) || (b == 1 && web_fn)) {
+        to = b ? web_fwd[--web_fn] : web_hist[--web_hn];
+        if (web_cur[0]) { if (b) web_push(web_hist, &web_hn); else web_push(web_fwd, &web_fn); }
+        if (!strcmp(to.url, web_cur)) { web_stop(); web_scroll = to.y; web_frag[0] = 0; web_want = 0; web_set_addr(web_cur); web_clamp(w); return; }   // another part of this page
+        web_go(w, to.url, 0);
+        web_want = to.y;
+    }
+    else if (b == 2 && web_cur[0]) { int y = web_scroll; web_go(w, web_cur, 0); web_want = y; }
     else if (b == 3) {
-        if (web_cur[0]) { web_push(web_hist, &web_hn, web_cur); web_fn = 0; }
-        web_pending[0] = 0; web_find_len = 0;
+        web_stop();
+        if (web_cur[0]) { web_push(web_hist, &web_hn); web_fn = 0; }
+        web_find_len = 0;
         web_show_start(); web_title_set(w); inv_all();
     }
 }
@@ -3282,7 +3035,7 @@ static void web_img_done(int k, int len) {
         web_imgs[k].px = out; web_imgs[k].w = w; web_imgs[k].h = h; web_imgs[k].state = 1;
         web_pool_used = ((web_pool_used + 3) & ~3u) + (uint32_t)(w * h * 4);
     }
-    web_lines_cols = -1;                              // its height may have changed
+    web_lay_w = -1;                                   // its height may have changed
 }
 
 // the fetch finished: show the page (or what went wrong)
@@ -3292,10 +3045,10 @@ static void web_done(struct Win* w, int len, const char* err) {
     strcpy(web_cur, u);
     web_set_addr(u);
     web_sel = 1;                                      // typing replaces the address: the bar is the only text field
-    web_js_on = 0;                                    // the last page's scripts stop
+    web_js_on = web_doc_on = 0;                       // the last page's scripts stop
     web_css_reset();
     if (len < 0) {
-        static char msg[200];
+        static char msg[web_url_max];
         strcpy(msg, "<title>error</title><h2>could not load the page</h2><p>"); web_cat(msg, err); web_cat(msg, "</p>");
         web_html(msg, (int)strlen(msg));
         n = 0; web_status[0] = '\0'; sb_str(web_status, &n, "failed: "); sb_str(web_status, &n, err);
@@ -3305,9 +3058,14 @@ static void web_done(struct Win* w, int len, const char* err) {
         sb_num(web_status, &n, (uint32_t)len); sb_str(web_status, &n, " bytes");
         if (len >= web_page_cap - 1) sb_str(web_status, &n, " (page cut short: out of memory)");
         web_scroll = 0;
+        const uint8_t* m = (const uint8_t*)web_page;
+        int zeros = 0; for (int i = 0; i < len && i < 512; i++) zeros |= !m[i];
+        if (len > 8 && ((m[0] == 0xFF && m[1] == 0xD8) || !memcmp(m + 1, "PNG", 3))) { strcpy(web_page, "<body style=\"text-align:center\"><img src=\""); web_cat(web_page, u); strcpy(web_page + strlen(web_page), "\">"); len = (int)strlen(web_page); }
+        else if (zeros) { strcpy(web_page, "<h2>this is a file, not a web page</h2><p>the browser can't show it.</p>"); len = (int)strlen(web_page); }
         web_js_start(len);                            // renders it, then runs its scripts
     }
     web_scroll = 0;
+    web_settle(w);
     if (w) web_title_set(w);
     inv_all();                                        // the title shows in the taskbar too
 }
@@ -3319,23 +3077,17 @@ static void web_poll(void) {
     for (int i = 0; i < win_max; i++) if (wins[i].used && wins[i].type == win_web) w = &wins[i];
     if (web_js_on) web_js_timers();
     if (!web_loading) {
-        if (web_pending[0]) {                         // a page was asked for while an image loaded
-            strcpy(web_fetch_url, web_pending); web_pending[0] = 0;
-            web_loading = web_body_on ? net_fetch_post(web_fetch_url, web_body, web_page, web_page_cap) : net_fetch_start(web_fetch_url, web_page, web_page_cap);
-            web_body_on = 0;
-            web_last_got = 0; web_last_shown = pit_ticks;
-            return;
-        }
-        if (w && web_js_on && web_sheet_next < web_nsheets) {   // stylesheets first. js off: the page's html isn't kept, so it can't be drawn again
+        if (w && web_doc_on && web_sheet_next < web_nsheets) {   // stylesheets first
             strcpy(web_img_url, web_sheets[web_sheet_next++]);   // a copy: a redirect changes it
             if (net_fetch_start(web_img_url, web_page, web_page_cap)) web_loading = 4;
+            int n = 0; sb_str(web_status, &n, "styles: "); sb_num(web_status, &n, (uint32_t)web_sheet_next); sb_str(web_status, &n, " of "); sb_num(web_status, &n, (uint32_t)web_nsheets);
             return;
         }
         while (web_img_next < web_nimgs && web_imgs[web_img_next].state) web_img_next++;   // loaded before a script's change
         if (!w || web_img_next >= web_nimgs) return;
         web_resolve(web_hrefs + web_imgs[web_img_next].src, web_img_url);
         if (!web_img_url[0]) {                        // a kind of address we can't load
-            web_imgs[web_img_next++].state = 2; web_lines_cols = -1; inv_win(w); return;
+            web_imgs[web_img_next++].state = 2; web_lay_w = -1; inv_win(w); return;
         }
         web_loading = net_fetch_start(web_img_url, web_page, web_page_cap) ? 2 : 0;
         return;
@@ -3353,9 +3105,12 @@ static void web_poll(void) {
     web_loading = 0;
     if (kind == 1) { web_done(w, len, err); return; }
     if (kind == 4) {
-        if (!web_js_on || web_pending[0] || len <= 0 || err[0]) return;
-        web_css_linked(web_page, len);
+        if (!web_doc_on) return;
+        if (len > 0 && !err[0]) web_css_linked(web_page, len);
+        if (web_sheet_next < web_nsheets) { if (w) inv(cl_x(w), cl_y(w) + cl_h(w) - web_status_h, cl_w(w), web_status_h); return; }   // drawn again once all are here
+        strcpy(web_status, "done");
         web_rerender();
+        web_settle(w);
         if (w) inv_win(w);
         return;
     }
@@ -3369,65 +3124,12 @@ static void web_poll(void) {
     }
     if (web_img_next < web_nimgs) {                   // not cancelled by a new page
         web_img_done(web_img_next++, len);
+        web_settle(w);
         int n = 0; web_status[0] = '\0';
         sb_str(web_status, &n, "images: "); sb_num(web_status, &n, (uint32_t)web_img_next);
         sb_str(web_status, &n, " of "); sb_num(web_status, &n, (uint32_t)web_nimgs);
         if (w) inv_win(w);
     }
-}
-
-// ---- layout: the page is wrapped to the window width on every draw
-static int web_cols(const struct Win* w) { int c = (cl_w(w) - 16 - web_sb_w) / 8; return c < 10 ? 10 : c; }
-static int web_view_rows(const struct Win* w) { int r = (cl_h(w) - web_bar_h - web_status_h - 8) / 16; return r < 1 ? 1 : (r > 160 ? 160 : r); }
-
-// one wrapped line starting at p: returns its length, *next = where the following line starts
-static int web_line(int p, int cols, int* next) {
-    if (p < web_tlen && (web_sty[p] & s_big)) cols /= 2;   // a big heading: double-size letters
-    int e = p;
-    while (e < web_tlen && web_text[e] != '\n' && e - p < cols) e++;
-    if (e >= web_tlen || web_text[e] == '\n') { *next = e + 1; return e - p; }
-    int b = e;
-    while (b > p && web_text[b] != ' ') b--;           // too long: break at the last space
-    if (b > p) { *next = b + 1; return b - p; }
-    *next = e;
-    return e - p;
-}
-
-// an image's size on screen: shrunk to fit the window. 0 = size not known yet (or failed)
-static int web_img_size(int k, int cols, int* dw, int* dh) {
-    int w = web_imgs[k].w, h = web_imgs[k].h;
-    if (web_imgs[k].state == 2 || w <= 0 || h <= 0) return 0;
-    if (w > cols * 8) { h = h * cols * 8 / w; w = cols * 8; }
-    if (dw) *dw = w;
-    *dh = h;
-    return 1;
-}
-
-// the wrapped lines' start offsets, rebuilt only when the page or the window width changes
-static void web_layout(const struct Win* w) {
-    int cols = web_cols(w), next;
-    if (cols == web_lines_cols) return;
-    web_lines_cols = cols;
-    web_nlines = 0;
-    int im = 0;
-    for (int p = 0; p < web_tlen && web_nlines < web_lines_cap; p = next) {
-        web_line(p, cols, &next);
-        int rows = (web_sty[p] & s_big) ? 2 : 1;
-        if (web_text[p] == '\1') {                    // an image: as many rows as it is tall
-            while (im < web_nimgs && web_imgs[im].at < p) im++;
-            int dh;
-            if (im < web_nimgs && web_img_size(im, cols, (int*)0, &dh)) rows = (dh + 15) / 16 + 1;
-        }
-        while (rows-- && web_nlines < web_lines_cap) web_lines[web_nlines++] = p;
-    }
-}
-
-static int web_total(const struct Win* w) { web_layout(w); return web_nlines; }
-
-static void web_clamp(const struct Win* w) {
-    int max = web_total(w) - web_view_rows(w);
-    if (web_scroll > max) web_scroll = max;
-    if (web_scroll < 0) web_scroll = 0;
 }
 
 enum { web_ax = 146 };                                // where the address starts, after five buttons
@@ -3436,34 +3138,13 @@ static void web_btn(int x, int y, const char* label, uint32_t c) {
     gfx_bevel(x, y, 24, 22, col_hi, col_dk);
     gfx_text(x + (24 - gfx_text_w(label)) / 2, y + 3, label, c, gfx_none);
 }
-
-static void web_draw_ctl(int c, int x, int y, int wpx) {
-    int t = web_ctls[c].type;
-    const char* v = web_fval[c];
-    gfx_clip_push(x, y, wpx, 16);
-    if (t == f_submit || t == f_button) {
-        const char* label = web_ctls[c].opt0 >= 0 ? web_hrefs + web_ctls[c].opt0 : v;
-        gfx_fill(x, y, wpx, 16, col_face);
-        gfx_bevel(x, y, wpx, 16, col_hi, col_dk);
-        gfx_text_mono(x + (wpx - (int)strlen(label) * 8) / 2, y, label, col_black, gfx_none);
-    } else if (t == f_check || t == f_radio) {
-        gfx_text_mono(x, y, t == f_check ? (web_ctls[c].checked ? "[x]" : "[ ]") : (web_ctls[c].checked ? "(*)" : "( )"), col_black, gfx_none);
-    } else {
-        gfx_fill(x, y, wpx, 16, col_white);
-        gfx_frame(x, y, wpx, 16, web_focus == c ? col_sel : col_lo);
-        if (t == f_select) {
-            if (web_ctls[c].nopt) gfx_text_mono(x + 4, y, web_opt(c, web_ctls[c].sel, 1), col_black, gfx_none);
-            gfx_fill(x + wpx - 14, y + 1, 13, 14, col_face);
-            gfx_text(x + wpx - 12, y, "v", col_black, gfx_none);
-        } else {
-            char shown[web_fval_len];
-            int n = (int)strlen(v), fit = (wpx - 10) / 8, from = n > fit ? n - fit : 0;
-            for (int i = from; i <= n; i++) shown[i - from] = (t == f_pass && v[i]) ? '*' : v[i];
-            gfx_text_mono(x + 3, y, shown, col_black, gfx_none);
-            if (web_focus == c && ((pit_ticks / 50) & 1) == 0) gfx_fill(x + 3 + (n - from) * 8, y + 1, 2, 14, col_black);
-        }
-    }
-    gfx_clip_pop();
+static int web_thumb(const struct Win* w, int* y) {   // the scroll bar's thumb: its height (0: nothing to scroll), *y from the bar's top
+    int ph = web_view_h(w);
+    if (web_h <= ph) return 0;
+    int th = web_part(ph, ph, web_h);
+    if (th < 24) th = 24;
+    *y = web_part(ph - th, web_scroll, web_h - ph);
+    return th;
 }
 
 static void draw_web(struct Win* w) {
@@ -3479,103 +3160,19 @@ static void draw_web(struct Win* w) {
     int ax = ox + web_ax, aw = cw - web_ax - 6;
     gfx_fill(ax, oy + 4, aw, 22, col_white);
     gfx_bevel(ax, oy + 4, aw, 22, col_lo, col_hi);
-    int fit = (aw - 12) / 8, from = web_alen > fit ? web_alen - fit : 0;
-    if (web_sel && web_alen) gfx_fill(ax + 4, oy + 7, (web_alen - from) * 8, 16, col_sel);
+    int fit = (aw - 12) / 8, from = web_alen > fit && !web_sel ? web_alen - fit : 0, shown = web_alen - from > fit ? fit : web_alen - from;
+    if (web_sel && web_alen) gfx_fill(ax + 4, oy + 7, shown * 8, 16, col_sel);
+    gfx_clip_push(ax + 2, oy + 4, aw - 4, 22);
     gfx_text_mono(ax + 4, oy + 7, web_addr + from, web_sel ? col_white : col_black, gfx_none);
-    if (web_focus == -1 && ((pit_ticks / 50) & 1) == 0) gfx_fill(ax + 4 + (web_alen - from) * 8, oy + 7, 2, 16, col_black);
-
-    // the page
-    int py = oy + web_bar_h, ph = ch - web_bar_h - web_status_h;
-    gfx_fill(ox, py, cw, ph, col_white);
-    web_clamp(w);
-    int cols = web_cols(w), rows = web_view_rows(w), next;
-    int p = web_scroll < web_nlines ? web_lines[web_scroll] : web_tlen;
-    int li = 0, hi = web_nlinks;                      // first link that ends after p (links are in text order)
-    while (li < hi) { int m = (li + hi) / 2; if (web_links[m].b <= p) li = m + 1; else hi = m; }
-    int ci = 0; hi = web_ncolr;                       // first colour span that ends after p
-    while (ci < hi) { int m = (ci + hi) / 2; if (web_colr[m].b <= p) ci = m + 1; else hi = m; }
-    web_rows = 0;
-    int im = 0;
-    gfx_clip_push(ox, py, cw - web_sb_w, ph);
-    for (int r = 0; r < rows && web_scroll + r < web_nlines; r++) {
-        int line = web_scroll + r;
-        p = web_lines[line];
-        int len = web_line(p, cols, &next), first = line;
-        while (first > 0 && web_lines[first - 1] == p) first--;
-        int big = (web_sty[p] & s_big) ? 2 : 1, cw8 = 8 * big;
-        int xoff = (web_sty[p] & s_center) ? (cols * 8 - len * cw8) / 2 : 0;
-        if (xoff < 0) xoff = 0;
-        web_row_off[r] = p; web_row_len[r] = len; web_row_x[r] = ox + 8 + xoff; web_row_cw[r] = cw8; web_rows = r + 1;
-        if (web_text[p] == '\1') {                    // image rows: draw it once, at its first row
-            while (im < web_nimgs && web_imgs[im].at < p) im++;
-            if (im >= web_nimgs) continue;
-            int dw = 0, dh, y = py + 4 + (r - (line - first)) * 16;
-            if (r && line != first) continue;
-            int ix = ox + 8;
-            if ((web_sty[p] & s_center) && web_img_size(im, cols, &dw, &dh)) ix += (cols * 8 - dw) / 2;
-            if (web_imgs[im].state == 1 && web_img_size(im, cols, &dw, &dh)) gfx_image(ix, y, dw, dh, web_imgs[im].px, web_imgs[im].w, web_imgs[im].h);
-            else {                                    // not here (yet): a box with the alt text
-                const char* alt = web_hrefs + web_imgs[im].alt;
-                int bw = web_img_size(im, cols, &dw, &dh) ? dw : (int)strlen(alt) * 8 + 24;
-                if (!web_img_size(im, cols, &dw, &dh)) dh = 16;
-                gfx_frame(ox + 8, y, bw, dh, col_lo);
-                gfx_text(ox + 12, y, alt[0] ? alt : (web_imgs[im].state ? "image" : "..."), col_text_dim, gfx_none);
-                dw = bw;
-            }
-            for (int q = r; q < rows && web_scroll + q < web_nlines && web_lines[web_scroll + q] == p; q++) {
-                web_row_off[q] = p; web_row_len[q] = dw / 8 + 1;   // clicks on the image hit its link
-                web_row_x[q] = ix; web_row_cw[q] = 8;
-            }
-            continue;
-        }
-        if (line != first) {                          // second row of a big line: drawn with the first
-            if (r) continue;
-            web_row_x[r] = ox + 8 + xoff;
-        }
-        int gy = py + 4 + (r - (line - first)) * 16;
-        while (ci < web_ncolr && web_colr[ci].b <= p) ci++;
-        for (int k = 0; k < len; k++) {
-            int o = p + k;
-            if (web_text[o] == '\2') {                // a form control: draw this row's part of it
-                int c = 0;
-                while (c < web_nctls && web_ctls[c].b <= o) c++;
-                if (c >= web_nctls) continue;
-                int e = web_ctls[c].b < p + len ? web_ctls[c].b : p + len;
-                web_draw_ctl(c, ox + 8 + xoff + k * cw8, gy, (e - o) * cw8);
-                k += e - o - 1;
-                continue;
-            }
-            while (li < web_nlinks && web_links[li].b <= o) li++;
-            while (ci < web_ncolr && web_colr[ci].b <= o) ci++;
-            int in_link = li < web_nlinks && web_links[li].a <= o;
-            uint32_t fg = in_link ? col_link : (ci < web_ncolr && web_colr[ci].a <= o) ? (uint32_t)web_colr[ci].h : col_black;
-            int gx = ox + 8 + xoff + k * cw8, st = web_sty[o];
-            char ch2[2] = { web_text[o], 0 };
-            if (o >= web_find_at && o < web_find_at + web_find_len) gfx_fill(gx, gy, cw8, 16 * big, 0xFFD34D);   // ctrl+f's match
-            for (int b = 0; b <= ((st & s_bold) ? 1 : 0); b++) {   // bold: drawn twice, a pixel apart
-                if (st & s_ital) {                    // italic: the top half leans right
-                    gfx_clip_push(0, gy, gfx_w, 8 * big);
-                    gfx_text_scaled(gx + b + big, gy, ch2, fg, big);
-                    gfx_clip_pop();
-                    gfx_clip_push(0, gy + 8 * big, gfx_w, 8 * big);
-                    gfx_text_scaled(gx + b, gy, ch2, fg, big);
-                    gfx_clip_pop();
-                } else gfx_text_scaled(gx + b, gy, ch2, fg, big);
-            }
-            if (in_link) gfx_hline(gx, gy + 14 * big, cw8, col_link);
-        }
-    }
     gfx_clip_pop();
-    // scroll bar: the thumb shows which part of the page is visible
-    int sx = ox + cw - web_sb_w, total = web_total(w);
+    if (web_focus == -1 && ((pit_ticks / 50) & 1) == 0) gfx_fill(ax + 4 + shown * 8, oy + 7, 2, 16, col_black);
+
+    int py = oy + web_bar_h, ph = web_view_h(w), sx = ox + cw - web_sb_w, ty;
+    web_draw_page(w, ox, py, cw - web_sb_w, ph);
     gfx_fill(sx, py, web_sb_w, ph, col_face);
     gfx_vline(sx, py, ph, col_lo);
-    if (total > rows) {
-        int th = ph * rows / total, ty = py + (ph - (th < 12 ? 12 : th)) * web_scroll / (total - rows);
-        if (th < 12) th = 12;
-        gfx_fill(sx + 2, ty, web_sb_w - 3, th, col_face);
-        gfx_bevel(sx + 2, ty, web_sb_w - 3, th, col_hi, col_dk);
-    }
+    int th = web_thumb(w, &ty);
+    if (th) { gfx_fill(sx + 2, py + ty, web_sb_w - 3, th, col_face); gfx_bevel(sx + 2, py + ty, web_sb_w - 3, th, col_hi, col_dk); }
     // status line
     int sy = oy + ch - web_status_h;
     gfx_fill(ox, sy, cw, web_status_h, col_face);
@@ -3586,18 +3183,50 @@ static void draw_web(struct Win* w) {
         sb_str(t, &n, "find: "); sb_str(t, &n, web_find); sb_str(t, &n, "_    ");
         sb_str(t, &n, web_find[0] && !web_find_len ? "not found" : "(enter: next, esc: done)");
         gfx_text(ox + 6, sy + 2, t, col_black, gfx_none);
+    } else if (web_hover >= 0 && web_hover < web_nlinks) {   // where the link under the mouse goes
+        static char to[web_url_max];
+        const char* href = web_hrefs + web_links[web_hover].h;
+        web_resolve(href, to);
+        gfx_text(ox + 6, sy + 2, to[0] ? to : href, col_text_dim, gfx_none);
     } else gfx_text(ox + 6, sy + 2, web_status, col_text_dim, gfx_none);
     gfx_clip_pop();
 }
 
-static void web_page_by(struct Win* w, int d) { web_scroll += d; web_clamp(w); inv_win(w); }
+static void web_motion(void);
+static void web_page_by(struct Win* w, int d) { web_scroll += d; web_want = 0; web_frag[0] = 0; web_clamp(w); inv_win(w); web_motion(); }
+static void web_wheel(struct Win* w, int dz) {
+    if (web_pop >= 0) { web_pop_top += dz * 3; inv_win(w); }   // an open dropdown scrolls (drawing keeps it in range)
+    else web_page_by(w, web_scroll_box(mx - cl_x(w), my - cl_y(w) - web_bar_h + web_scroll, dz * 60) ? 0 : dz * 60);
+}
+static void web_drag(struct Win* w) {                 // the scroll bar's thumb follows the mouse
+    int ty, th = web_thumb(w, &ty), room = web_view_h(w) - th;
+    if (!th || room <= 0) return;
+    web_scroll = web_part(my - drag_dy - cl_y(w) - web_bar_h, web_h - web_view_h(w), room);
+    web_page_by(w, 0);
+}
+static void web_motion(void) {                        // the mouse moved: is it on a link?
+    int slot = win_at(mx, my), at = -1;
+    struct Win* w = web_win();
+    if (!w) return;
+    int ox = cl_x(w), py = cl_y(w) + web_bar_h;
+    if (slot >= 0 && &wins[slot] == w && web_pop < 0 && web_lay_w > 0 && in_rect(mx, my, ox, py, web_view_w(w), web_view_h(w))) {
+        int o = web_hit(mx - ox, my - py + web_scroll);
+        if (o >= 0) at = web_link_at(o);
+    }
+    if (web_pop >= 0) inv_win(w);
+    if (at != web_hover) { web_hover = at; inv(ox, cl_y(w) + cl_h(w) - web_status_h, cl_w(w), web_status_h); }
+}
 
 static void web_enc(char* q, int* n, int max, const char* s) {   // form url-encoding
-    for (; *s && *n < max - 4; s++) {
+    for (; *s && *n < max - 7; s++) {
         char c = *s;
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') q[(*n)++] = c;
         else if (c == ' ') q[(*n)++] = '+';
-        else { q[(*n)++] = '%'; q[(*n)++] = "0123456789ABCDEF"[(uint8_t)c >> 4]; q[(*n)++] = "0123456789ABCDEF"[c & 15]; }
+        else {
+            int b[2] = { (uint8_t)c, 0 };             // accents go out as utf-8. shortcut: not the few at 0x80-0x9f
+            if (b[0] >= 0xA0) { b[1] = 0x80 | (c & 63); b[0] = 0xC0 | (uint8_t)c >> 6; }
+            for (int i = 0; i < 2 && (!i || b[i]); i++) { q[(*n)++] = '%'; q[(*n)++] = "0123456789ABCDEF"[b[i] >> 4]; q[(*n)++] = "0123456789ABCDEF"[b[i] & 15]; }
+        }
     }
     q[*n] = 0;
 }
@@ -3605,7 +3234,7 @@ static void web_enc(char* q, int* n, int max, const char* s) {   // form url-enc
 // sends form f; btn = the submit button pressed (-1: enter in a field)
 static void web_submit(struct Win* w, int f, int btn) {
     if (f < 0) { strcpy(web_status, "this field isn't part of a form"); inv_win(w); return; }
-    static char q[1024];
+    static char q[sizeof web_body];
     int n = 0;
     q[0] = 0;
     for (int k = 0; k < web_nctls; k++) {
@@ -3615,12 +3244,13 @@ static void web_submit(struct Win* w, int f, int btn) {
         if ((t == f_check || t == f_radio) && !web_ctls[k].checked) continue;
         if (t == f_submit && k != btn) continue;
         if (t == f_select) { if (!web_ctls[k].nopt) continue; v = web_opt(k, web_ctls[k].sel, 0); }
+        if (n > (int)sizeof q - 16) break;
         if (n) q[n++] = '&';
         web_enc(q, &n, sizeof q, name);
         q[n++] = '=';
         web_enc(q, &n, sizeof q, v);
     }
-    char to[256];
+    char to[web_url_max];
     const char* act = web_forms[f].action >= 0 ? web_hrefs + web_forms[f].action : "";
     if (act[0]) web_resolve(act, to); else strcpy(to, web_cur);
     if (!to[0]) { strcpy(web_status, "can't send this form (its address isn't http)"); inv_win(w); return; }
@@ -3630,8 +3260,8 @@ static void web_submit(struct Win* w, int f, int btn) {
         return;
     }
     int u = 0;
-    while (to[u] && to[u] != '?') u++;
-    if (u + 1 + n > 255) { strcpy(web_status, "form too big to send"); inv_win(w); return; }
+    while (to[u] && to[u] != '?' && to[u] != '#') u++;
+    if (u + 1 + n > web_url_max - 1) { strcpy(web_status, "form too big to send"); inv_win(w); return; }
     to[u++] = '?';
     strcpy(to + u, q);
     web_go(w, to, 1);
@@ -3644,18 +3274,12 @@ static void web_submit(struct Win* w, int f, int btn) {
 // again by its id: one without an id gets id="__jsN". elements made with createElement wait in an
 // <xlimbo> at the end of web_doc, which is never shown. events reach handlers through a few lines of
 // javascript (web_prelude), which also fills in what pages expect (navigator, Promise, localStorage).
-// shortcut: no layout engine behind the dom: sizes and positions read as 0, css only changes colour,
-//           display and bold / italic, there is no canvas, and scripts can't fetch (fetch rejects).
+// shortcut: the dom doesn't see the layout: sizes and positions read as 0, there is no canvas, and scripts can't fetch (fetch rejects).
 enum { el_doc = 1, el_el, el_style, el_cls, el_loc };
 static int web_js_loaded, web_js_wpos = -1, web_js_ids, web_nel, web_render_gen;
-static char web_js_nav[256];                          // an address a script asked for: opened when it returns
+static char web_js_nav[web_url_max];                         // an address a script asked for: opened when it returns
 static JsVal web_docv, web_locv;
 static int web_log_len, web_ls_len;
-
-static struct Win* web_win(void) {
-    for (int i = 0; i < win_max; i++) if (wins[i].used && wins[i].type == win_web) return &wins[i];
-    return (struct Win*)0;
-}
 
 // ---- the console: what scripts log, and their errors (about:console shows it)
 static void web_log(const char* s, int n) {
@@ -3676,9 +3300,6 @@ static void web_js_err(void) {
     char b[200]; int n = 0; b[0] = 0;
     sb_str(b, &n, "error: "); sb_str(b, &n, m);
     web_log(b, n);
-    n = 0; web_status[0] = 0;
-    sb_str(web_status, &n, "script error: "); sb_str(web_status, &n, m);
-    web_status[sizeof web_status - 1] = 0;
 }
 
 // milliseconds since 1970: the cmos clock once, then the timer
@@ -4168,12 +3789,12 @@ static JsVal w_alert(JsVal th, JsVal* a, int n) {
 }
 static JsVal w_confirm(JsVal th, JsVal* a, int n) { w_alert(th, a, n); return js_bool(1); }   // shortcut: confirm says yes, prompt gives its default
 static JsVal w_prompt(JsVal th, JsVal* a, int n) { w_alert(th, a, n); return n > 1 ? a[1] : js_str("", 0); }
-static JsVal w_back(JsVal th, JsVal* a, int n) { (void)th; (void)a; (void)n; if (web_hn) strcpy(web_js_nav, web_hist[web_hn - 1]); return js_undef(); }
-static JsVal w_scrollto(JsVal th, JsVal* a, int n) { (void)th; web_scroll = n > 1 ? (int)js_toint(a[1]) / 16 : 0; return js_undef(); }
-static JsVal w_scrollby(JsVal th, JsVal* a, int n) { (void)th; web_scroll += n > 1 ? (int)js_toint(a[1]) / 16 : 0; return js_undef(); }
+static JsVal w_back(JsVal th, JsVal* a, int n) { (void)th; (void)a; (void)n; if (web_hn) strcpy(web_js_nav, web_hist[web_hn - 1].url); return js_undef(); }
+static JsVal w_scrollto(JsVal th, JsVal* a, int n) { (void)th; web_scroll = n > 1 ? (int)js_toint(a[1]) : 0; return js_undef(); }
+static JsVal w_scrollby(JsVal th, JsVal* a, int n) { (void)th; web_scroll += n > 1 ? (int)js_toint(a[1]) : 0; return js_undef(); }
 static JsVal w_open(JsVal th, JsVal* a, int n) {
     (void)th;
-    char h[256];
+    char h[web_url_max];
     if (n) { js_cstr(a[0], h, sizeof h); web_resolve(h, web_js_nav); }
     return js_null();
 }
@@ -4525,7 +4146,7 @@ static int el_get(JsVal th, int p, const char* key, JsVal* out) {
         if (strcmp(key, web_attr_props[i]) && !(!strcmp(key, "htmlFor") && !strcmp(web_attr_props[i], "for"))) continue;
         char* v = wj->scratch;
         if (!doc_attr(p, web_attr_props[i], v, 4096)) v[0] = 0;
-        if (!strcmp(key, "href") && v[0]) { char r[256]; web_resolve(v, r); if (r[0]) { *out = js_str(r, -1); return 1; } }
+        if (!strcmp(key, "href") && v[0]) { char r[web_url_max]; web_resolve(v, r); if (r[0]) { *out = js_str(r, -1); return 1; } }
         *out = js_str(v, -1); return 1;
     }
     return 0;
@@ -4646,14 +4267,14 @@ int js_host_set(int kind, int id, const char* key, JsVal v) {
             js_set(js_global(), "__cookie", add);
             return 1;
         }
-        if (!strcmp(key, "location") || !strcmp(key, "URL")) { char h[256]; js_cstr(v, h, sizeof h); web_resolve(h, web_js_nav); return 1; }
+        if (!strcmp(key, "location") || !strcmp(key, "URL")) { char h[web_url_max]; js_cstr(v, h, sizeof h); web_resolve(h, web_js_nav); return 1; }
         return 0;
     }
     if (kind == el_loc) {
-        char h[256];
+        char h[web_url_max];
         if (!strcmp(key, "href")) { js_cstr(v, h, sizeof h); web_resolve(h, web_js_nav); return 1; }
         if (!strcmp(key, "hash")) return 1;
-        if (!strcmp(key, "search")) { char q[256]; int n = 0; js_cstr(v, h, sizeof h); q[0] = 0; for (int i = 0; web_cur[i] && web_cur[i] != '?' && web_cur[i] != '#'; i++) q[n++] = web_cur[i]; q[n] = 0; if (h[0] != '?') web_cat(q, "?"); web_cat(q, h); strcpy(web_js_nav, q); return 1; }
+        if (!strcmp(key, "search")) { char q[web_url_max]; int n = 0; js_cstr(v, h, sizeof h); q[0] = 0; for (int i = 0; web_cur[i] && web_cur[i] != '?' && web_cur[i] != '#'; i++) q[n++] = web_cur[i]; q[n] = 0; if (h[0] != '?') web_cat(q, "?"); web_cat(q, h); strcpy(web_js_nav, q); return 1; }
     }
     return 0;
 }
@@ -4748,8 +4369,8 @@ static int web_js_globals(void) {
     web_locv = js_host(el_loc, 0);
     js_set(g, "document", web_docv);
     js_set(g, "location", web_locv);
-    js_set(g, "innerWidth", js_int(w ? web_cols(w) * 8 : 800));
-    js_set(g, "innerHeight", js_int(w ? web_view_rows(w) * 16 : 600));
+    js_set(g, "innerWidth", js_int(w ? web_view_w(w) : 800));
+    js_set(g, "innerHeight", js_int(w ? web_view_h(w) : 600));
     js_set(g, "outerWidth", js_int(w ? cl_w(w) : 800));
     js_set(g, "outerHeight", js_int(w ? cl_h(w) : 600));
     JsVal r;
@@ -4771,7 +4392,7 @@ static void web_rerender(void) {
         if (has_on && !doc_attr_at(i, "id", &x, &y, &z, &q)) { char id[24]; int n = 0; id[0] = 0; sb_str(id, &n, "__js"); sb_num(id, &n, (uint32_t)web_js_ids++); doc_set_attr(i, "id", id); }
         i = doc_next(doc_skip(i, t, 0));
     }
-    int nimg = web_nimgs, nctl = web_nctls, focus = web_focus;
+    int nimg = web_nimgs, nctl = web_nctls, focus = web_focus, pop = web_pop;
     for (int k = 0; k < nimg; k++) {
         const char* src = web_hrefs + web_imgs[k].src;
         uint32_t h = 2166136261u;
@@ -4809,6 +4430,7 @@ static void web_rerender(void) {
             if (wj->ctl_keep[j].sel < web_ctls[k].nopt) web_ctls[k].sel = wj->ctl_keep[j].sel;
             wj->ctl_keep[j].type = -1;                // used
             if (focus == j) web_focus = k;
+            if (pop == j) web_pop = k;
             from = j + 1;
             break;
         }
@@ -4821,14 +4443,14 @@ static void web_rerender(void) {
 static void web_js_after(void) {
     if (!web_js_on) return;
     JsVal l = js_get(js_global(), "location");   // window.location = "..." replaced the object
-    if (!js_same(l, web_locv)) { char h[256]; js_cstr(l, h, sizeof h); web_resolve(h, web_js_nav); js_set(js_global(), "location", web_locv); }
+    if (!js_same(l, web_locv)) { char h[web_url_max]; js_cstr(l, h, sizeof h); web_resolve(h, web_js_nav); js_set(js_global(), "location", web_locv); }
     if (web_js_dirty) web_rerender();
     struct Win* w = web_win();
     if (!w) return;
     web_clamp(w);
     inv_win(w);
     if (web_js_nav[0]) {
-        char u[256];
+        char u[web_url_max];
         strcpy(u, web_js_nav); web_js_nav[0] = 0;
         if (!memcmp(u, "javascript:", 11)) return;
         web_go(w, u, 1);
@@ -4910,17 +4532,18 @@ static void web_js_run(void) {
 
 // the page arrived (in web_page): keep its html in web_doc and start its scripts
 static void web_js_start(int len) {
-    web_js_on = web_js_loaded = 0;
+    web_js_on = web_js_loaded = web_doc_on = 0;
     web_js_wpos = -1; web_nel = 0; web_js_ids = 0; web_js_nav[0] = 0;
     if (wj) memset(wj->timers, 0, sizeof wj->timers);
     if (!web_jsmem || len + 65536 > web_doc_cap) { web_html(web_page, len); return; }   // too big for scripts: just the text
     memcpy(web_doc, web_page, (uint32_t)len);
-    web_doc_len = len; web_doc[len] = 0;
-    web_nimgs = web_nctls = web_pool_used = 0; web_focus = -1;   // nothing of the last page carries over
+    web_doc_len = len; web_doc[len] = 0; web_doc_on = 1;
+    web_nimgs = web_nctls = web_pool_used = web_nsc = 0; web_focus = -1;   // nothing of the last page carries over
     js_reset(web_jsmem, web_jsmem_size, pit_ticks * 2654435761u + 1);
     web_js_on = js_alive() && web_js_globals();
-    if (!web_js_on) { web_html(web_page, len); return; }
+    web_css_reset();
     web_rerender();
+    if (!web_js_on) return;
     if (web_nscr || web_nspans) {
         int n = 0; char m[300]; m[0] = 0; sb_str(m, &n, "-- "); sb_str(m, &n, web_cur);
         web_log(m, n);
@@ -4930,7 +4553,7 @@ static void web_js_start(int len) {
 
 // about:console: what the page's scripts logged
 static void web_show_console(void) {
-    web_js_on = 0;
+    web_js_on = web_doc_on = 0;
     int n = 0;
     const char* head = "<title>console</title><h2>script console</h2><pre>";
     while (head[n]) { web_page[n] = head[n]; n++; }
@@ -4943,7 +4566,7 @@ static void web_show_console(void) {
     if (!web_log_len) { memcpy(web_page + n, "(nothing logged yet)", 20); n += 20; }
     memcpy(web_page + n, "</pre>", 6); n += 6;
     web_html(web_page, n);
-    strcpy(web_cur, "about:console"); web_set_addr(web_cur); web_scroll = 0;
+    strcpy(web_cur, "about:console"); web_set_addr(web_cur); web_scroll = web_want = 0; web_frag[0] = 0;
     strcpy(web_status, "console");
 }
 
@@ -4978,26 +4601,35 @@ static int web_typable(int k) { int t = web_ctls[k].type; return t == f_text || 
 
 static void web_press(struct Win* w) {
     int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w), ch = cl_h(w);
-    int rows = web_view_rows(w);
+    if (web_pop >= 0) {                               // a click in, or outside, the open dropdown
+        int k = web_pop, i = (my - web_pop_y - 2) / web_pop_rh, in = in_rect(mx, my, web_pop_x, web_pop_y + 2, web_pop_w, web_pop_rows * web_pop_rh) && web_pop_top + i < web_ctls[k].nopt;
+        web_pop = -1;
+        inv_win(w);
+        if (in) {
+            web_ctls[k].sel = web_pop_top + i;
+            if (web_js_on) { int src = web_ctls[k].src; web_fire("input", src, 0); web_fire("change", src, 0); }
+        }
+        return;
+    }
     for (int b = 0; b < 5; b++) if (in_rect(mx, my, ox + 4 + 28 * b, oy + 4, 24, 22)) { web_button(w, b); return; }
     if (in_rect(mx, my, ox + web_ax, oy + 4, cw - web_ax - 6, 22)) { web_sel = 1; web_focus = -1; web_finding = 0; inv_win(w); return; }
     int py = oy + web_bar_h, ph = ch - web_bar_h - web_status_h;
-    if (in_rect(mx, my, ox + cw - web_sb_w, py, web_sb_w, ph)) {   // scroll bar: above / below the middle pages
-        web_page_by(w, my < py + ph / 2 ? -(rows - 2) : rows - 2);
+    if (in_rect(mx, my, ox + cw - web_sb_w, py, web_sb_w, ph)) {   // scroll bar: drag the thumb, or page above and below it
+        int ty, th = web_thumb(w, &ty);
+        if (th && my >= py + ty && my < py + ty + th) { drag = 3; drag_slot = (int)(w - wins); drag_dy = my - py - ty; }
+        else if (th) web_page_by(w, my < py + ty ? 40 - ph : ph - 40);
         return;
     }
     if (web_js_on) { web_focus = -2; inv_win(w); }   // the page has the keyboard: its scripts see the keys
-    int r = (my - py - 4) / 16;
-    if (my < py + 4 || r >= web_rows || mx < web_row_x[r]) return;
-    int c = (mx - web_row_x[r]) / web_row_cw[r];
-    if (c >= web_row_len[r]) return;
-    int o = web_row_off[r] + (web_text[web_row_off[r]] == '\1' ? 0 : c);   // an image is one character
+    if (my < py || my >= py + ph) return;
+    web_layout(w);
+    int o = web_hit(mx - ox, my - py + web_scroll);
+    if (o < 0) return;
     int tgt = -1;                                     // the innermost element with an id under the click
     if (web_js_on) for (int i = web_nspans - 1; i >= 0; i--) if (wj->spans[i].a <= o && o < wj->spans[i].b) { tgt = wj->spans[i].tag; break; }
     if (web_text[o] == '\2') {                        // a form control
-        int k = 0;
-        while (k < web_nctls && web_ctls[k].b <= o) k++;
-        if (k >= web_nctls) return;
+        int k = web_ctl_at(o);
+        if (k < 0) return;
         int t = web_ctls[k].type;
         if (web_typable(k)) web_focus = k;
         else if (t == f_check) web_ctls[k].checked ^= 1;
@@ -5005,27 +4637,30 @@ static void web_press(struct Win* w) {
             for (int j = 0; j < web_nctls; j++)
                 if (web_ctls[j].type == f_radio && web_ctls[j].form == web_ctls[k].form && !strcmp(web_hrefs + web_ctls[j].name, web_hrefs + web_ctls[k].name)) web_ctls[j].checked = 0;
             web_ctls[k].checked = 1;
-        } else if (t == f_select && web_ctls[k].nopt) web_ctls[k].sel = (web_ctls[k].sel + 1) % web_ctls[k].nopt;
+        } else if (t == f_select && web_ctls[k].nopt) { web_pop = k; web_pop_top = web_ctls[k].sel - web_pop_rows / 2; }
         inv_win(w);
         if (web_js_on) {
-            int gen = web_render_gen, src = web_ctls[k].src, form = web_ctls[k].form;
+            int gen = web_render_gen, src = web_ctls[k].src, form = web_ctls[k].form, nc = web_nctls;
+            uint32_t name = web_hash(web_hrefs + web_ctls[k].name, (int)strlen(web_hrefs + web_ctls[k].name));
             int no = web_fire("click", src, 0);
-            if (gen != web_render_gen) return;        // shortcut: a click handler that changed the page skips the default
+            if (gen != web_render_gen) {              // a handler changed the page: go on only if the control is still where it was
+                if (!web_js_on || web_loading == 1 || web_nctls != nc || web_ctls[k].type != t || web_ctls[k].form != form || web_hash(web_hrefs + web_ctls[k].name, (int)strlen(web_hrefs + web_ctls[k].name)) != name) return;
+                src = web_ctls[k].src;
+            }
             if (no && t == f_check) web_ctls[k].checked ^= 1;
-            else if (!no && (t == f_check || t == f_radio || t == f_select)) { web_fire("input", src, 0); web_fire("change", src, 0); }
+            else if (!no && (t == f_check || t == f_radio)) { web_fire("input", src, 0); web_fire("change", src, 0); }
             else if (!no && t == f_submit) web_js_submit(w, form, k);
             return;
         }
         if (t == f_submit) web_submit(w, web_ctls[k].form, k);
         return;
     }
-    for (int i = 0; i < web_nlinks; i++) {
-        if (o < web_links[i].a || o >= web_links[i].b) continue;
-        const char* href = web_hrefs + web_links[i].h;
-        char to[256];
+    int l = web_link_at(o);
+    if (l >= 0) {
+        static char href[web_url_max], to[web_url_max];
+        strcpy(href, web_hrefs + web_links[l].h);     // a copy: a handler may draw the page again
         if (web_js_on && web_fire("click", tgt, 0)) return;
         if (!memcmp(href, "javascript:", 11)) { web_js_url(href + 11); return; }
-        if (href[0] == '#') return;
         web_resolve(href, to);
         if (to[0]) web_go(w, to, 1);
         else { strcpy(web_status, "that kind of link can't be opened here"); inv_win(w); }
@@ -5039,21 +4674,23 @@ static void web_find_from(struct Win* w, int from) {  // the next match at or af
     web_find_len = 0;
     if (!l || !web_tlen) return;
     for (int i = 0; i < web_tlen; i++) {
-        int p = (from + i) % web_tlen, k = 0, line = 0;
+        int p = (from + i) % web_tlen, k = 0;
         while (k < l && p + k < web_tlen && lc(web_text[p + k]) == lc(web_find[k])) k++;
         if (k < l) continue;
         web_find_at = p; web_find_len = l;
         web_layout(w);
-        while (line + 1 < web_nlines && web_lines[line + 1] <= p) line++;
-        int rows = web_view_rows(w);
-        if (line < web_scroll || line >= web_scroll + rows) web_scroll = line - rows / 3;
+        int y = web_y_of(p), ph = web_view_h(w);
+        if (y < web_scroll || y > web_scroll + ph - 24) web_scroll = y - ph / 3;
+        web_want = 0; web_frag[0] = 0;
         web_clamp(w);
         return;
     }
 }
 
 static void web_key(struct Win* w, int k) {
-    int rows = web_view_rows(w);
+    int ph = web_view_h(w);
+    if (web_pop >= 0) { web_pop = -1; if (k == 27) return; }
+    if (k == 27 && web_loading == 1) { web_stop(); strcpy(web_status, "stopped"); web_set_addr(web_cur); return; }
     if (k == wk_ctrl('f')) { web_finding = 1; web_find[0] = 0; web_find_len = 0; return; }
     if (k == wk_ctrl('l')) { web_sel = 1; web_focus = -1; web_finding = 0; return; }
     if (k == wk_ctrl('r')) { web_button(w, 2); return; }
@@ -5064,7 +4701,8 @@ static void web_key(struct Win* w, int k) {
         if (k == '\n') { web_find_from(w, web_find_at + 1); return; }
         if (k == '\b') { if (l) web_find[l - 1] = 0; }
         else if (l < 62) { web_find[l] = (char)k; web_find[l + 1] = 0; }
-        web_find_from(w, web_find_len ? web_find_at : web_scroll < web_nlines ? web_lines[web_scroll] : 0);   // from what is on screen
+        int i = 0; while (i + 1 < web_nln && web_ln[i].y < web_scroll) i++;
+        web_find_from(w, web_find_len ? web_find_at : i < web_nln ? web_ln[i].p : 0);   // from what is on screen
         return;
     }
     if (web_js_on && web_focus != -1 && web_fire("keydown", web_focus >= 0 ? web_ctls[web_focus].src : -1, k)) return;   // scripts see the key first
@@ -5084,21 +4722,21 @@ static void web_key(struct Win* w, int k) {
         if (k >= 32 && k < 127) { if (n < web_fval_len - 1) { v[n] = (char)k; v[n + 1] = 0; } if (web_js_on) web_fire("input", web_ctls[web_focus].src, 0); return; }
     }
     if (web_focus == -2 && (k == '\n' || k == 27 || k == '\b' || (k >= 32 && k < 127))) return;   // the page has the keyboard, not the bar
-    if (k == '\n') { char to[256]; web_addr[web_alen] = 0; web_from_input(web_addr, to); web_go(w, to, 1); return; }
+    if (k == '\n') { char to[web_url_max]; web_addr[web_alen] = 0; web_from_input(web_addr, to); web_go(w, to, 1); return; }
     if (k == 27) { web_set_addr(web_cur); return; }
     if (k == '\b') { if (web_sel) web_alen = 0; else if (web_alen) web_alen--; web_addr[web_alen] = 0; web_sel = 0; return; }
     if (k >= 32 && k < 127) {
         if (web_sel) web_alen = 0;
         web_sel = 0;
-        if (web_alen < 250) { web_addr[web_alen++] = (char)k; web_addr[web_alen] = 0; }
+        if (web_alen < web_url_max - 1) { web_addr[web_alen++] = (char)k; web_addr[web_alen] = 0; }
         return;
     }
-    if (k == KEY_UP) web_page_by(w, -3);
-    else if (k == KEY_DOWN) web_page_by(w, 3);
-    else if (k == KEY_PGUP) web_page_by(w, -(rows - 2));
-    else if (k == KEY_PGDN) web_page_by(w, rows - 2);
+    if (k == KEY_UP) web_page_by(w, -40);
+    else if (k == KEY_DOWN) web_page_by(w, 40);
+    else if (k == KEY_PGUP) web_page_by(w, 40 - ph);
+    else if (k == KEY_PGDN) web_page_by(w, ph - 40);
     else if (k == KEY_HOME) web_page_by(w, -web_scroll);
-    else if (k == KEY_END) web_page_by(w, web_total(w));
+    else if (k == KEY_END) web_page_by(w, web_h);
 }
 
 // ---------------------------------------------------------------- games: snake and mines
@@ -5609,10 +5247,10 @@ static void on_motion(void) {
         int it = menu_item_at(mx, my);
         if (it != wm_menu_sel) { wm_menu_sel = it; inv(menu_x, menu_top, menu_w, menu_height()); }
     }
-    if (!drag) return;
+    if (!drag) { web_motion(); return; }
     struct Win* w = &wins[drag_slot];
     if (!w->used) { drag = 0; return; }
-    if (drag == 3) { files_drag(w); return; }
+    if (drag == 3) { if (w->type == win_web) web_drag(w); else files_drag(w); return; }
     int ox = w->x, oy = w->y, ow = w->w, oh = w->h;
 
     if (drag == 1) {
@@ -7023,13 +6661,12 @@ static int ph_btn(struct Win* w, int i, int* x, int* y, int* bw) {
 static int ph_cols(struct Win* w) { int c = (cl_w(w) - 16) / ph_cw; return c < 1 ? 1 : c; }
 
 // -- the scroll wheel: whatever is under the pointer
-static void web_page_by(struct Win* w, int d);
 static void wm_wheel(int dz) {
     int slot = win_at(mx, my);
     if (slot < 0 || wm_menu || ctx_on) return;
     struct Win* w = &wins[slot];
     if (w->type == win_files) { w->scroll += dz * 40; if (w->scroll < 0) w->scroll = 0; }
-    else if (w->type == win_web) web_page_by(w, dz * 3);
+    else if (w->type == win_web) web_wheel(w, dz);
     else if (w->type == win_pkgs) pk_top += dz;       // draw_pkgs keeps it in range
     else if (w->type == win_hex) { int m = ((int)hx_size(w) + 15) / 16 - hx_rows(w); w->scroll += dz * 3; if (w->scroll > m) w->scroll = m; if (w->scroll < 0) w->scroll = 0; }
     else if (w->type == win_ide) { int m = ide_line_at(ide_n); ide_top += dz * 3; if (ide_top > m) ide_top = m; if (ide_top < 0) ide_top = 0; }
