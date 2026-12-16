@@ -290,6 +290,10 @@ show "(file was deleted)".
 
 ### keyboard
 
+`keyboard` lists the layouts (us, uk, de, fr, es, dvorak) and `sudo keyboard de` chooses one, also for the next boot. the right
+alt types the third character of a key where the layout has one. letters with marks can't be typed yet, and passwords are
+typed with the new layout too.
+
 the keys for windows and programs can be changed in control center > shortcuts (F1 to F12 except F10, or ctrl+alt and a
 letter). these are the ones it starts with:
 

@@ -104,7 +104,7 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.1.24"
+#define KITTIX_VERSION "1.1.25"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command
@@ -174,8 +174,12 @@ extern char cmd_history[HISTORY_SIZE][256];
 extern int history_count;
 void history_add(const char* cmd);
 
-extern const char kbd_map[128];
-extern const char kbd_map_shift[128];
+extern char kbd_map[128], kbd_map_altgr[128];
+extern int kbd_has_altgr;                  // 0: the right alt is an alt like the left one
+extern const char keyboard_names[];
+int keyboard_set(const char* name);        // 0 = no such layout
+const char* keyboard_name(void);
+extern char kbd_map_shift[128];
 extern int caps_lock;
 
 // --- libc-ish ---

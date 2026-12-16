@@ -271,7 +271,7 @@ void panic(const char* msg) {
 }
 
 // --- Keyboard Input Driver (Shift & State Aware) ---
-const char kbd_map[128] = {
+char kbd_map[128] = {                // us; keyboard_set() in input.c changes them
     0,  27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
     '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
     0,  'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',  0,
@@ -279,7 +279,7 @@ const char kbd_map[128] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
-const char kbd_map_shift[128] = {
+char kbd_map_shift[128] = {
     0,  27, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
     '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
     0,  'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '\"', '~',  0,
@@ -288,11 +288,12 @@ const char kbd_map_shift[128] = {
 };
 
 int shift_pressed = 0;
+static int altgr = 0;
 int caps_lock = 0;                // toggled by whichever keyboard decoder sees the key (shell or wm)
 static uint8_t last_scancode = 0;
 
 // Called by the window manager after it hands the keyboard back to the shell.
-void kbd_reset_state(void) { last_scancode = 0; }
+void kbd_reset_state(void) { last_scancode = 0; altgr = 0; }
 
 // Special key codes (KEY_LEFT etc.) now live in input.h.
 
@@ -336,6 +337,7 @@ int get_char_and_handle_shift(uint8_t* out_scancode) {
             last_scancode = ext;
             if (out_scancode) *out_scancode = ext;
 
+            if ((ext & 0x7F) == 0x38) altgr = !(ext & 0x80);
             // Ignore key-release events for extended keys
             if (ext & 0x80) continue;
 
@@ -358,7 +360,7 @@ int get_char_and_handle_shift(uint8_t* out_scancode) {
         // Ignore other key releases (bit 7 set)
         if (scancode & 0x80) continue;
 
-        char c = shift_pressed ? kbd_map_shift[scancode] : kbd_map[scancode];
+        char c = altgr && kbd_has_altgr ? kbd_map_altgr[scancode] : shift_pressed ? kbd_map_shift[scancode] : kbd_map[scancode];
         if (caps_lock && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;   // caps flips letters only
         return c;
     }
@@ -1556,7 +1558,7 @@ struct Command {
     int requires_sudo;
     void (*handler)(const char* args);
 };
-#define COMMAND_COUNT 32
+#define COMMAND_COUNT 33
 extern struct Command command_table[COMMAND_COUNT];
 
 // Holds the text piped in from the previous pipeline stage (e.g. `ls | grep foo`).
@@ -1991,6 +1993,15 @@ void cmd_catfetch(const char* args) {
     print("\n");
 }
 
+void cmd_keyboard(const char* args) {                // /etc/keyboard keeps the choice for the next boot
+    if (!args[0]) { print("the keyboard is: "); print(keyboard_name()); print("\nthere are: "); print(keyboard_names); print("\n"); return; }
+    if (!users[current_user].is_superuser) { print("keyboard: only a superuser can change it (sudo keyboard "); print(args); print(")\n"); return; }
+    if (!keyboard_set(args)) { print("keyboard: no such layout. there are: "); print(keyboard_names); print("\n"); return; }
+    struct FSNode* etc = vfs_lookup("/etc");
+    struct FSNode* f = vfs_lookup("/etc/keyboard");
+    if (!f && etc) f = vfs_create(etc, "keyboard", 0);
+    if (!f || f->is_dir || !vfs_write(f, args, strlen(args))) print("keyboard: changed, but it could not be saved\n");
+}
 void cmd_whoami(const char* args) {
     (void)args;
     print(users[current_user].name);
@@ -2097,6 +2108,10 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                 "su <username> - switches the current shell session to another existing user.\n"
                                                                 "Prompts for that user's password. The default root password is \"root\".",
                                                                 0, cmd_su },
+                                                                { "keyboard", "show or choose the keyboard layout",
+                                                                    "keyboard             shows the layout and the ones there are.\n"
+                                                                    "sudo keyboard de     changes it, also for the next boot (with kittix storage).\n"
+                                                                    "Letters with marks can't be typed yet. Your password is typed with the new layout too.", 0, cmd_keyboard },
                                                                 { "whoami", "print the current user",
                                                                     "whoami - prints the name of the current user, and whether they're a superuser.", 0, cmd_whoami },
                                                                     { "users", "list all users",
@@ -2386,6 +2401,8 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
 
     print("Kittix booting...\n\n");
     if (boot_mod_len) pkg_boot((const char*)boot_mod, boot_mod_len);
+    struct FSNode* kb = vfs_lookup("/etc/keyboard");
+    if (kb && !kb->is_dir) keyboard_set(kb->data);
     if (!wm_boot()) {                    // the desktop, if one is installed: it has its own login screen
         login_prompt();
         current_dir = user_home(current_user);

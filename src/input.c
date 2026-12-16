@@ -18,6 +18,48 @@ static volatile uint8_t mring[256];
 static volatile uint8_t khead = 0, ktail = 0, mhead = 0, mtail = 0;
 static int mouse_ok = 0;
 static uint8_t saved_cfg = 0;
+// ---- layouts. each string is the keys from the one under esc, row by row, then the one right of the left shift.
+// a space: nothing there. shortcut: ascii only, letters with marks need wider key codes everywhere
+static const struct { const char *name, *plain, *shift, *altgr; } layouts[] = {
+    { "us", "`1234567890-=" "qwertyuiop[]" "asdfghjkl;'" "\\" "zxcvbnm,./" "\\",
+            "~!@#$%^&*()_+" "QWERTYUIOP{}" "ASDFGHJKL:\"" "|" "ZXCVBNM<>?" "|", 0 },
+    { "uk", "`1234567890-=" "qwertyuiop[]" "asdfghjkl;'" "#" "zxcvbnm,./" "\\",
+            " !\" $%^&*()_+" "QWERTYUIOP{}" "ASDFGHJKL:@" "~" "ZXCVBNM<>?" "|", 0 },
+    { "de", "^1234567890  " "qwertzuiop +" "asdfghjkl  " "#" "yxcvbnm,.-" "<",
+            " !\" $%&/()=?`" "QWERTZUIOP *" "ASDFGHJKL  " "'" "YXCVBNM;:_" ">",
+            "       {[]}\\ " "@          ~" "           " " " "          " "|" },
+    { "fr", " & \"'(- _  )=" "azertyuiop^$" "qsdfghjklm " "*" "wxcvbn,;:!" "<",
+            " 1234567890 +" "AZERTYUIOP  " "QSDFGHJKLM%" " " "WXCVBN?./ " ">",
+            "  ~#{[|`\\^@]}" "            " "           " " " "          " " " },
+    { "es", " 1234567890' " "qwertyuiop`+" "asdfghjkl  " " " "zxcvbnm,.-" "<",
+            " !\" $%&/()=? " "QWERTYUIOP^*" "ASDFGHJKL  " " " "ZXCVBNM;:_" ">",
+            "\\|@#~        " "          []" "          {" "}" "          " " " },
+    { "dvorak", "`1234567890[]" "',.pyfgcrl/=" "aoeuidhtns-" "\\" ";qjkxbmwvz" "\\",
+                "~!@#$%^&*(){}" "\"<>PYFGCRL?+" "AOEUIDHTNS_" "|" ":QJKXBMWVZ" "|", 0 },
+};
+const char keyboard_names[] = "us uk de fr es dvorak";
+char kbd_map_altgr[128];
+int kbd_has_altgr;
+static int layout;
+const char* keyboard_name(void) { return layouts[layout].name; }
+int keyboard_set(const char* name) {
+    static const uint8_t rows[][2] = { { 0x29, 1 }, { 0x02, 12 }, { 0x10, 12 }, { 0x1E, 11 }, { 0x2B, 1 }, { 0x2C, 10 }, { 0x56, 1 } };   // first make code, keys
+    int n = 0;
+    while (n < (int)(sizeof layouts / sizeof *layouts) && strcmp(layouts[n].name, name)) n++;
+    if (n == (int)(sizeof layouts / sizeof *layouts)) return 0;
+    layout = n;
+    const char* a = layouts[n].altgr;
+    kbd_has_altgr = a != 0;
+    for (int r = 0, k = 0; r < 7; r++) for (int i = 0; i < rows[r][1]; i++, k++) {
+        int c = rows[r][0] + i;
+        kbd_map[c] = layouts[n].plain[k] == ' ' ? 0 : layouts[n].plain[k];
+        kbd_map_shift[c] = layouts[n].shift[k] == ' ' ? 0 : layouts[n].shift[k];
+        kbd_map_altgr[c] = !a || a[k] == ' ' ? 0 : a[k];
+    }
+    return 1;
+}
+
+static int altgr = 0;
 static int e0 = 0, shift = 0, ctrl = 0, alt = 0;   // keyboard decoder state
 int input_mods(void) { return (shift ? 16 : 0) | (ctrl ? 32 : 0); }
 static int pk_n = 0, pk_len = 3;             // mouse packet decoder state; 4 bytes with a scroll wheel
@@ -75,7 +117,7 @@ int input_raw_key(void) {
 
 int input_open(void) {
     khead = ktail = mhead = mtail = 0;
-    e0 = shift = ctrl = alt = 0;
+    e0 = shift = ctrl = alt = altgr = 0;
     pk_n = 0;
 
     drain();
@@ -130,6 +172,7 @@ int input_key(void) {
         uint8_t mk = sc & 0x7F;
 
         if (mk == 0x1D) { ctrl = !release; continue; }
+        if (mk == 0x38 && ext && kbd_has_altgr) { altgr = !release; continue; }
         if (mk == 0x38) { int was = alt; alt = !release; if (was && release) return wk_alt_up; continue; }
         if (alt && !release && mk == 0x0F) return wk_alt_tab;
         if (!ext && (mk == 0x2A || mk == 0x36)) { shift = !release; continue; }
@@ -164,7 +207,7 @@ int input_key(void) {
         if (ctrl && mk == 0x1F) return wk_ctrl_s;
         if (mk == 0x3A) { caps_lock = !caps_lock; continue; }
         if (ctrl && kbd_map[mk] >= 'a' && kbd_map[mk] <= 'z') return wk_ctrl(kbd_map[mk]);
-        char c = shift ? kbd_map_shift[mk] : kbd_map[mk];
+        char c = altgr ? kbd_map_altgr[mk] : shift ? kbd_map_shift[mk] : kbd_map[mk];
         if (caps_lock && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
         if (c) return (unsigned char)c;
     }
