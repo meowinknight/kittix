@@ -3,11 +3,32 @@
 #include "gfx.h"
 
 struct wm_info os;
+int os_zone;                                          // half hours to add to the pc's clock, -24..28
+static void clock_shift(void) {
+    static const unsigned char len[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (os.month < 1 || os.month > 12) return;
+    int t = os.hour * 60 + os.min + os_zone * 30;
+    if (t < 0) {
+        t += 1440;
+        if (--os.day < 1) {
+            if (--os.month < 1) { os.month = 12; os.year--; }
+            os.day = len[os.month - 1] + (os.month == 2 && os.year % 4 == 0);
+        }
+    } else if (t >= 1440) {
+        t -= 1440;
+        if (++os.day > len[os.month - 1] + (os.month == 2 && os.year % 4 == 0)) {   // the cmos only knows 2000..2099
+            os.day = 1;
+            if (++os.month > 12) { os.month = 1; os.year++; }
+        }
+    }
+    os.hour = t / 60; os.min = t % 60;
+}
 static long long ms_base;                             // js_host_now_ms() when the ticks were 0
 
 uint32_t os_ticks(void) { return (uint32_t)sys3(SYS_TICKS, 0, 0, 0) / (1000 / PIT_HZ); }
 void os_refresh(void) {
     sys3(SYS_WM_INFO, (int)&os, 0, 0);
+    clock_shift();
     ms_base = (long long)((unsigned long long)os.ms_hi << 32 | os.ms_lo) - (long long)os_ticks() * (1000 / PIT_HZ);
 }
 long long js_host_now_ms(void) { return ms_base + (long long)os_ticks() * (1000 / PIT_HZ); }

@@ -293,6 +293,11 @@ static void wm_conf_load(void) {
     d[n > 0 ? n : 0] = 0;
     for (const char* l = d; *l; ) {
         if (!strncmp(l, "startup=", 8)) { start_up = 0; for (const char* c = l + 8; *c >= '0' && *c <= '9'; c++) start_up = start_up * 10 + (unsigned)(*c - '0'); }
+        if (!strncmp(l, "timezone=", 9)) {            // half hours, + 24 so that it is never negative
+            int v = 0;
+            for (const char* c = l + 9; *c >= '0' && *c <= '9' && v < 100; c++) v = v * 10 + (*c - '0');
+            os_zone = v <= 52 ? v - 24 : 0;
+        }
         if (!strncmp(l, "mouse_accel=", 12)) mouse_accel = l[12] == '1';
         if (!strncmp(l, "mouse_speed=", 12)) { mouse_speed = 0; for (l += 12; *l >= '0' && *l <= '9' && mouse_speed < 100; l++) mouse_speed = mouse_speed * 10 + (*l - '0'); }
         else if (!strncmp(l, "wallpaper=", 10)) for (l += 10; *l && *l != '\n' && k < 63; ) wall_photo[k++] = *l++;
@@ -325,6 +330,7 @@ static void wm_conf_save(void) {
     char t[80]; int k;
 #define cf_line(...) do { k = 0; t[0] = 0; __VA_ARGS__; memcpy(d + n, t, (size_t)k); n += k; d[n++] = '\n'; } while (0)
     cf_line(sb_str(t, &k, "startup="); sb_num(t, &k, start_up));
+    cf_line(sb_str(t, &k, "timezone="); sb_num(t, &k, (uint32_t)(os_zone + 24)));
     cf_line(sb_str(t, &k, "mouse_accel="); sb_num(t, &k, (uint32_t)mouse_accel));
     cf_line(sb_str(t, &k, "mouse_speed="); sb_num(t, &k, (uint32_t)mouse_speed));
     cf_line(sb_str(t, &k, "width="); sb_num(t, &k, (uint32_t)gfx_w));
@@ -861,6 +867,15 @@ static void draw_info(struct Win* w) {
         n = 0; b[0] = '\0'; sb_num(b, &n, (uint32_t)gfx_w); sb_str(b, &n, "x"); sb_num(b, &n, (uint32_t)gfx_h);
         sb_str(b, &n, ", 32 bit colour");
         cc_row(px, ty + 180, "display:", b);
+        int z = os_zone < 0 ? -os_zone : os_zone;
+        n = 0; b[0] = '\0'; sb_str(b, &n, "pc clock "); sb_str(b, &n, os_zone < 0 ? "-" : "+");
+        sb_num(b, &n, (uint32_t)(z / 2)); sb_str(b, &n, z % 2 ? ":30" : ":00");
+        cc_row(px, ty + 206, "time zone:", b);
+        for (int i = 0; i < 2; i++) {
+            gfx_fill(px + 240 + i * 30, ty + 204, 24, 20, col_face);
+            gfx_bevel(px + 240 + i * 30, ty + 204, 24, 20, col_hi, col_dk);
+            gfx_text(px + 248 + i * 30, ty + 206, i ? "+" : "-", col_black, gfx_none);
+        }
     } else if (w->page == 1) {
         if (os.ndisks == 0) gfx_text(px, ty, "no ata disks found.", col_black, gfx_none);
         for (int i = 0; i < os.ndisks; i++) {
@@ -5583,6 +5598,13 @@ static void window_press(int slot) {
             }
         }
         cc_grab = -1;
+        if (w->page == 0) for (int i = 0; i < 2; i++) {
+            if (!in_rect(mx, my, cl_x(w) + side + 14 + 240 + i * 30, cl_y(w) + 44 + 204, 24, 20)) continue;
+            os_zone += i ? 1 : -1;
+            if (os_zone < -24) os_zone = -24;
+            if (os_zone > 28) os_zone = 28;
+            wm_conf_save(); os_refresh(); clock_update(); inv_all();
+        }
         if (w->page == 6) for (int i = 0, y = cl_y(w) + 44 + 18; i < keys_n; i++) {
             if (key_act[i].does <= 0) continue;
             if (in_rect(mx, my, cl_x(w) + side + 14, y - 3, 200, 22)) { start_up ^= 1u << key_act[i].does; wm_conf_save(); inv_win(w); }

@@ -22,6 +22,7 @@ int  os_login(const char* name, const char* pw);   // 1 = logged in
 void os_speed(int mouse_speed, int accel);
 int  os_event(struct wm_event* e, int ms);  // 1 = got one, waits up to ms
 long long js_host_now_ms(void);
+extern int os_zone;                                   // half hours between the pc's clock and the one shown
 
 // ---- memory. the window manager's extra memory is shared out once, in os_open()
 void* kmalloc(size_t n);                    // zeroed. 0 = out of memory
