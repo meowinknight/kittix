@@ -63,10 +63,10 @@ enum {
     col_face = 0xE6E7E8, col_hi = 0xFFFFFF, col_hi2 = 0xF4F4F5,
     col_lo = 0x9A9C9E, col_dk = 0x4A4C4E, col_gold = 0xFFD60C,
     col_black = 0x000000, col_white = 0xFFFFFF, col_text_dim = 0x5A5C5E,
-    col_sel = 0x2A6CC4, col_blue = 0x3584E4, col_green = 0x50D050,
+    col_green = 0x50D050,
     // the dark parts: panel, dock, menu, window frames
     col_bar = 0x2B2B2B, col_bar_hi = 0x4A4A4A, col_bar_line = 0x1A1A1A, col_bar_text = 0xE8E8E8,
-    col_bar_dim = 0x9A9A9A, col_accent = 0x3584E4, col_frame = 0x333333, col_frame_off = 0x262626
+    col_bar_dim = 0x9A9A9A, col_frame = 0x333333, col_frame_off = 0x262626
 };
 
 // colours for character cells: attribute byte = (background << 4) | foreground
@@ -194,6 +194,15 @@ static uint32_t last_click_tick = 0;
 static int last_click_kind = 0, last_click_id = -1;
 static int sel_icon = -1;         // selected desktop icon
 static unsigned start_up = 1u << win_term | 1u << win_info;   // windows opened after the login: bit n = type n; saved too
+static const struct { uint32_t c, dark; } accents[] = {   // white text has to be readable on each
+    { 0x3584E4, 0x2A6CC4 }, { 0x2190A4, 0x1A7383 }, { 0x3A944A, 0x2C7439 }, { 0xD0560B, 0xA64408 },
+    { 0xE62D42, 0xB82434 }, { 0xD56199, 0xB0487B }, { 0x9141AC, 0x74348A }, { 0x6F8396, 0x586878 },
+};
+enum { accents_n = sizeof accents / sizeof *accents };
+static int accent;                // which of them; saved too
+#define col_accent accents[accent].c
+#define col_blue   accents[accent].c
+#define col_sel    accents[accent].dark
 static int mouse_accel;           // fast moves go further; saved too
 static int mouse_speed = 4;       // pointer moves speed/2 pixels per mouse count (1..10); saved in /etc/wm.conf
 
@@ -298,6 +307,7 @@ static void wm_conf_load(void) {
             for (const char* c = l + 9; *c >= '0' && *c <= '9' && v < 100; c++) v = v * 10 + (*c - '0');
             os_zone = v <= 52 ? v - 24 : 0;
         }
+        if (!strncmp(l, "accent=", 7)) accent = l[7] >= '0' && l[7] < '0' + accents_n ? l[7] - '0' : 0;
         if (!strncmp(l, "mouse_accel=", 12)) mouse_accel = l[12] == '1';
         if (!strncmp(l, "mouse_speed=", 12)) { mouse_speed = 0; for (l += 12; *l >= '0' && *l <= '9' && mouse_speed < 100; l++) mouse_speed = mouse_speed * 10 + (*l - '0'); }
         else if (!strncmp(l, "wallpaper=", 10)) for (l += 10; *l && *l != '\n' && k < 63; ) wall_photo[k++] = *l++;
@@ -331,6 +341,7 @@ static void wm_conf_save(void) {
 #define cf_line(...) do { k = 0; t[0] = 0; __VA_ARGS__; memcpy(d + n, t, (size_t)k); n += k; d[n++] = '\n'; } while (0)
     cf_line(sb_str(t, &k, "startup="); sb_num(t, &k, start_up));
     cf_line(sb_str(t, &k, "timezone="); sb_num(t, &k, (uint32_t)(os_zone + 24)));
+    cf_line(sb_str(t, &k, "accent="); sb_num(t, &k, (uint32_t)accent));
     cf_line(sb_str(t, &k, "mouse_accel="); sb_num(t, &k, (uint32_t)mouse_accel));
     cf_line(sb_str(t, &k, "mouse_speed="); sb_num(t, &k, (uint32_t)mouse_speed));
     cf_line(sb_str(t, &k, "width="); sb_num(t, &k, (uint32_t)gfx_w));
@@ -915,10 +926,11 @@ static void draw_info(struct Win* w) {
         n = 0; b[0] = '\0';
         sb_num(b, &n, (uint32_t)mx); sb_str(b, &n, ", "); sb_num(b, &n, (uint32_t)my);
         cc_row(px, ty + 80, "pointer:", b);
-        n = 0; b[0] = '\0';
-        sb_str(b, &n, (mbtn & 1) ? "left " : ""); sb_str(b, &n, (mbtn & 2) ? "right " : "");
-        sb_str(b, &n, (mbtn & 4) ? "middle" : ""); if (!mbtn) sb_str(b, &n, "none");
-        cc_row(px, ty + 100, "buttons:", b);
+        gfx_text(px, ty + 100, "accent colour:", col_text_dim, gfx_none);
+        for (int i = 0; i < accents_n; i++) {
+            if (i == accent) gfx_frame(px + 118 + i * 24, ty + 98, 20, 18, col_black);
+            gfx_fill(px + 120 + i * 24, ty + 100, 16, 14, accents[i].c);
+        }
         gfx_text(px, ty + 120, "mouse speed:", col_text_dim, gfx_none);
         for (int i = 0; i < 2; i++) {
             int bx, by;
@@ -5618,6 +5630,8 @@ static void window_press(int slot) {
             inv_win(w);
         }
         if (w->page == 3) {                                  // display page: resolution buttons
+            for (int i = 0; i < accents_n; i++)
+                if (in_rect(mx, my, cl_x(w) + side + 14 + 118 + i * 24, cl_y(w) + 44 + 98, 24, 18)) { accent = i; wm_conf_save(); inv_all(); return; }
             for (int i = 0; i < res_n; i++) {
                 int bx, by;
                 res_btn_pos(w, i, &bx, &by);
