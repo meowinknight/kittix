@@ -213,6 +213,11 @@ address, ctrl+r reloads, ctrl+d bookmarks. forms work: click a field (or press t
 radio buttons and dropdowns. plain http:// sends form data unencrypted;
 https:// encrypts it.
 
+### help
+
+applications > help (or `about:help` in the web browser) shows this text inside kittix, from "desktop" on, with a list of
+its chapters; it needs no network. ctrl+f finds words in it. in a terminal, `help -C` lists the commands.
+
 ### ide
 
 applications > ide, or double-click a `.c` or `.h` file: a code editor for c with line numbers, colours,

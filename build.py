@@ -183,8 +183,11 @@ for c in sorted(Path("desktop").glob("*.c")) + [Path("src/mem.c"), Path("src/fon
     desk_objs.append(Path("build/desktop") / (c.stem + ".o"))
     run([need("clang"), *cflags, "-Isrc", "-c", c, "-o", desk_objs[-1]])
 run([need("ld.lld", "ld"), "-m", "elf_i386", "-N", "--strip-all", "--gc-sections", "-T", "desktop/desktop.ld", "-o", "build/desktop/desktop", *desk_objs])
+sys.path.insert(0, "tools")
+import help_page
 desktop_info = pkginfo(Path("desktop"))
-desktop_kpkg = make_kpkg("desktop", desktop_info, [("/usr/bin/desktop", Path("build/desktop/desktop").read_bytes())])
+desktop_kpkg = make_kpkg("desktop", desktop_info, [("/usr/bin/desktop", Path("build/desktop/desktop").read_bytes()),
+                                                    ("/usr/share/kittix.html", help_page.page(Path("README.md").read_text("utf-8")))])
 Path("desktop.kpkg").write_bytes(desktop_kpkg[0])
 print(f"desktop {desktop_info['version']}: {len(desktop_kpkg[0]) // 1024} kb")
 

@@ -2180,7 +2180,7 @@ static const struct kitem k_items[] = {
     { "terminal", "" }, { "file manager", "" }, { "control center", "" }, { "notepad", "" }, { "web browser", "" }, { "snake", "" }, { "mines", "" }, { "photos", "" },
     { "calculator", "" }, { "task manager", "" }, { "packages", "" }, { "hex viewer", "" }, { "ide", "" },
     { (const char*)0, "" },
-    { "next window", "" }, { "tile windows", "" },
+    { "next window", "" }, { "tile windows", "" }, { "help", "" },
     { (const char*)0, "" },
     { "logout", "F10" },
 };
@@ -3101,7 +3101,7 @@ static void web_cat(char* d, const char* s) { int n = (int)strlen(d); while (*s 
 static void web_resolve(const char* href, char* out) {
     out[0] = 0;
     int sec = !memcmp(web_cur, "https://", 8);        // the page's own scheme, for "//host/..." links
-    if (!memcmp(href, "http://", 7) || !memcmp(href, "https://", 8)) web_cat(out, href);
+    if (!memcmp(href, "http://", 7) || !memcmp(href, "https://", 8) || !strncmp(href, "about:help", 10)) web_cat(out, href);
     else if (href[0] == '/' && href[1] == '/') { strcpy(out, sec ? "https:" : "http:"); web_cat(out, href); }
     else if (!href[0]) return;
     else {
@@ -3161,6 +3161,7 @@ static void web_title_set(struct Win* w) {
 static const char web_start[] =
     "<title>kittix web</title><center><h1>kittix web</h1></center>"
     "<p>type an address or some words to search for in the bar above, then press enter.</p>"
+    "<p><a href=\"about:help\">help with kittix</a></p>"
     "<p>http:// and https:// sites open directly; https certificates are checked against mozilla's list "
     "of trusted authorities. searches go to duckduckgo (its version without javascript).</p>"
     "<ul><li><a href=\"https://html.duckduckgo.com/html/\">duckduckgo</a> - search the web"
@@ -3285,6 +3286,7 @@ static void web_settle(struct Win* w) {
     }
     web_clamp(w);
 }
+static void web_done(struct Win* w, int len, const char* err);
 static void web_go(struct Win* w, const char* url, int push) {
     static char u[web_url_max];
     char frag[64];
@@ -3314,6 +3316,13 @@ static void web_go(struct Win* w, const char* url, int push) {
     inv_win(w);
     web_img_next = web_nimgs; web_sheet_next = web_nsheets;   // stop loading this page's images and stylesheets
     strcpy(web_fetch_url, u);
+    if (!strcmp(u, "about:help")) {                   // part of the desktop's package; tools/help_page.py makes it from README.md
+        int len = sys3(SYS_READFILE, (int)"/usr/share/kittix.html", (int)web_page, web_page_cap - 1);
+        web_page[len > 0 ? len : 0] = 0;
+        web_body_on = 0;
+        web_done(w, len, len < 0 ? "/usr/share/kittix.html is missing" : "");
+        return;
+    }
     web_loading = web_body_on ? net_fetch_post(web_fetch_url, web_body, web_page, web_page_cap) : net_fetch_start_page(web_fetch_url, web_page, web_page_cap);
     web_body_on = 0;
     web_last_got = 0; web_last_shown = pit_ticks;
@@ -5274,7 +5283,8 @@ static void wm_menu_action(int i) {
         case 12: wm_new(win_ide); break;
         case 14: wm_cycle(); break;
         case 15: wm_tile(); break;
-        case 17: wm_quit = 1; break;
+        case 16: { int s = wm_new(win_web); if (s >= 0) web_go(&wins[s], "about:help", 1); break; }
+        case 18: wm_quit = 1; break;
         default: break;
     }
     inv_all();
