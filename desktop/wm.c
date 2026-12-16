@@ -49,7 +49,7 @@ enum {
     icon_x = 44, icon_y0 = desk_y + 20, icon_pitch = 100,
     desk_icons = 8,            // on the desktop (the taskbar has no room for the browser and games)
 
-    cc_pages = 6,
+    cc_pages = 7,
     cc_side_w = 160
 };
 
@@ -193,6 +193,7 @@ static int drag_ox, drag_oy, drag_ow, drag_oh, drag_mx, drag_my;
 static uint32_t last_click_tick = 0;
 static int last_click_kind = 0, last_click_id = -1;
 static int sel_icon = -1;         // selected desktop icon
+static unsigned start_up = 1u << win_term | 1u << win_info;   // windows opened after the login: bit n = type n; saved too
 static int mouse_accel;           // fast moves go further; saved too
 static int mouse_speed = 4;       // pointer moves speed/2 pixels per mouse count (1..10); saved in /etc/wm.conf
 
@@ -291,6 +292,7 @@ static void wm_conf_load(void) {
     int n = sys3(SYS_READFILE, (int)"/etc/wm.conf", (int)d, sizeof d - 1), k = 0;
     d[n > 0 ? n : 0] = 0;
     for (const char* l = d; *l; ) {
+        if (!strncmp(l, "startup=", 8)) { start_up = 0; for (const char* c = l + 8; *c >= '0' && *c <= '9'; c++) start_up = start_up * 10 + (unsigned)(*c - '0'); }
         if (!strncmp(l, "mouse_accel=", 12)) mouse_accel = l[12] == '1';
         if (!strncmp(l, "mouse_speed=", 12)) { mouse_speed = 0; for (l += 12; *l >= '0' && *l <= '9' && mouse_speed < 100; l++) mouse_speed = mouse_speed * 10 + (*l - '0'); }
         else if (!strncmp(l, "wallpaper=", 10)) for (l += 10; *l && *l != '\n' && k < 63; ) wall_photo[k++] = *l++;
@@ -322,6 +324,7 @@ static void wm_conf_save(void) {
     static char d[2048]; int n = 0;                   // each line gets its own sb_ buffer: those stop at 79 characters
     char t[80]; int k;
 #define cf_line(...) do { k = 0; t[0] = 0; __VA_ARGS__; memcpy(d + n, t, (size_t)k); n += k; d[n++] = '\n'; } while (0)
+    cf_line(sb_str(t, &k, "startup="); sb_num(t, &k, start_up));
     cf_line(sb_str(t, &k, "mouse_accel="); sb_num(t, &k, (uint32_t)mouse_accel));
     cf_line(sb_str(t, &k, "mouse_speed="); sb_num(t, &k, (uint32_t)mouse_speed));
     cf_line(sb_str(t, &k, "width="); sb_num(t, &k, (uint32_t)gfx_w));
@@ -759,7 +762,7 @@ static void note_button_rect(const struct Win* w, int* x, int* y) {
 }
 
 // ---------------------------------------------------------------- control center
-static const char* const cc_names[cc_pages] = { "information", "disks", "windows", "display", "shortcuts", "about" };
+static const char* const cc_names[cc_pages] = { "information", "disks", "windows", "display", "shortcuts", "about", "startup" };
 
 // resolutions offered on the display page (the card must have enough video memory for them)
 static const int res_modes[][2] = { { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 1024 }, { 1600, 900 }, { 1920, 1080 } };
@@ -870,12 +873,23 @@ static void draw_info(struct Win* w) {
     } else if (w->page == 2) {
         int row = 0;
         for (int i = 0; i < win_max; i++) {
-            if (!wins[i].used) continue;
+            if (!wins[i].used || wins[i].desk < 0) continue;   // -1: the terminal in the ide
             n = 0; b[0] = '\0';
             sb_num(b, &n, (uint32_t)(i + 1)); sb_str(b, &n, ": "); sb_str(b, &n, wins[i].title);
             gfx_text(px, ty + row * 20, b, col_black, gfx_none);
             gfx_text(px + 230, ty + row * 20, wm_deskname[wins[i].desk], col_text_dim, gfx_none);
             row++;
+        }
+    } else if (w->page == 6) {                        // a box to tick for each
+        gfx_text(px, ty - 4, "open after the login:", col_text_dim, gfx_none);
+        for (int i = 0, y = ty + 18; i < keys_n; i++) {
+            if (key_act[i].does <= 0) continue;
+            int on = start_up >> key_act[i].does & 1;
+            gfx_fill(px, y, 16, 16, on ? col_blue : col_white);
+            gfx_bevel(px, y, 16, 16, col_dk, col_hi);
+            if (on) gfx_text(px + 4, y, "x", col_white, gfx_none);
+            gfx_text(px + 26, y, key_act[i].name, col_black, gfx_none);
+            y += 22;
         }
     } else if (w->page == 3) {
         n = 0; b[0] = '\0'; sb_num(b, &n, (uint32_t)gfx_w); sb_str(b, &n, " x "); sb_num(b, &n, (uint32_t)gfx_h);
@@ -5569,6 +5583,11 @@ static void window_press(int slot) {
             }
         }
         cc_grab = -1;
+        if (w->page == 6) for (int i = 0, y = cl_y(w) + 44 + 18; i < keys_n; i++) {
+            if (key_act[i].does <= 0) continue;
+            if (in_rect(mx, my, cl_x(w) + side + 14, y - 3, 200, 22)) { start_up ^= 1u << key_act[i].does; wm_conf_save(); inv_win(w); }
+            y += 22;
+        }
         if (w->page == 4) for (int i = 0; i <= keys_n; i++) {
             int x, y, kw;
             key_rect(w, i, &x, &y, &kw);
@@ -8232,11 +8251,16 @@ static void desktop(void) {
     clock_update();
     if (wall_photo[0] == '/') wall_w = 0;             // a kittix file: could not be read before the login
 
-    int known = place[win_info].w;
-    wm_new(win_term);
-    int cc = wm_new(win_info);
+    int known = place[win_info].w, term = -1, cc = -1;
+    for (int i = 0; i < keys_n; i++) {
+        int type = key_act[i].does;
+        if (type <= 0 || !(start_up >> type & 1)) continue;
+        int s = wm_new(type);
+        if (type == win_term) term = s;
+        if (type == win_info) cc = s;
+    }
     if (cc >= 0 && !known) { wins[cc].x = 360; wins[cc].y = 200; wm_clamp(&wins[cc]); }   // peeks out from behind the terminal
-    wm_cycle();                  // focus the terminal (the first window) again
+    if (term >= 0) wm_raise(term);
 
     { char hi[48]; int n = 0; hi[0] = 0; sb_str(hi, &n, "welcome, "); sb_str(hi, &n, os.name); notify(hi); }
     if (os.warning[0]) notify(os.warning);

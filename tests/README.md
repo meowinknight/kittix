@@ -167,6 +167,10 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | hex viewer: open by path, by double-click, jump to an offset, bad offset, end of file, click a byte | pass |
 | packages window: scroll to the end, then install clicks the right row | pass |
 
+### startup applications (1.1.21)
+
+compiled, but not run: not in qemu and not on a real pc.
+
 ### mouse acceleration (1.1.20)
 
 | test | result |
