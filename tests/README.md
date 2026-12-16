@@ -116,6 +116,17 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | no network card / link down | clear message in the browser, ping and pkg |
 | remote desktop (`remote`, `curl http://127.0.0.1:8080`) | page served; wrong pin 403; right pin a 1024x768 frame |
 
+### clipboard (1.1.1)
+
+| what | result |
+|---|---|
+| notepad: shift + arrows, mouse selection, cut, paste twice, ctrl+a, typing over a selection, wheel, 630 kb of text | pass |
+| ide: mouse and keyboard selection, replace by typing and by pasting, undo of each in one step, paste until the 1 mb limit | pass |
+| terminal: several lines selected with the mouse, pasted into the ide; several lines pasted into the command line stay on one line and don't run | pass |
+| `guess`: two pasted lines arrive as two guesses, its ctrl+c still reaches it | pass |
+| browser: page selected by mouse and ctrl+a, links as text, cut and paste in a form field, address copied | pass |
+| hex viewer and ide path boxes: cut in one, pasted in the other | pass |
+
 ### ide and hex viewer (1.0.7)
 
 | test | result |

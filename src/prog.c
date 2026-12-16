@@ -26,6 +26,7 @@ void ctx_switch(uint32_t* save_esp, uint32_t to_esp);   // net.c: swaps stacks, 
 extern char _kernel_bss_end[];                        // linker.ld
 #define KERNEL_AT 0x01000000u                         // where the kernel is loaded (16 mb)
 
+enum { key_max = 1024 };                              // keys a program has yet to read: pasted text arrives at once
 struct task {
     int state;                                        // 0 free, 1 running, 2 ended (until prog_result)
     int waiting;                                      // ended its turn with nothing to do (prog_wait)
@@ -33,7 +34,7 @@ struct task {
     uint32_t esp;                                     // saved kernel stack pointer while switched out
     int exit_code, crashed;                           // crashed: cpu exception + 1
     uint32_t fault_eip, fault_cs, fault_code;
-    int keys[64], khead, ktail;
+    int keys[key_max], khead, ktail;
     uint32_t win_bytes;                               // size of its window's picture (0 = no window)
 };
 static struct task tasks[PROG_MAX];
@@ -181,7 +182,7 @@ struct regs { uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax, es, ds; };   // a
 static int key_get(struct task* k) {
     if (k->khead == k->ktail) return -1;
     int c = k->keys[k->ktail];
-    k->ktail = (k->ktail + 1) % 64;
+    k->ktail = (k->ktail + 1) % key_max;
     return c;
 }
 
@@ -488,7 +489,11 @@ int prog_slice(int t) {
 }
 
 int  prog_state(int t) { return tasks[t].state; }
-void prog_key(int t, int k) { struct task* s = &tasks[t]; if ((s->khead + 1) % 64 != s->ktail) { s->keys[s->khead] = k; s->khead = (s->khead + 1) % 64; } }
+void prog_key(int t, int k) {
+    struct task* s = &tasks[t];
+    if (k >= wk_shift(KEY_LEFT) && k <= wk_shift(KEY_PGDN)) k -= 100;   // programs only know the plain arrows
+    if ((s->khead + 1) % key_max != s->ktail) { s->keys[s->khead] = k; s->khead = (s->khead + 1) % key_max; }
+}
 void prog_kill(int t) { if (tasks[t].state == 1) tasks[t].state = 2; }
 
 // how task t ended, in words (0 = normally, exit code 0); frees it. buf: 64 bytes

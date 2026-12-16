@@ -219,7 +219,15 @@ applications > ide, or double-click a `.c` or `.h` file: a code editor for c wit
 auto-indent, undo and find. **run** saves, compiles with `cc` and starts the program in a terminal; if there is
 an error, the cursor goes to its line. keys: ctrl+s save, ctrl+b build, ctrl+r run, ctrl+z undo, ctrl+f find,
 ctrl+o open (type a path, enter; a new name makes a new file). closing the window keeps the text. one file at
-a time, no copy and paste yet. (in the text console, `viw` is the editor.)
+a time. (in the text console, `viw` is the editor.)
+
+### copy and paste
+
+ctrl+c copies, ctrl+x cuts, ctrl+v pastes and ctrl+a selects everything, with one clipboard for all windows.
+select text by dragging the mouse in notepad, the ide, a terminal or a web page, or with shift + the arrow keys (home, end, pgup, pgdn)
+in notepad and the ide. in a box with one line (address, search, file name, the command you are typing) nothing needs selecting: copy
+and cut take the whole box. pasting several lines into such a box or a terminal's command line puts them on one line and never presses
+enter for you. a program running in a terminal gets pasted text as typed keys, up to 1000 characters.
 
 ### hex viewer
 

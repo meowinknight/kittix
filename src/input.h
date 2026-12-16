@@ -20,6 +20,7 @@
 #define wk_sf(n)   (2200 + (n))   // shift+fn : send window to desktop
 #define wk_ctrl_s  3001
 #define wk_ctrl(c) (3100 + (c))   // ctrl + another letter, e.g. wk_ctrl('f')
+#define wk_shift(k) ((k) + 100)   // shift + an arrow, home, end, page up / down (KEY_*): selects text
 #define wk_alt_tab 3002   // alt+tab (again: next window)
 #define wk_alt_up  3003   // alt let go
 

@@ -812,6 +812,24 @@ static int web_hit(int x, int y) {
     }
     return -1;
 }
+// the place in the text nearest to page position x, y, between two characters (for selecting)
+static int web_near(int x, int y) {
+    const struct web_line* l = 0;
+    for (int i = 0, best = 0x7FFFFFFF; i < web_nln; i++) {
+        const struct web_line* c = &web_ln[i];
+        int dy = y < c->y ? c->y - y : y >= c->y + c->h ? y - c->y - c->h + 1 : 0, dx = x < c->x ? c->x - x : x > c->x + c->w ? x - c->x - c->w : 0;
+        if (dy * 16 + dx < best) { best = dy * 16 + dx; l = c; }   // the line it is level with, before one that is above or below
+    }
+    if (!l) return 0;
+    int pen = l->x * 64, r = web_run_at(l->p), p = l->p;
+    for (int k; p < l->p + l->len; p += k) {
+        while (r + 1 < web_nruns && web_runs[r + 1].a <= p) r++;
+        int as, ds, w = web_char(p, l->p + l->len, web_runs[r].font, l->av, &as, &ds, &k);
+        if (pen + w / 2 > x * 64) return p;
+        pen += w;
+    }
+    return p;
+}
 static int web_link_at(int o) { for (int i = 0; i < web_nlinks; i++) if (o >= web_links[i].a && o < web_links[i].b) return i; return -1; }
 
 // ---------------------------------------------------------------- drawing
@@ -859,6 +877,8 @@ static void web_draw_ctl(int c, int x, int y, int wpx) {   // 24 px tall
 
 static void web_draw_line(const struct web_line* l, int ox, int oy) {   // ox, oy: where the page's corner is on the screen
     int pen = (ox + l->x) * 64, r = web_run_at(l->p), y = oy + l->y, end = l->p + l->len;
+    int sa = 0, sb = 0;
+    if (sel_slot >= 0 && wins[sel_slot].type == win_web) sel_get(&wins[sel_slot], &sa, &sb);
     int li = 0, hi = web_nlinks;                      // the first link that ends after the line starts
     while (li < hi) { int m = (li + hi) / 2; if (web_links[m].b <= l->p) li = m + 1; else hi = m; }
     if (l->mark) {
@@ -873,6 +893,7 @@ static void web_draw_line(const struct web_line* l, int ox, int oy) {   // ox, o
         char c = web_text[p];
         while (li < web_nlinks && web_links[li].b <= p) li++;
         if (p >= web_find_at && p < web_find_at + web_find_len) gfx_fill(x0, y, x1 - x0, l->h, 0xFFD34D);   // ctrl+f's match
+        else if (p >= sa && p < sb) gfx_fill(x0, y, x1 - x0, l->h, 0xB4D5FE);
         else if (q->bg >= 0) gfx_fill(x0, y + l->base - gfx_font_base(q->font) - 1, x1 - x0, gfx_font_h(q->font) + 2, (uint32_t)q->bg);
         if (c == '\1') {
             int im = web_img_at(p), dw, dh, ok = web_img_size(im, l->av, &dw, &dh);

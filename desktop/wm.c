@@ -92,6 +92,7 @@ struct Win {
     char* text;                   // notepad text: grows as you type (note_room), kept for the slot's next notepad
     int tlen;
     int tcap;
+    int cur, want;                // notepad: the cursor (a place in text), and the column up / down aim for
     struct FSNode* fnode;         // notepad: the file it edits (0 = the default note.txt)
     uint32_t fnode_gen;
     int page;                     // control center: selected page
@@ -158,6 +159,19 @@ static int wm_menu_sel = -1;
 static int wm_quit = 0;
 static uint32_t wm_serial = 0;
 static char wm_cpu[49];
+
+// the clipboard, and the one piece of selected text (clip_key): in window sel_slot, from sel_a to sel_b.
+// those are cells in a terminal, else places in its text; sel_b is the end that moves, so it may be the smaller
+static char* clip; static int clip_n;
+static int sel_slot = -1, sel_a, sel_b;
+static int sel_get(const struct Win* w, int* a, int* b) {   // 0 = nothing is selected in w
+    if (sel_slot != (int)(w - wins) || sel_a == sel_b) return 0;
+    *a = sel_a < sel_b ? sel_a : sel_b; *b = sel_a < sel_b ? sel_b : sel_a;
+    return 1;
+}
+static void sel_mouse(struct Win* w, int start);
+static int* txt_cur(struct Win* w);
+static int clip_key(struct Win* w, int k);
 
 static const char* const wm_deskname[win_desks] = { "one", "two", "three", "four" };
 static const char* const wm_months[12] = {
@@ -322,6 +336,9 @@ static void term_fixscroll(struct Win* w) {
             for (int c = 0; c < gw; c++) w->cells[(r - 1) * gw + c] = w->cells[r * gw + c];
         for (int c = 0; c < gw; c++) w->cells[(rows - 1) * gw + c] = wcell(' ', 0x07);
         w->cy--;
+        if (sel_slot == (int)(w - wins)) {            // the selected text moved up too
+            sel_a = sel_a > gw ? sel_a - gw : 0; sel_b = sel_b > gw ? sel_b - gw : 0;
+        }
     }
 }
 
@@ -533,33 +550,48 @@ static void term_key(struct Win* w, int k) {
 }
 
 // ---------------------------------------------------------------- notepad
-// lays the text out with wrapping. returns the cursor row/col at the end of the
-// text; when draw is set, rows from `skip` on are written into the cell grid.
-static void note_layout(struct Win* w, int skip, int draw, int* out_row, int* out_col) {
-    int cw = win_cols(w), ch = win_rows(w);
-    int row = 0, col = 0;
-    for (int i = 0; i < w->tlen; i++) {
-        char c = w->text[i];
-        if (c == '\n') { row++; col = 0; continue; }
-        if (col >= cw) { row++; col = 0; }
-        if (draw && row >= skip && row - skip < ch)
-            w->cells[(row - skip) * gw + col] = wcell(c, attr(c_black, c_white));
-        col++;
+// steps row, col from where character i - 1 is to where character i is (i = tlen: the end of the text)
+static void note_next(const struct Win* w, int i, int* row, int* col) {
+    if (i && w->text[i - 1] == '\n') { ++*row; *col = 0; }
+    else if (i) ++*col;
+    if (*col >= win_cols(w) && (i == w->tlen || w->text[i] != '\n')) { ++*row; *col = 0; }   // long lines wrap
+}
+static void note_rc(const struct Win* w, int at, int* row, int* col) {
+    *row = *col = 0;
+    for (int i = 0; i <= at; i++) note_next(w, i, row, col);
+}
+static int note_at(const struct Win* w, int row, int col) {   // the place in the text at row, col, or the nearest before it
+    int at = w->tlen, r = 0, c = 0;
+    if (row < 0) return 0;
+    for (int i = 0; i <= w->tlen; i++) {
+        note_next(w, i, &r, &c);
+        if (r > row) break;
+        if (r == row && c <= col) at = i;
     }
-    if (col >= cw) { row++; col = 0; }
-    *out_row = row;
-    *out_col = col;
+    return at;
+}
+static void note_see(struct Win* w) {                 // scrolls so the cursor shows
+    int r, c, rows = win_rows(w);
+    note_rc(w, w->cur, &r, &c);
+    if (r < w->scroll) w->scroll = r;
+    if (r >= w->scroll + rows) w->scroll = r - rows + 1;
 }
 
 static void note_render(struct Win* w) {
-    int ch = win_rows(w);
-    int row, col;
+    int cols = win_cols(w), rows = win_rows(w), row = 0, col = 0, a = 0, b = 0;
     win_clear(w, attr(c_black, c_white));
-    note_layout(w, 0, 0, &row, &col);
-    int skip = (row + 1 > ch) ? row + 1 - ch : 0;
-    note_layout(w, skip, 1, &row, &col);
-    w->cx = col;
-    w->cy = row - skip;
+    sel_get(w, &a, &b);
+    w->cy = -1;                                       // the cursor is scrolled away
+    for (int i = 0; i <= w->tlen; i++) {
+        note_next(w, i, &row, &col);
+        int r = row - w->scroll;
+        if (r >= rows) break;
+        if (r < 0) continue;
+        if (i == w->cur) { w->cx = col; w->cy = r; }
+        if (i == w->tlen || col >= cols) continue;
+        char c = w->text[i] == '\n' ? ' ' : w->text[i];
+        w->cells[r * gw + col] = wcell(c, i >= a && i < b ? attr(c_white, c_desk) : attr(c_black, c_white));
+    }
 }
 
 static char note_none[1];
@@ -580,7 +612,17 @@ static int note_load(struct Win* w, struct FSNode* f) {   // 0 = out of memory
     int n = d ? (int)strlen(d) : 0;
     if (!d || !note_room(w, n)) return 0;
     memcpy(w->text, d, (uint32_t)n); w->text[n] = '\0';
-    w->tlen = n;
+    w->tlen = w->cur = n;
+    note_see(w);
+    return 1;
+}
+// puts s in place of the text from a to b
+static int note_splice(struct Win* w, int a, int b, const char* s, int n) {   // 0 = out of memory, nothing changed
+    if (!note_room(w, w->tlen - (b - a) + n)) return 0;
+    memmove(w->text + a + n, w->text + b, (uint32_t)(w->tlen - b));
+    memcpy(w->text + a, s, (uint32_t)n);
+    w->tlen += n - (b - a); w->text[w->tlen] = '\0';
+    w->cur = a + n;
     return 1;
 }
 
@@ -616,16 +658,22 @@ static void note_save(struct Win* w) {
 
 static void note_key(struct Win* w, int k) {
     note_retitle(w, "");
-    if (k == wk_ctrl_s) {
-        note_save(w);
-    } else if (k == '\n') {
-        if (note_room(w, w->tlen + 1)) w->text[w->tlen++] = '\n';
-    } else if (k == '\b') {
-        if (w->tlen > 0) w->tlen--;
-    } else if (k >= 32 && k < 127) {
-        if (note_room(w, w->tlen + 1)) w->text[w->tlen++] = (char)k;
-    }
-    w->text[w->tlen] = '\0';
+    if (k == wk_ctrl_s) { note_save(w); return; }
+    int r, c, page = win_rows(w) - 1;
+    int dr = k == KEY_UP ? -1 : k == KEY_DOWN ? 1 : k == KEY_PGUP ? -page : k == KEY_PGDN ? page : 0;
+    note_rc(w, w->cur, &r, &c);
+    if (dr) { w->cur = note_at(w, r + dr, w->want); note_see(w); return; }
+    char ch = (char)k;
+    if (k == '\n' || (k >= 32 && k < 127)) note_splice(w, w->cur, w->cur, &ch, 1);
+    else if (k == '\b') { if (w->cur) note_splice(w, w->cur - 1, w->cur, "", 0); }
+    else if (k == KEY_DEL) { if (w->cur < w->tlen) note_splice(w, w->cur, w->cur + 1, "", 0); }
+    else if (k == KEY_LEFT) { if (w->cur) w->cur--; }
+    else if (k == KEY_RIGHT) { if (w->cur < w->tlen) w->cur++; }
+    else if (k == KEY_HOME) w->cur = note_at(w, r, 0);
+    else if (k == KEY_END) w->cur = note_at(w, r, win_cols(w));
+    else return;
+    note_rc(w, w->cur, &r, &w->want);
+    note_see(w);
 }
 
 static void note_button_rect(const struct Win* w, int* x, int* y) {
@@ -1083,7 +1131,8 @@ static int wm_new(int type) {
     w->minimized = 0;
     w->maxed = 0;
     w->page = 0;
-    w->cx = w->cy = w->len = w->tlen = 0;
+    w->cx = w->cy = w->len = w->tlen = w->cur = w->want = 0;
+    if (sel_slot == slot) sel_slot = -1;
     w->line[0] = '\0';
     if (!w->tcap) w->text = note_none;               // a real buffer comes with the first character
     w->text[0] = '\0';
@@ -1446,17 +1495,19 @@ static void draw_cells(struct Win* w, int focused) {
     int note = (w->type == win_note);
     gfx_fill(ox, oy, cl_w(w), cl_h(w), note ? col_white : col_black);
     if (note) note_render(w);
+    int sa = 0, sb = 0;
+    if (!note) sel_get(w, &sa, &sb);
     for (int r = 0; r < rows; r++) {
         for (int c = 0; c < cols; c++) {
             uint16_t v = w->cells[r * gw + c];
-            uint8_t a = (uint8_t)(v >> 8);
+            uint8_t a = r * gw + c >= sa && r * gw + c < sb ? attr(c_black, c_gray) : (uint8_t)(v >> 8);
             char ch = (char)(v & 0xFF);
             int bg = a >> 4;
             if (ch == ' ' && bg == (note ? c_white : c_black)) continue;
             gfx_glyph(ox + c * 8, oy + r * 16, ch, cell_pal[a & 15], cell_pal[bg]);
         }
     }
-    if (focused && ((pit_ticks / 50) & 1) == 0) {      // blinking cursor
+    if (focused && w->cy >= 0 && ((pit_ticks / 50) & 1) == 0) {      // blinking cursor
         int cx = w->cx >= cols ? cols - 1 : w->cx;
         int cy = w->cy >= rows ? rows - 1 : w->cy;
         if (note) {
@@ -2554,6 +2605,7 @@ static void web_html(const char* s, int n) {
     static const char* const skipped[] = { "svg", "template", "canvas", "iframe", "video", "audio", "object", "math", "xlimbo", "style", "datalist", 0 };
     static const char* const controls[] = { "input", "textarea", "button", "select", 0 };
     if (n > web_text_max) n = web_text_max;           // text never outgrows its source by much; keep it bounded
+    if (sel_slot >= 0 && wins[sel_slot].type == win_web) sel_slot = -1;   // other text, other places. shortcut: so a page whose scripts keep changing it loses the selection; find it again in the new text if that annoys
     web_tlen = web_nlinks = web_hlen = web_nimgs = web_img_next = 0;
     web_nctls = web_nforms = 0; web_form_cur = web_focus = web_hover = web_pop = -1;
     web_nscr = web_nspans = web_nostk = 0;
@@ -4526,7 +4578,7 @@ static void web_press(struct Win* w) {
         return;
     }
     for (int b = 0; b < 5; b++) if (in_rect(mx, my, ox + 4 + 28 * b, oy + 4, 24, 22)) { web_button(w, b); return; }
-    if (in_rect(mx, my, ox + web_ax, oy + 4, cw - web_ax - 6, 22)) { web_sel = 1; web_focus = -1; web_finding = 0; inv_win(w); return; }
+    if (in_rect(mx, my, ox + web_ax, oy + 4, cw - web_ax - 6, 22)) { web_sel = 1; web_focus = -1; web_finding = 0; sel_slot = -1; inv_win(w); return; }
     int py = oy + web_bar_h, ph = ch - web_bar_h - web_status_h;
     if (in_rect(mx, my, ox + cw - web_sb_w, py, web_sb_w, ph)) {   // scroll bar: drag the thumb, or page above and below it
         int ty, th = web_thumb(w, &ty);
@@ -4534,10 +4586,12 @@ static void web_press(struct Win* w) {
         else if (th) web_page_by(w, my < py + ty ? 40 - ph : ph - 40);
         return;
     }
+    sel_slot = -1;
     if (web_js_on) { web_focus = -2; inv_win(w); }   // the page has the keyboard: its scripts see the keys
     if (my < py || my >= py + ph) return;
     web_layout(w);
     int o = web_hit(mx - ox, my - py + web_scroll);
+    if (o < 0 || (web_text[o] != '\2' && web_link_at(o) < 0)) sel_mouse(w, 1);   // shortcut: selecting can't start on a link, the press already follows it
     if (o < 0) return;
     int tgt = -1;                                     // the innermost element with an id under the click
     if (web_js_on) for (int i = web_nspans - 1; i >= 0; i--) if (wj->spans[i].a <= o && o < wj->spans[i].b) { tgt = wj->spans[i].tag; break; }
@@ -5122,6 +5176,9 @@ static void window_press(int slot) {
         int sx, sy;
         note_button_rect(w, &sx, &sy);
         if (in_rect(mx, my, sx, sy, 64, 18)) { note_key(w, wk_ctrl_s); inv_win(w); }
+        else if (my < cl_y(w) + cl_h(w) - note_bar_h) sel_mouse(w, 1);
+    } else if (w->type == win_term) {
+        sel_mouse(w, 1);
     }
 }
 
@@ -5164,6 +5221,7 @@ static void on_motion(void) {
     if (!drag) { web_motion(); return; }
     struct Win* w = &wins[drag_slot];
     if (!w->used) { drag = 0; return; }
+    if (drag == 4) { if (sel_slot == drag_slot) sel_mouse(w, 0); return; }   // not if what was selected is gone
     if (drag == 3) { if (w->type == win_web) web_drag(w); else files_drag(w); return; }
     int ox = w->x, oy = w->y, ow = w->w, oh = w->h;
 
@@ -5229,8 +5287,24 @@ static void wm_menu_key(int k) {
     }
 }
 
+static void win_key(struct Win* w, int k) {           // a key for what is in the window
+    if (w->type == win_term) term_key(w, k);
+    else if (w->type == win_note) note_key(w, k);
+    else if (w->type == win_info) info_key(w, k);
+    else if (w->type == win_files) files_key(w, k);
+    else if (w->type == win_web) { web_key(w, k); inv_win(w); }
+    else if (w->type == win_snake) { snake_key(k); inv_win(w); }
+    else if (w->type == win_mines) { mines_key(k); inv_win(w); }
+    else if (w->type == win_photos) { photos_key(w, k); inv_win(w); }
+    else if (w->type == win_calc) { calc_key(k); inv_win(w); }
+    else if (w->type == win_pkgs) pkgs_key(w, k);
+    else if (w->type == win_hex) hex_key(w, k);
+    else if (w->type == win_ide) ide_key(w, k);
+}
+
 static void wm_handle_key(int k) {
     int f = wm_focus();
+    if (k >= wk_shift(KEY_LEFT) && k <= wk_shift(KEY_PGDN) && (f < 0 || wm_menu || wm_mode || !txt_cur(&wins[f]))) k -= 100;   // nothing to select
 
     if (k == wk_f(10)) { wm_quit = 1; return; }
     if (extras_key(k)) return;                        // alt+tab, esc on a popup
@@ -5271,21 +5345,10 @@ static void wm_handle_key(int k) {
         default: break;
     }
 
-    if (f < 0) return;
+    if (f < 0 || clip_key(&wins[f], k)) return;
     int t = task_of(f);
     if (t >= 0) { prog_key(t, k); return; }          // typing goes to the program
-    if (wins[f].type == win_term) term_key(&wins[f], k);
-    else if (wins[f].type == win_note) note_key(&wins[f], k);
-    else if (wins[f].type == win_info) info_key(&wins[f], k);
-    else if (wins[f].type == win_files) files_key(&wins[f], k);
-    else if (wins[f].type == win_web) { web_key(&wins[f], k); inv_win(&wins[f]); }
-    else if (wins[f].type == win_snake) { snake_key(k); inv_win(&wins[f]); }
-    else if (wins[f].type == win_mines) { mines_key(k); inv_win(&wins[f]); }
-    else if (wins[f].type == win_photos) { photos_key(&wins[f], k); inv_win(&wins[f]); }
-    else if (wins[f].type == win_calc) { calc_key(k); inv_win(&wins[f]); }
-    else if (wins[f].type == win_pkgs) pkgs_key(&wins[f], k);
-    else if (wins[f].type == win_hex) hex_key(&wins[f], k);
-    else if (wins[f].type == win_ide) ide_key(&wins[f], k);
+    win_key(&wins[f], k);
 }
 
 // ---------------------------------------------------------------- entry point
@@ -6071,9 +6134,8 @@ static void hex_key(struct Win* w, int k) {
 // write c, build it with cc (programs/cc.c) and run it: line numbers, colours, undo, find, and a build
 // error puts the cursor on its line. one window; its text stays when the window closes, so nothing
 // unsaved is lost until another user opens it, or kittix stops. cc runs as a task (prog.c) whose output comes to ide_out.
-// shortcut: one file at a time and no selection or clipboard (kittix has none yet); add with a system
-// clipboard. tabs in a file become 4 spaces.
-enum { ide_bar = 34, ide_outh = 96, ide_foot = 22, ide_gut = 48, ide_max = 1 << 20, ide_undo_n = 8192 };
+// shortcut: one file at a time, until it gets tabs. a tab in a file, or pasted, becomes 4 spaces.
+enum { ide_bar = 34, ide_outh = 96, ide_foot = 22, ide_gut = 48, ide_max = 1 << 20, ide_undo_n = 1 << 16 };
 static char* ide_t; static int ide_n, ide_cap;        // the text
 static int ide_cur, ide_top, ide_left, ide_want;      // cursor, first line and column shown, the column up / down aim for
 static char ide_path[100], ide_open_path[100], ide_find[64];   // the path box, the file being edited, the find box
@@ -6096,25 +6158,45 @@ static void ide_log(int pos, char c, int ins) {
     if (ide_un_n == ide_undo_n) { memmove(ide_un, ide_un + ide_undo_n / 2, sizeof ide_un / 2); ide_un_n = ide_undo_n / 2; }   // forget the oldest half
     ide_un[ide_un_n].pos = pos; ide_un[ide_un_n].c = c; ide_un[ide_un_n].ins = (char)ins; ide_un[ide_un_n++].grp = ide_grp;
 }
-static void ide_raw_ins(int p, char c) { memmove(ide_t + p + 1, ide_t + p, (uint32_t)(ide_n - p)); ide_t[p] = c; ide_n++; }
-static void ide_raw_del(int p) { memmove(ide_t + p, ide_t + p + 1, (uint32_t)(ide_n - p - 1)); ide_n--; }
-static void ide_ins(char c) {
-    if (!ide_room(ide_n + 1)) { strcpy(ide_msg, "the file is too big"); return; }
-    ide_log(ide_cur, c, 1); ide_raw_ins(ide_cur++, c);
-    ide_dirty = 1; ide_errline = 0;
+static int ide_logs(int n) {                          // can n characters be undone as one step?
+    if (n <= ide_undo_n / 4) return 1;                // shortcut: more than that can't; log whole pieces if it matters
+    ide_un_n = 0; strcpy(ide_msg, "that was too big to undo");
+    return 0;
 }
-static void ide_del(int p) {
-    if (p < 0 || p >= ide_n) return;
-    ide_log(p, ide_t[p], 0); ide_raw_del(p);
-    ide_cur = p; ide_dirty = 1; ide_errline = 0;
+static int ide_tlen(const char* s, int n) { int m = 0; for (int i = 0; i < n; i++) m += s[i] == '\t' ? 4 : s[i] != '\r'; return m; }
+static int ide_puts(const char* s, int n) {           // puts s in at the cursor. 0 = it doesn't fit
+    int m = ide_tlen(s, n), p = ide_cur;
+    if (!ide_room(ide_n + m)) { strcpy(ide_msg, "the file is too big"); return 0; }
+    memmove(ide_t + p + m, ide_t + p, (uint32_t)(ide_n - p));
+    for (int i = 0; i < n; i++)
+        if (s[i] == '\t') { memset(ide_t + p, ' ', 4); p += 4; }
+        else if (s[i] != '\r') ide_t[p++] = s[i];
+    if (ide_logs(m)) for (int i = ide_cur; i < p; i++) ide_log(i, ide_t[i], 1);
+    ide_n += m; ide_cur = p; ide_dirty = 1; ide_errline = 0;
+    return 1;
 }
+static void ide_ins(char c) { ide_puts(&c, 1); }
+static void ide_cut(int a, int b) {                   // takes the text from a to b out
+    if (a < 0 || b > ide_n || a >= b) return;
+    if (ide_logs(b - a)) for (int i = b - 1; i >= a; i--) ide_log(i, ide_t[i], 0);
+    memmove(ide_t + a, ide_t + b, (uint32_t)(ide_n - b));
+    ide_n -= b - a; ide_cur = a; ide_dirty = 1; ide_errline = 0;
+}
+static void ide_del(int p) { ide_cut(p, p + 1); }
 static void ide_undo(void) {
     if (!ide_un_n) { strcpy(ide_msg, "nothing to undo"); return; }
     uint16_t g = ide_un[ide_un_n - 1].grp;
     while (ide_un_n && ide_un[ide_un_n - 1].grp == g) {
-        int p = ide_un[--ide_un_n].pos;
-        if (ide_un[ide_un_n].ins) { ide_raw_del(p); ide_cur = p; }
-        else { ide_raw_ins(p, ide_un[ide_un_n].c); ide_cur = p + 1; }   // fits: the text was this long before
+        int last = ide_un_n - 1, p = ide_un[last].pos, ins = ide_un[last].ins, m = 1;
+        while (m <= last && ide_un[last - m].grp == g && ide_un[last - m].ins == ins && ide_un[last - m].pos == (ins ? p - m : p + m)) m++;   // a run of them at once
+        if (ins) {
+            p -= m - 1;
+            memmove(ide_t + p, ide_t + p + m, (uint32_t)(ide_n - p - m)); ide_n -= m; ide_cur = p;
+        } else {                                      // fits: the text was this long before
+            memmove(ide_t + p + m, ide_t + p, (uint32_t)(ide_n - p)); ide_n += m; ide_cur = p + m;
+            for (int i = 0; i < m; i++) ide_t[p + i] = ide_un[last - i].c;
+        }
+        ide_un_n -= m;
     }
     ide_dirty = 1;
 }
@@ -6149,6 +6231,7 @@ static void ide_load(struct FSNode* f) {              // f: the file, or 0 for a
         if (d[i] == '\t') { memset(ide_t + ide_n, ' ', 4); ide_n += 4; }
         else if (d[i] != '\r') ide_t[ide_n++] = d[i];
     }
+    if (sel_slot >= 0 && wins[sel_slot].type == win_ide) sel_slot = -1;
     ide_cur = ide_top = ide_left = ide_want = ide_un_n = ide_dirty = ide_errline = ide_focus = ide_on = 0;
     ide_out[0] = 0;
     if (f) fm_path(f, ide_path, sizeof ide_path);
@@ -6283,6 +6366,8 @@ static void draw_ide(struct Win* w) {
     int y0 = oy + ide_bar + 4, line = 0, col = 0, in = code, from = 0, cl = ide_line_at(ide_cur);   // from: where it began
     char quote = 0;
     uint32_t c = 0;
+    int sa = 0, sb = 0;
+    sel_get(w, &sa, &sb);
     gfx_clip_push(ox, oy + ide_bar + 1, cw, rows * 16 + 6);
     for (int i = 0; i <= ide_n && line < ide_top + rows; i++) {
         int y = y0 + (line - ide_top) * 16, vis = line >= ide_top;
@@ -6293,6 +6378,7 @@ static void draw_ide(struct Win* w) {
             sb_num(num, &k, (uint32_t)line + 1);
             gfx_text_mono(ox + ide_gut - 12 - 8 * k, y, num, line == cl ? 0xC6C6C6 : 0x6A6A6A, gfx_none);
         }
+        if (i >= sa && i < sb && vis && col >= ide_left) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 8, 16, 0x264F78);
         if (i == ide_cur && vis && !ide_focus && blink && col >= ide_left) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 2, 16, col_white);
         if (i == ide_n) break;
         char a = ide_t[i], b = i + 1 < ide_n ? ide_t[i + 1] : 0;
@@ -6318,7 +6404,7 @@ static void draw_ide(struct Win* w) {
     gfx_fill(ox, py, cw, ide_outh, 0x181818);
     gfx_hline(ox, py, cw, 0x333333);
     gfx_clip_push(ox + 8, py, cw - 16, ide_outh);
-    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save    ctrl+b build    ctrl+r run    ctrl+z undo    ctrl+f find    ctrl+o open", 0x7A7A7A, gfx_none);
+    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+o open  ctrl+x/c/v cut, copy, paste", 0x7A7A7A, gfx_none);
     for (const char* p = ide_out; *p && lines < 5; lines++) {
         int k = 0;
         while (p[k] && p[k] != '\n' && k < 150) { t[k] = p[k]; k++; }
@@ -6349,13 +6435,10 @@ static void ide_press(struct Win* w) {
     }
     ide_btn(w, 0, &bx, &by);
     if (in_rect(mx, my, cl_x(w) + 10, by, bx - cl_x(w) - 18, 24)) { ide_focus = 1; ide_msg[0] = 0; return; }
-    int r = my - cl_y(w) - ide_bar - 4, c = (mx - cl_x(w) - ide_gut + 4) / 8;
+    int r = my - cl_y(w) - ide_bar - 4;
     if (r < 0 || r / 16 >= ide_rows(w)) return;
-    int p = ide_line_start(ide_top + r / 16), e = ide_eol(p);
-    p += (c < 0 ? 0 : c) + ide_left;
-    ide_cur = p > e ? e : p;
-    ide_want = ide_cur - ide_bol(ide_cur);
     ide_focus = 0;
+    sel_mouse(w, 1);
     strcpy(ide_path, ide_open_path);
 }
 static void ide_key(struct Win* w, int k) {
@@ -6407,6 +6490,154 @@ static void ide_key(struct Win* w, int k) {
     } else return;
     ide_want = ide_cur - ide_bol(ide_cur);
     ide_see(w);
+}
+
+// ---------------------------------------------------------------- clipboard
+// ctrl+c, ctrl+x, ctrl+v and ctrl+a in every window. text is selected with the mouse in notepad, the ide, a
+// terminal and a web page, and with shift + arrows in the first two. a one-line box (address bar, search, a
+// name being typed) has no selection: copy and cut take all of it, paste types into it.
+// shortcut: programs get pasted text as typed keys, and can't read or set the clipboard; add a system call when one needs to
+static int* txt_cur(struct Win* w) { return w->type == win_note ? &w->cur : w->type == win_ide && !ide_focus ? &ide_cur : 0; }   // the cursor of text that can be selected and changed
+static void txt_see(struct Win* w) {                  // the cursor was put somewhere
+    int r;
+    if (w->type == win_note) { note_rc(w, w->cur, &r, &w->want); note_see(w); }
+    else { ide_want = ide_cur - ide_bol(ide_cur); ide_see(w); }
+}
+static void txt_splice(struct Win* w, int a, int b, const char* s, int n) {   // s takes the place of the text from a to b
+    if (w->type == win_note) {
+        note_retitle(w, "");
+        if (!note_splice(w, a, b, s, n)) notify("out of memory: nothing changed");
+    } else {
+        ide_msg[0] = 0; ide_sure = 0; ide_grp++;
+        if (!ide_room(ide_n - (b - a) + ide_tlen(s, n))) { strcpy(ide_msg, "the file is too big"); return; }
+        ide_cut(a, b); ide_cur = a;
+        if (n) ide_puts(s, n);
+    }
+    sel_slot = -1;
+    txt_see(w);
+}
+
+static int sel_at(struct Win* w) {                    // the place in w's text under the mouse
+    int c = (mx - cl_x(w) + 4) / 8, y = my - cl_y(w);
+    if (w->type == win_web) return web_near(mx - cl_x(w), y - web_bar_h + web_scroll);
+    if (w->type == win_ide) { y -= ide_bar + 4; c = (mx - cl_x(w) - ide_gut + 4) / 8; }
+    int r = y < 0 ? -1 : y / 16;
+    if (c < 0) c = 0;
+    if (w->type == win_note) return note_at(w, w->scroll + r, c);
+    if (w->type == win_ide) {
+        int p = ide_line_start(ide_top + r < 0 ? 0 : ide_top + r), e = ide_eol(p);
+        return p + c + ide_left > e ? e : p + c + ide_left;
+    }
+    int rows = win_rows(w), cols = win_cols(w);
+    return (r < 0 ? 0 : r >= rows ? rows - 1 : r) * gw + (c > cols ? cols : c);
+}
+static void sel_mouse(struct Win* w, int start) {     // the button went down in w's text, or the mouse moved since
+    int p = sel_at(w), *cur = txt_cur(w);
+    if (start) { sel_slot = drag_slot = (int)(w - wins); sel_a = p; drag = 4; }
+    sel_b = p;
+    if (cur) { *cur = p; txt_see(w); }
+    inv_win(w);
+}
+
+static void clip_set(const char* s, int n) {
+    char* t = (char*)kmalloc((size_t)n + 1);
+    if (!t) { notify("out of memory: not copied"); return; }
+    memcpy(t, s, (uint32_t)n);
+    if (clip) kfree(clip);
+    clip = t; clip_n = n;
+}
+static void clip_sel(struct Win* w, int a, int b) {   // copies the selected text
+    if (w->type == win_note) { clip_set(w->text + a, b - a); return; }
+    if (w->type == win_ide) { clip_set(ide_t + a, b - a); return; }
+    int n = 0;
+    if (w->type == win_web) {
+        char* t = (char*)kmalloc((size_t)(b - a));
+        if (!t) { notify("out of memory: not copied"); return; }
+        for (int i = a; i < b; i++) {
+            char c = web_text[i];                     // 1 to 3 stand for a picture, a form field, a gap
+            if (c == '\n' || (uint8_t)c >= 32) t[n++] = (uint8_t)c == 0xA0 ? ' ' : c;
+            else if (c == '\3' && n && t[n - 1] != ' ') t[n++] = ' ';
+        }
+        clip_set(t, n);
+        kfree(t);
+        return;
+    }
+    static char t[(gw + 1) * gh];
+    int cols = win_cols(w);
+    for (int r = a / gw; r * gw < b; r++) {           // a terminal: no blanks at the ends of lines, and a wrapped line stays one
+        int c = r == a / gw ? a % gw : 0, e = b - r * gw < cols ? b - r * gw : cols, last = 0;
+        for (; c < e; c++) { t[n++] = (char)w->cells[r * gw + c]; if (t[n - 1] != ' ') last = 0; else last++; }
+        n -= last;
+        if ((r + 1) * gw < b && (char)w->cells[r * gw + cols - 1] == ' ') t[n++] = '\n';
+    }
+    clip_set(t, n);
+}
+
+static char* clip_box(struct Win* w) {                // the text of the one-line box being typed in, 0 = none
+    static char num[40];
+    switch (w->type) {
+        case win_term: case win_hex: return w->line;
+        case win_files: return w->prompt && w->prompt != pm_delete ? w->pbuf : 0;
+        case win_pkgs: return pk_find;
+        case win_ide: return ide_focus == 1 ? ide_path : ide_find;
+        case win_web: return web_finding ? web_find : web_focus == -1 ? web_addr : web_focus >= 0 && web_focus < web_nctls ? web_fval[web_focus] : 0;
+        case win_calc: if (c_err) return 0; c_fmt(c_cur, 0, num); return num;
+        default: return 0;
+    }
+}
+
+static int clip_key(struct Win* w, int k) {           // 1 = the key was used up here
+    int slot = (int)(w - wins), t = task_of(slot), a, b, had = sel_get(w, &a, &b), *cur = txt_cur(w);
+    if (t >= 0 && w->type == win_ide) return 0;       // it is building
+    if (cur && had && sel_b != *cur) had = 0;         // the cursor went elsewhere since
+    char* box = t >= 0 || cur ? 0 : clip_box(w);
+
+    if (k == wk_ctrl('c') || k == wk_ctrl('x')) {
+        int cut = k == wk_ctrl('x');
+        if (had) { clip_sel(w, a, b); if (cut && cur) txt_splice(w, a, b, "", 0); return 1; }
+        if (t >= 0) return 0;                         // the program's own ctrl+c
+        if (!box || !box[0]) return 1;
+        if (w->type == win_web && !web_finding && web_focus >= 0 && web_ctls[web_focus].type == f_pass) { notify("a password can't be copied"); return 1; }
+        int n = (int)strlen(box);
+        clip_set(box, n);
+        if (cut) while (n-- > 0) win_key(w, '\b');
+        return 1;
+    }
+    if (k == wk_ctrl('v')) {
+        if (cur) { if (clip_n) txt_splice(w, had ? a : *cur, had ? b : *cur, clip, clip_n); return 1; }
+        if (t >= 0) {
+            for (int i = 0; i < clip_n && i < 1000; i++) if (clip[i] != '\r') prog_key(t, (uint8_t)clip[i]);
+            if (clip_n > 1000) notify("only the first 1000 characters were pasted");   // shortcut: what a program's key queue holds (key_max in prog.c)
+            return 1;
+        }
+        int n = clip_n;
+        while (n && clip[n - 1] == '\n') n--;
+        if (box) for (int i = 0; i < n; i++) win_key(w, clip[i] == '\n' || clip[i] == '\t' ? ' ' : (uint8_t)clip[i]);   // a line end is a space: pasting never runs or sends anything
+        return 1;
+    }
+    if (k == wk_ctrl('a')) {
+        if (t >= 0) return 0;
+        if (w->type == win_web && web_focus == -1 && !web_sel && !web_finding) { web_sel = 1; sel_slot = -1; return 1; }   // the address; once more: the page
+        if (!cur && w->type != win_term && (w->type != win_web || web_finding || web_focus >= 0)) return 1;
+        sel_slot = slot; sel_a = 0;
+        sel_b = w->type == win_note ? w->tlen : w->type == win_ide ? ide_n : w->type == win_web ? web_tlen : w->cy * gw + w->cx;
+        if (cur) *cur = sel_b;
+        if (w->type == win_web) web_sel = 0;
+        return 1;
+    }
+    if (cur && k >= wk_shift(KEY_LEFT) && k <= wk_shift(KEY_PGDN)) {   // shift + arrows: the cursor moves, the other end stays
+        a = had ? sel_a : *cur;
+        win_key(w, k - 100);
+        sel_slot = slot; sel_a = a; sel_b = *cur;
+        return 1;
+    }
+    if (cur && had && (k == '\b' || k == KEY_DEL || k == '\n' || (k == '\t' && w->type == win_ide) || (k >= 32 && k < 127))) {
+        txt_splice(w, a, b, "", 0);                   // typing replaces what is selected
+        if (k == '\b' || k == KEY_DEL) return 1;
+        if (w->type == win_ide) ide_grp--;            // ide_key counts one up: both are one undo step
+    }
+    if (sel_slot == slot && (w->type != win_web || k < KEY_LEFT || k > KEY_PGDN)) sel_slot = -1;   // a page can scroll and keep it
+    return 0;
 }
 
 // ---------------------------------------------------------------- photos
@@ -6541,6 +6772,12 @@ static void wm_wheel(int dz) {
     struct Win* w = &wins[slot];
     if (w->type == win_files) { w->scroll += dz * 40; if (w->scroll < 0) w->scroll = 0; }
     else if (w->type == win_web) web_wheel(w, dz);
+    else if (w->type == win_note) {
+        int r, c; note_rc(w, w->tlen, &r, &c);
+        w->scroll += dz * 3;
+        if (w->scroll > r) w->scroll = r;
+        if (w->scroll < 0) w->scroll = 0;
+    }
     else if (w->type == win_pkgs) pk_top += dz;       // draw_pkgs keeps it in range
     else if (w->type == win_hex) { int m = ((int)hx_size(w) + 15) / 16 - hx_rows(w); w->scroll += dz * 3; if (w->scroll > m) w->scroll = m; if (w->scroll < 0) w->scroll = 0; }
     else if (w->type == win_ide) { int m = ide_line_at(ide_n); ide_top += dz * 3; if (ide_top > m) ide_top = m; if (ide_top < 0) ide_top = 0; }

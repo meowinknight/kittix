@@ -136,15 +136,15 @@ int input_key(void) {
 
         if (ext) {
             switch (mk) {
-                case 0x4B: return KEY_LEFT;
-                case 0x4D: return KEY_RIGHT;
-                case 0x48: return KEY_UP;
-                case 0x50: return KEY_DOWN;
+                case 0x4B: return shift ? wk_shift(KEY_LEFT) : KEY_LEFT;
+                case 0x4D: return shift ? wk_shift(KEY_RIGHT) : KEY_RIGHT;
+                case 0x48: return shift ? wk_shift(KEY_UP) : KEY_UP;
+                case 0x50: return shift ? wk_shift(KEY_DOWN) : KEY_DOWN;
                 case 0x53: return KEY_DEL;
-                case 0x47: return KEY_HOME;
-                case 0x4F: return KEY_END;
-                case 0x49: return KEY_PGUP;
-                case 0x51: return KEY_PGDN;
+                case 0x47: return shift ? wk_shift(KEY_HOME) : KEY_HOME;
+                case 0x4F: return shift ? wk_shift(KEY_END) : KEY_END;
+                case 0x49: return shift ? wk_shift(KEY_PGUP) : KEY_PGUP;
+                case 0x51: return shift ? wk_shift(KEY_PGDN) : KEY_PGDN;
                 default: continue;
             }
         }

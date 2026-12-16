@@ -64,7 +64,7 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 | `ps2_irq()` | runs on irq1/irq12: drains the 8042, sorts bytes into the keyboard ring or the mouse ring (status bit 5 = "from the mouse") |
 | `input_open()` | enables the aux port, turns on both irqs in the controller, turns on the scroll wheel (rates 200, 100, 80, then id 3 = 4-byte packets), tells the mouse to stream packets, unmasks irq1 + irq12 |
 | `input_close()` | masks the irqs, stops the mouse, hands the controller back so the text shell's polling keyboard code works again |
-| `input_key()` | pops scancodes, tracks shift/ctrl/alt, returns `wk_alt_tab` / `wk_alt_up`, ascii / `KEY_*` / `wk_f(n)` / `wk_cf(n)` / `wk_sf(n)` / `wk_ctrl_s` |
+| `input_key()` | pops scancodes, tracks shift/ctrl/alt, returns `wk_alt_tab` / `wk_alt_up`, ascii / `KEY_*` / `wk_f(n)` / `wk_cf(n)` / `wk_sf(n)` / `wk_ctrl_s` / `wk_ctrl(c)` / `wk_shift(KEY_*)` |
 | `input_mouse()` | assembles 3- or 4-byte packets (re-syncs on bit 3), returns dx, dy (down = positive), the button bits and the wheel `dz` (usb mice feed the same path) |
 
 ## the vfs (kernel.c)
@@ -92,7 +92,8 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 | `draw_cells()` | terminal + notepad: draws the cell grid with the bitmap font, blinking cursor, notepad status bar and save button |
 | `draw_info()` | control center, drawn with pixels (sidebar + 5 pages) |
 | `term_*` | terminal windows: programs run beside the desktop (`prog_event()` gets their text and pictures); everything else goes to the kernel's shell (`os_shell()`) |
-| `note_*` | notepad: wrapped text, ctrl+s or the save button writes `note.txt` |
+| `note_*` | notepad: wrapped text with a cursor (`note_next()` is the wrapping rule, `note_splice()` every change), ctrl+s or the save button writes `note.txt` |
+| `clip_*` / `sel_*` / `txt_*` | the clipboard: `clip_key()` sees every key before the window does, `sel_mouse()` selects, `txt_splice()` changes notepad's and the ide's text, `clip_box()` is the one-line box being typed in |
 | `ide_*` | ide: text buffer, undo log, colours; builds with `/bin/cc` as a task whose output goes to `ide_out` |
 | `hx_*` / `hex_*` | hex viewer, drawn straight from the file |
 | `win_at() / win_hit()` | which window is under the pointer, and which part (title, buttons, edges, corners, client) |
