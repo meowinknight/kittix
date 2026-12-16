@@ -796,6 +796,7 @@ static void cookie_set(const char* v, const char* host, int tls) {   // v: a set
 }
 
 void (*http_progress)(uint32_t got);                 // if set: told the bytes received so far, while a download runs
+static int ends_with(const char* s, const char* end) { int a = (int)strlen(s), b = (int)strlen(end); return a >= b && !strcmp(s + a - b, end); }
 int http_get(char* url, char* buf, int max, const char** err) {
     const char* body = http_body;
     http_body = 0;
@@ -836,7 +837,8 @@ int http_get(char* url, char* buf, int max, const char** err) {
         int n = 0;
         const char* parts[] = { body ? "POST " : "GET ", safe, " HTTP/1.0\r\nHost: ", host,
                                 "\r\nUser-Agent: Kittix/1.0\r\nAccept: text/html, text/plain, image/jpeg, image/png, */*;q=0.5\r\nAccept-Language: en\r\nConnection: close\r\n", cook,
-                                body ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "", body ? clen : "",
+                                !body ? "" : ends_with(safe, "/git-upload-pack") ? "Content-Type: application/x-git-upload-pack-request\r\nContent-Length: " :   // git's servers insist
+                                    "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ", body ? clen : "",
                                 body ? "\r\n" : "", "\r\n", body ? body : "" };
         for (int i = 0; i < 11; i++) for (const char* c = parts[i]; *c && n < (int)sizeof req - 1; c++) req[n++] = *c;
         if (n >= (int)sizeof req - 1) { *err = "form too big to send"; tcp_seg(4, 0, 0); tc.open = 0; return -1; }
@@ -943,6 +945,11 @@ int net_fetch_post(char* url, const char* body, char* buf, int max) {
 int net_fetch_start_page(char* url, char* buf, int max) {
     if (task_live) return 0;
     http_page = 1;
+    return net_fetch_start(url, buf, max);
+}
+int net_fetch_text(char* url, const char* body, char* buf, int max) {   // for programs: no cookies. body: text to post, or 0
+    if (task_live) return 0;
+    http_body = body;
     return net_fetch_start(url, buf, max);
 }
 // the task is simply never resumed: what it was working on is set up anew by the next fetch

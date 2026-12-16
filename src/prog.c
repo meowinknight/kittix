@@ -48,6 +48,7 @@ int prog_wm = -1, wm_logged;
 uint32_t prog_req[4], prog_wm_mem;
 static uint32_t wm_phys;                              // where that memory really is
 static int req_ret;
+static int fetch_by = -1;                             // the task a download goes into the memory of
 
 // ---- segments: kernel code/data, user code/data, and the tss (it holds the kernel stack the cpu
 // switches to when a program is interrupted or makes a system call)
@@ -177,6 +178,27 @@ static void finish(int code, int crash) {
 }
 
 // ---- system calls: eax = number, ebx / ecx / edx = arguments, result in eax
+static int sys_fetch(const struct fetch* f) {
+    static char url[net_url_max], post[1024];
+    uint32_t u = (uint32_t)f->url, p = (uint32_t)f->post, b = (uint32_t)f->buf, e = (uint32_t)f->err;
+    int len = -1; uint32_t got; const char* err = "the network is busy";
+    if (!ok_str(u) || (p && !ok_str(p)) || f->max < 1024 || !ok_range(b, (uint32_t)f->max) || !ok_range(e, 128)) return -1;
+    if (strlen(U(u)) >= sizeof url || (p && strlen(U(p)) >= sizeof post)) return -1;
+    if (fetch_by < 0) {
+        strcpy(url, U(u));
+        if (p) strcpy(post, U(p));
+        // not net_fetch_post: that one sends and keeps the browser's cookies
+        if (net_fetch_text(url, p ? post : 0, U(b), f->max)) {
+            fetch_by = cur;
+            while (net_fetch_poll(&len, &err, &got)) to_main();   // prog_kill stops it
+            fetch_by = -1;
+        }
+    }
+    int i = 0;
+    for (; err && err[i] && i < 127; i++) U(e)[i] = err[i];
+    U(e)[i] = 0;
+    return len;
+}
 struct regs { uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax, es, ds; };   // as the stub pushed them
 
 static int key_get(struct task* k) {
@@ -253,6 +275,44 @@ void prog_syscall(struct regs* r) {
             *(int*)U(a) = x; *(int*)U(b) = y;
             break;
         }
+        case SYS_LISTDIR: {
+            struct FSNode* f = ok_str(a) ? vfs_lookup(U(a)) : 0;
+            if (!f || !f->is_dir || !c || !ok_range(b, c)) { ret = -1; break; }
+            char* to = U(b); uint32_t n = 0;
+            for (f = f->first_child; f; f = f->next_sibling) {
+                uint32_t l = strlen(f->name), all = l + 1 + (uint32_t)f->is_dir;
+                if ((uint32_t)ret == n && n + all < c) {   // the first that doesn't fit ends the text
+                    memcpy(to + n, f->name, l);
+                    if (f->is_dir) to[n + l] = '/';
+                    n += all; to[n - 1] = '\n';
+                }
+                ret += (int)all;
+            }
+            to[n] = 0;
+            break;
+        }
+        case SYS_MAKEDIR: case SYS_REMOVE: {
+            struct FSNode* f = ok_str(a) ? vfs_lookup(U(a)) : 0;
+            ret = -1;
+            if (!ok_str(a) || !U(a)[0] || !f != (r->eax == SYS_MAKEDIR)) break;
+            for (const struct FSNode* d = current_dir; f; d = d->parent) { if (d == f) f = 0; if (d == root_dir) break; }   // not the folder the shell is in
+            if (r->eax == SYS_REMOVE) ret = f && vfs_delete(f) ? 0 : -1;
+            else { vfs_mkdir(U(a)); if (vfs_lookup(U(a))) ret = 0; }
+            break;
+        }
+        case SYS_TIME: ret = (int)(uint32_t)udiv64((unsigned long long)now_ms(), 1000, 0); break;
+        case SYS_GETCWD: {
+            const struct FSNode* way[64]; uint32_t n = 0, len = 0;
+            for (const struct FSNode* f = current_dir; f != root_dir && n < 64; f = f->parent) { way[n++] = f; len += strlen(f->name) + 1; }
+            if (b < 2 || len >= b || !ok_range(a, b)) { ret = -1; break; }
+            char* to = U(a);
+            if (!n) *to++ = '/';
+            while (n) { *to++ = '/'; strcpy(to, way[--n]->name); to += strlen(to); }
+            *to = 0;
+            ret = len ? (int)len : 1;
+            break;
+        }
+        case SYS_FETCH: ret = ok_range(a, sizeof(struct fetch)) ? sys_fetch((const struct fetch*)U(a)) : -1; break;
         default: ret = cur != prog_wm ? -1 : r->eax > SYS_WM_KILL && r->eax <= SYS_WM_LAST && r->eax != SYS_WM_JOB ? wm_ask(r->eax, a, b, c) : wm_syscall(r->eax, a, b, c);
     }
     r->eax = (uint32_t)ret;
@@ -494,7 +554,11 @@ void prog_key(int t, int k) {
     if (k >= wk_shift(KEY_LEFT) && k <= wk_shift(KEY_PGDN)) k -= 100;   // programs only know the plain arrows
     if ((s->khead + 1) % key_max != s->ktail) { s->keys[s->khead] = k; s->khead = (s->khead + 1) % key_max; }
 }
-void prog_kill(int t) { if (tasks[t].state == 1) tasks[t].state = 2; }
+void prog_kill(int t) {
+    if (tasks[t].state != 1) return;
+    tasks[t].state = 2;
+    if (fetch_by == t) { net_fetch_stop(); fetch_by = -1; }
+}
 
 // how task t ended, in words (0 = normally, exit code 0); frees it. buf: 64 bytes
 const char* prog_result(int t, char* buf) {

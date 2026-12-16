@@ -17,6 +17,12 @@ static inline int  ticks_ms(void) { return sys3(SYS_TICKS, 0, 0, 0); }
 static inline int  readfile(const char* path, char* buf, int max) { return sys3(SYS_READFILE, (int)path, (int)buf, max); }
 static inline int  writefile(const char* path, const char* data, int n) { return sys3(SYS_WRITEFILE, (int)path, (int)data, n); }
 static inline void clear(void) { sys3(SYS_CLEAR, 0, 0, 0); }
+static inline int  listdir(const char* path, char* names, int max) { return sys3(SYS_LISTDIR, (int)path, (int)names, max); }
+static inline int  makedir(const char* path) { return sys3(SYS_MAKEDIR, (int)path, 0, 0); }
+static inline int  removefile(const char* path) { return sys3(SYS_REMOVE, (int)path, 0, 0); }
+static inline unsigned unixtime(void) { return (unsigned)sys3(SYS_TIME, 0, 0, 0); }
+static inline int  getcwd(char* path, int max) { return sys3(SYS_GETCWD, (int)path, max, 0); }
+static inline int  fetch(const char* url, const char* post, char* buf, int max, char* err) { struct fetch f = { url, post, buf, max, err }; return sys3(SYS_FETCH, (int)&f, 0, 0); }
 static inline int  random(void) { return sys3(SYS_RANDOM, 0, 0, 0); }
 
 static inline int  strlen(const char* s) { int n = 0; while (s[n]) n++; return n; }

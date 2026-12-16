@@ -455,6 +455,22 @@ kittix storage, and the packages saved in it, carry over.
 - **forgot root's password:** boot the iso without your storage disk (defaults: root / root), then
   copy your files off, or `mkkfs` it again.
 
+### git
+
+`git` keeps the history of a folder. Its repositories are real ones: copy the folder to another computer and the git there can use it.
+
+```
+git clone github.com/antirez/kilo     the newest version; --full gets the history too
+cd kilo
+git status
+git diff
+git add .
+git commit -m what changed            no quotes needed
+git log
+```
+
+There are also `init`, `restore`, `branch`, `checkout` and `config user.name`; `git` alone lists them. There is no push, pull or merge yet, only public repositories can be cloned, a repository can be 4 mb, and files whose names are over 31 letters are left out.
+
 ### the c compiler
 
 `cc` is a C compiler that runs inside Kittix (`programs/cc.c`). It compiles straight to x86 machine code and writes a Kittix program, with no assembler or linker. Example sources are in `/src`:

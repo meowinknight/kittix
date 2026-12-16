@@ -167,6 +167,18 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | hex viewer: open by path, by double-click, jump to an offset, bad offset, end of file, click a byte | pass |
 | packages window: scroll to the end, then install clicks the right row | pass |
 
+### git (1.1.19)
+
+`programs/git.c` was also built on windows against a small stand-in for `kittix.h`, to compare it with the real git.
+
+| test | result |
+|---|---|
+| repositories it made (two commits, a branch, a deleted file, a 200 kb binary), checked with `git fsck --full`, `git status`, `git log`, `git diff` elsewhere | no complaints, the same changes |
+| clones of octocat/Hello-World, octocat/Spoon-Knife and antirez/kilo (`--full` too), checked with `git fsck --full` | no complaints |
+| a repository over 4 mb, one that isn't there, an address that is no repository | said so |
+| in kittix: init, status, add, commit, log, clone, diff, branch, checkout, in a terminal, the ide's terminal and the text shell | pass |
+| closing the terminal while it clones, then cloning again | pass |
+
 ### compiler
 
 | test | result |

@@ -23,6 +23,7 @@ extern struct FSNode* root_dir;
 extern struct FSNode* current_dir;
 struct FSNode* find_node(const char* name);
 void vfs_touch(const char* name);
+void vfs_mkdir(const char* name);
 // used by the file manager: they work on any directory, never print, and recycle memory
 struct FSNode* vfs_create(struct FSNode* parent, const char* name, int is_dir);  // NULL if the name exists
 int vfs_delete(struct FSNode* node);       // node and everything below it; 0 if not allowed
@@ -103,7 +104,7 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.1.18"
+#define KITTIX_VERSION "1.1.19"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command
@@ -162,6 +163,7 @@ int  http_get(char* url, char* buf, int max, const char** err);
 extern void (*http_progress)(uint32_t got);   // net.c: called with the bytes so far while http_get downloads
 int  net_fetch_post(char* url, const char* body, char* buf, int max);   // a form post, else like net_fetch_start
 int  net_fetch_start(char* url, char* buf, int max);       // http_get in the background; 0 = one is running
+int  net_fetch_text(char* url, const char* body, char* buf, int max);   // for a program: no cookies; body: text to post, or 0
 void net_fetch_stop(void);                               // drops the running one
 int  net_fetch_start_page(char* url, char* buf, int max);   // a page the user opened: the only one that sends and keeps cookies
 int  net_fetch_poll(int* len, const char** err, uint32_t* got);   // call every loop: 1 = still loading   // net.c: body length or -1; url follows redirects

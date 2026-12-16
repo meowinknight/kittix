@@ -41,8 +41,17 @@ enum {
     SYS_WM_PICS = 32,    // (struct Pic*, max) -> how many         pictures on fat partitions
     SYS_WM_PIC = 33,     // (struct Pic*, buffer, max) -> its size, -1 = can't
     SYS_WM_PKGS = 34,    // (struct pkg_row*, max) -> how many
-    SYS_WM_LAST = 34
+    SYS_WM_LAST = 34,
+    // more for every program
+    SYS_LISTDIR = 64,    // (path, names, max) -> bytes all of them take, -1 = no such folder.  "file\nfolder/\n", 0-terminated, as many as fit
+    SYS_MAKEDIR = 65,    // (path) -> 0, -1 = can't
+    SYS_REMOVE = 66,     // (path) -> 0, -1 = can't           a file, or a folder with all that is in it
+    SYS_TIME = 67,       // () -> seconds since 1970
+    SYS_GETCWD = 68,     // (path, max) -> its length, -1 = too long       the folder the shell is in
+    SYS_FETCH = 69       // (struct fetch*) -> bytes, -1 = failed           waits for it
 };
+// downloads url (http or https) into buf; post: text to send, or 0. https needs twice the room. err: why it failed
+struct fetch { const char *url, *post; char* buf; int max; char* err; };   // err: 128 bytes
 #define WM_MEM_AT 0x10000000
 enum { net_url_max = 1024 };            // every url buffer: a redirect writes the new address into it
 enum { WP_ARROW, WP_EW, WP_NS, WP_NWSE, WP_NESW, WP_HAND };

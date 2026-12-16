@@ -12,7 +12,7 @@ stage 1 happens in the 1.x releases, and finishing it makes 2.0. stage 6 is what
 | 5 | 5.0 -> 6.0 | browser | 10 |
 | 6 | 6.0 and later | general polish | 9 |
 
-a ticked box is done. "today" says what kittix 1.1.18 already has of an item.
+a ticked box is done. "today" says what kittix 1.1.19 already has of an item.
 
 ## 1.0 -> 2.0: everyday desktop comfort
 
@@ -38,7 +38,7 @@ a ticked box is done. "today" says what kittix 1.1.18 already has of an item.
 - [x] project folders: 1.1.17
 - [x] integrated terminal: 1.1.18
 - [x] search across source files: 1.1.14
-- [ ] git client
+- [x] git client: 1.1.19
 - [ ] better documentation viewer
 
 ## 3.0 -> 4.0: system settings
