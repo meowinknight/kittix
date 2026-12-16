@@ -25,8 +25,6 @@
 #include <bearssl.h>
 
 void sha256(const void* data, uint32_t len, uint8_t out[32]);
-long long js_host_now_ms(void);
-unsigned long long udiv64(unsigned long long n, unsigned long long d, unsigned long long* r);   // js.c (no 64-bit division here)
 
 enum { name_max = 31, files_max = 256, path_max = 128, line_max = 256 };
 
@@ -333,7 +331,7 @@ static int install_buf(const char* t, uint32_t len, const char* origin) {
         cat(entry, "\ndesc="); cat(entry, P.desc); cat(entry, "\narch="); cat(entry, P.arch);
         cat(entry, "\nmaintainer="); cat(entry, P.maint); cat(entry, "\ndepends="); cat(entry, P.depends);
         cat(entry, "\noptdepends="); cat(entry, P.optdepends);
-        uint32_t now = (uint32_t)udiv64((unsigned long long)js_host_now_ms(), 1000, 0);   // seconds since 1970
+        uint32_t now = (uint32_t)udiv64((unsigned long long)now_ms(), 1000, 0);   // seconds since 1970
         int k = 0; char rev[24];
         uint32_t v = now;
         do { rev[k++] = (char)('0' + v % 10); v /= 10; } while (v);
@@ -910,7 +908,7 @@ static void cmd_clean(void) {
     kfs_save(0);
 }
 
-// ---- for the desktop's package manager (wm.c)
+// ---- for the desktop's packages window (SYS_WM_PKGS)
 // every package installed or in the repository, by name: what is installed and what is available
 int pkg_rows(struct pkg_row* r, int max) {
     int n = 0;
@@ -935,22 +933,25 @@ int pkg_rows(struct pkg_row* r, int max) {
         }
         strcpy(r[k].inst, P.version);
     }
+    for (int i = 0; i < n; i++) r[i].newer = r[i].avail[0] && r[i].inst[0] && vercmp(r[i].avail, r[i].inst) > 0;
     for (int i = 1; i < n; i++) for (int j = i; j > 0 && strcmp(r[j - 1].name, r[j].name) > 0; j--) { struct pkg_row t = r[j]; r[j] = r[j - 1]; r[j - 1] = t; }
     return n;
 }
-int pkg_newer(const char* avail, const char* inst) { return avail[0] && inst[0] && vercmp(avail, inst) > 0; }
-// runs a pkg command line ("install hello") with what it prints going into out
-extern char redir_buffer[];
-extern int redir_pos;
-void redir_start(void);
-void redir_stop(void);
-void pkg_run(const char* args, char* out, int max) {
-    redir_start();
-    cmd_pkg(args);
-    redir_stop();
-    int n = redir_pos < max - 1 ? redir_pos : max - 1;
-    memcpy(out, redir_buffer, (uint32_t)n);
-    out[n] = 0;
+// the package the bootloader loaded next to the kernel (iso, build.bat): the desktop. installed like any other, when
+// it is newer than what is here. /var/lib/pkg/boot/<name> remembers the version, so one you removed stays removed
+void pkg_boot(const char* t, uint32_t len) {
+    const char* err;
+    if (parse(t, len, 0, &err) < 0) return;
+    char name[32], ver[32], path[80] = "/var/lib/pkg/boot/";
+    strcpy(name, P.name); strcpy(ver, P.version); cat(path, name);
+    struct FSNode* m = vfs_lookup(path);
+    if (m && vercmp(ver, m->data) <= 0) return;
+    if (db_load(name) && vercmp(ver, P.version) <= 0) return;
+    if (!install_buf(t, len, "boot: next to the kernel")) return;
+    struct FSNode* d = ensure_path("/var/lib/pkg/boot", 0);
+    if (!m && d) m = vfs_mk_child(d, name, 0);
+    if (m) vfs_write(m, ver, (uint32_t)strlen(ver));
+    kfs_save(0);
 }
 
 void cmd_update(const char* args) {

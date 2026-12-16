@@ -10,27 +10,34 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 |------|------------|
 | `src/boot.s` | multiboot entry, stack, and the tiny interrupt stubs: irq0 (timer), **irq1 (keyboard) + irq12 (mouse)** which just call `ps2_irq()` |
 | `src/kernel.c` | the shell: vfs, users, ata disks, pit timer, commands, login. the old text-mode wm was removed from here |
-| `src/kernel.h` | **new.** the slice of kernel.c that wm.c needs (structs, globals, function prototypes) |
+| `src/kernel.h` | what the kernel's files share (structs, globals, function prototypes) |
+| `src/clock.c` | the battery clock, milliseconds since 1970, 64-bit division |
 | `src/io.h` | **new.** `inb/outb/inw/outw/inl/outl` + integer types, shared by all files |
 | `src/mem.c` | **new.** `memcpy/memset/memmove/memcmp` (the compiler may call these on its own) |
 | `src/disk.c` | **new.** every disk as one list in 4 kb blocks: ata (driver in kernel.c) + nvme (polling driver here), mbr/gpt partition scan, `lsblk` |
 | `src/kfs.c` | **new.** kittix storage: snapshots of the vfs + users in two crc-checked slots, autosave only on change, `mkkfs` (with the "looks formatted" refusals) and `sync` |
 | `src/net.c` | **new.** e1000-family ethernet driver (polled), arp, ipv4, icmp echo, dhcp client, `ping` |
 | `src/sha256.c` | **new.** sha-256, for password hashes (`pw_set` / `pw_check` in kernel.c) |
-| `src/gfx.h / gfx.c` | **new.** switches the display to 1024x768x32, back buffer, drawing, text, mouse cursor sprite |
+| `src/gfx.h / gfx.c` | **new.** the display: switches its mode, back buffer, mouse cursor sprite, the console on a uefi framebuffer. no drawing: that is `desktop/draw.c` |
 | `src/font8x16.c` | **new.** terminus 8x16 bitmap font, ascii 32..126 (generated, see `tools/gen_font.py`) |
 | `src/input.h / input.c` | **new.** interrupt-driven ps/2 keyboard + mouse: ring buffers, scancode + packet decoding |
 | uefi console | `gfx_use_boot_fb()` reads the framebuffer from the multiboot info; kernel.c then points `vga_buffer` at a ram copy and `update_cursor()` calls `gfx_con_draw()`, which repaints changed cells scaled into the framebuffer. `gfx_open()` uses that framebuffer as-is when it exists |
 | `src/rm_int10.asm` | **new.** real-mode trampoline: drops to real mode to call bios int 10h (vesa) and comes back; `build.py` embeds it as `rm_int10_blob.h`, gfx.c copies it to 0x7000. used when there's no bochs vbe (real hardware) |
-| `src/wm.c` | **new.** the window manager: windows, desktop, panel, menu, mouse handling, main loop |
-| `src/wmhost.c` | window managers that are programs (`wm <name>`): runs one, sends it keys, mouse and the other programs' output as events, answers its `SYS_WM_` calls. wm.c, the built-in desktop, doesn't use it |
-| `programs/kittix_wm.h`, `programs/tile.c` | what a window manager includes, and a small tiling one |
-| `src/web_style.h` | the browser's css: rules, selectors, and the style of one element (`web_style()`). part of wm.c |
-| `src/web_layout.h` | the browser's layout: the tree of boxes, where they and their lines go (`web_lay()`), drawing, what is under the mouse. part of wm.c |
+| `src/syscalls.h` | the system calls: all that programs, and so the desktop, have of the kernel |
+| `src/wmhost.h / wmhost.c` | the session a window manager runs in (`wm`, and at boot): screen, pointer, keys and other programs as events, f10, the phone remote (`remote_frame_make()`). `/etc/wm.conf` is read here |
+| `src/wmcalls.c` | the system calls only a whole desktop needs: login, files, shell, downloads, photos, packages. checks everything the program passes; nothing before login |
+| `desktop/wm.c` | the desktop: windows, panel, menu, apps, mouse handling, main loop |
+| `desktop/os.h / os.c` | the desktop's side of the system calls: its own memory allocator, a copy of the file tree, downloads |
+| `desktop/draw.c`, `gfx.h` | drawing: clipping, shapes, images, text |
+| `desktop/js*.c`, `jpeg.c`, `png.c`, `font_data.h`, `cat_logo.h` | the javascript engine, image decoders, fonts and the cat |
+| `desktop/PKGINFO`, `desktop.ld` | the package's version (raise it with every change), and where it is loaded |
+| `programs/kittix_wm.h`, `repository/src/tile/tile.c` | what a small window manager includes, and a tiling one (package `tile`) |
+| `desktop/web_style.h` | the browser's css: rules, selectors, and the style of one element (`web_style()`). part of wm.c |
+| `desktop/web_layout.h` | the browser's layout: the tree of boxes, where they and their lines go (`web_lay()`), drawing, what is under the mouse. part of wm.c |
 | `tools/gen_font.py` | turns a linux console `.psf` font into `font8x16.c` (only needed to change the font) |
-| `build.py` | now compiles every `src/*.c` and links them with `boot.s` |
+| `build.py` | compiles every `src/*.c` into the kernel, `desktop/*.c` into the package `desktop` (`desktop.kpkg`), `programs/*.c` into `/bin` |
 
-## gfx.c: how pixels get on screen
+## gfx.c and desktop/draw.c: how pixels get on screen
 
 | piece | what it does |
 |-------|--------------|
@@ -72,7 +79,7 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 | `fs_sync_etc()` | regenerates `/etc/passwd` after useradd / usermod |
 | `vfs_tree / vfs_mv / vfs_cp` | the new `tree`, `mv`, `cp` commands |
 
-## wm.c: the window manager
+## desktop/wm.c: the desktop
 
 | piece | what it does |
 |-------|--------------|
@@ -84,7 +91,7 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 | `draw_win()` | bevelled frame, gold/grey title bar, mini icon, 3 buttons, sunken client area |
 | `draw_cells()` | terminal + notepad: draws the cell grid with the bitmap font, blinking cursor, notepad status bar and save button |
 | `draw_info()` | control center, drawn with pixels (sidebar + 5 pages) |
-| `term_*` | terminal windows: output is captured through `print_hook`, so every shell command works inside a window |
+| `term_*` | terminal windows: programs run beside the desktop (`prog_event()` gets their text and pictures); everything else goes to the kernel's shell (`os_shell()`) |
 | `note_*` | notepad: wrapped text, ctrl+s or the save button writes `note.txt` |
 | `ide_*` | ide: text buffer, undo log, colours; builds with `/bin/cc` as a task whose output goes to `ide_out` |
 | `hx_*` / `hex_*` | hex viewer, drawn straight from the file |
@@ -101,18 +108,17 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 | file manager | `fm_collect/fm_goto/fm_layout/fm_delete/fm_commit`, `draw_files`, `files_press/drag/key`; windows remember nodes as `(pointer, gen)` so deleted/reused vfs nodes are detected (`vfs_create`, `vfs_delete`, node free list in kernel.c) |
 | `wm_set_res()` | live resolution change: clamps windows, re-maximizes maximized ones |
 | `photos_*`, `ph_*`, `draw_photos()` | the photos app: thumbnails made one per loop (`photos_poll`), the big view cached per size, exif turns in `ph_px`, `wall_photo_make` for a photo wallpaper |
-| `remote_frame_make()`, `mouse_apply()` | the phone remote: changed 32x32 tiles as rgb565 runs; taps arrive as absolute mouse moves |
-| `wm_login()` | the graphical login screen at boot (wallpaper, clock, cat, two fields); returns 0 without graphics so `login_prompt()` runs instead |
-| `cmd_wm()` | opens graphics + input, builds the first windows, runs the loop (keys, mouse, render, `hlt` when idle), then tears everything down and clears the text screen |
+| `login()` | the graphical login screen at boot (wallpaper, clock, cat, two fields); the kernel checks the password |
+| `desktop()` | builds the first windows, then the loop: events in, render, wait |
 
 ## the loop in one picture
 
 ```
-irq1/irq12 -> ps2_irq -> rings -> input_key / input_mouse -> wm handlers
-                                                              |
-                                                       inv() marks dirty
-                                                              |
-                         hlt <- idle     render() -> gfx_present -> gfx_cursor
+kernel   irq1/irq12 -> ps2_irq -> rings -> input_key / input_mouse -> event queue, pointer   (wmhost.c, host_run)
+                                                                          |
+         screen <- gfx_put <- SYS_WM_SHOW                          SYS_WM_EVENT
+--------------------------------|-----------------------------------------|-------------------- ring 0 / ring 3
+desktop                   gfx_present <- render() <- inv() marks dirty <- wm handlers        (wm.c, desktop)
 ```
 
 ## net.c: the phone remote

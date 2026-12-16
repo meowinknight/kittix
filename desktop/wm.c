@@ -1,25 +1,23 @@
-// wm.c - the kittix window manager (pixel graphics + mouse): a dark, modern xfce-style desktop.
+// wm.c - the kittix desktop: a dark, modern xfce-style one, with its windows and apps. it is a program
+// (/usr/bin/desktop, the package desktop), started by the kernel as the window manager; os.h is all it has of the system.
 //
 // screen layout (any size from 800x600 up to 1920x1080, chosen at startup or in the control center):
 //   top    30px   panel: applications menu (the cat), one button per window, desktop switcher, clock, user
 //   middle        desktop: teal wallpaper with the kittix cat, launcher icons on the left, the windows
 //   bottom 56px   dock: show desktop and the main programs, centred over the wallpaper
 //
-// how a frame is drawn: everything is painted back-to-front into gfx.c's back
+// how a frame is drawn: everything is painted back-to-front into draw.c's back
 // buffer, clipped to a "dirty rectangle" (the part of the screen that changed),
-// and then only that rectangle is copied to the screen. moving the mouse alone
-// never repaints anything: the cursor is a separate sprite (see gfx_cursor).
+// and then only that rectangle is copied to the screen. the kernel moves the mouse pointer.
 //
 // windows keep a grid of character cells (char + colour) for terminals and the
-// notepad, so the shell's text output can be captured through print_hook and
-// drawn with the 8x16 bitmap font. the control center draws itself with pixels.
+// notepad, drawn with the 8x16 bitmap font. the control center draws itself with pixels.
 #include "gfx.h"
 #include "jpeg.h"
 #include "js.h"
 #include "png.h"
 #include "input.h"
-#include "kernel.h"
-#include "prog.h"
+#include "os.h"
 #include "cat_logo.h"
 
 // ---------------------------------------------------------------- layout
@@ -160,8 +158,6 @@ static int wm_menu_sel = -1;
 static int wm_quit = 0;
 static uint32_t wm_serial = 0;
 static char wm_cpu[49];
-static int has_mouse = 0;
-static struct Win* g_hook_win = (struct Win*)0;
 
 static const char* const wm_deskname[win_desks] = { "one", "two", "three", "four" };
 static const char* const wm_months[12] = {
@@ -176,9 +172,7 @@ static int drag_ox, drag_oy, drag_ow, drag_oh, drag_mx, drag_my;
 static uint32_t last_click_tick = 0;
 static int last_click_kind = 0, last_click_id = -1;
 static int sel_icon = -1;         // selected desktop icon
-static int pref_w = 1024, pref_h = 768;   // resolution for the next start (remembers the last one used)
 static int mouse_speed = 4;       // pointer moves speed/2 pixels per mouse count (1..10); saved in /etc/wm.conf
-static int frac_x = 0, frac_y = 0;        // leftover half pixels, so slow speeds don't lose movement
 
 // dirty rectangle (what needs repainting)
 static int dirty = 0, dirty_x0, dirty_y0, dirty_x1, dirty_y1;
@@ -227,52 +221,32 @@ static void sb_num(char* b, int* n, uint32_t v) {
 
 // ---------------------------------------------------------------- /etc/wm.conf
 // "mouse_speed=4\nwidth=1024\nheight=768\n". kittix storage saves it with every other file.
-static int conf_get(const char* d, const char* key) {   // -1 when missing
+// the kernel reads the first three itself, to open the screen; the desktop writes them
+static void wm_conf_load(void) {
+    static char d[1024];
+    int n = sys3(SYS_READFILE, (int)"/etc/wm.conf", (int)d, sizeof d - 1), k = 0;
+    d[n > 0 ? n : 0] = 0;
     for (const char* l = d; *l; ) {
-        int k = 0;
-        while (key[k] && l[k] == key[k]) k++;
-        if (!key[k] && l[k] == '=') {
-            int v = 0, digits = 0;
-            for (const char* c = l + k + 1; *c >= '0' && *c <= '9' && digits < 6; c++, digits++) v = v * 10 + (*c - '0');
-            return digits ? v : -1;
-        }
+        if (!strncmp(l, "mouse_speed=", 12)) { mouse_speed = 0; for (l += 12; *l >= '0' && *l <= '9' && mouse_speed < 100; l++) mouse_speed = mouse_speed * 10 + (*l - '0'); }
+        else if (!strncmp(l, "wallpaper=", 10)) for (l += 10; *l && *l != '\n' && k < 63; ) wall_photo[k++] = *l++;
         while (*l && *l != '\n') l++;
         if (*l) l++;
     }
-    return -1;
-}
-
-static void wm_conf_load(void) {
-    struct FSNode* f = vfs_lookup("/etc/wm.conf");
-    if (!f || f->is_dir) return;
-    int sp = conf_get(f->data, "mouse_speed"), w = conf_get(f->data, "width"), h = conf_get(f->data, "height");
-    if (sp >= 1 && sp <= 10) mouse_speed = sp;
-    if (w >= 640 && w <= 4096 && h >= 480 && h <= 4096) { pref_w = w; pref_h = h; }
-    const char* wp = f->data;                         // wallpaper=<picture name>, to the end of the line
-    while (*wp && strncmp(wp, "wallpaper=", 10)) { while (*wp && *wp != '\n') wp++; if (*wp) wp++; }
-    int k = 0;
-    if (*wp) for (wp += 10; *wp && *wp != '\n' && k < 63; ) wall_photo[k++] = *wp++;
     wall_photo[k] = 0;
+    if (mouse_speed < 1 || mouse_speed > 10) mouse_speed = 4;
 }
 
 static void sb_num(char* b, int* n, uint32_t v);
 static void wm_conf_save(void) {
-    struct FSNode* f = vfs_lookup("/etc/wm.conf");
-    struct FSNode* etc = vfs_lookup("/etc");
-    if (!f && etc && etc->is_dir) f = vfs_mk_child(etc, "wm.conf", 0);
-    if (!f || f->is_dir || !vfs_reserve(f, 256 + (uint32_t)strlen(wall_photo))) return;
-    int n = 0;
-    f->data[0] = '\0';
-    f->size = 0;
-    sb_str(f->data, &n, "mouse_speed="); sb_num(f->data, &n, (uint32_t)mouse_speed);
-    sb_str(f->data, &n, "\nwidth="); sb_num(f->data, &n, (uint32_t)pref_w);
-    sb_str(f->data, &n, "\nheight="); sb_num(f->data, &n, (uint32_t)pref_h);
-    sb_str(f->data, &n, "\n");
-    if (wall_photo[0]) {                              // longer than sb_str's 80 characters: added by hand
-        strcpy(f->data + n, "wallpaper="); n += 10;
-        strcpy(f->data + n, wall_photo); n += (int)strlen(wall_photo);
-        f->data[n++] = '\n'; f->data[n] = 0;
-    }
+    char d[256]; int n = 0;
+    d[0] = 0;
+    sb_str(d, &n, "mouse_speed="); sb_num(d, &n, (uint32_t)mouse_speed);
+    sb_str(d, &n, "\nwidth="); sb_num(d, &n, (uint32_t)gfx_w);
+    sb_str(d, &n, "\nheight="); sb_num(d, &n, (uint32_t)gfx_h);
+    sb_str(d, &n, "\n");
+    if (wall_photo[0]) { sb_str(d, &n, "wallpaper="); sb_str(d, &n, wall_photo); sb_str(d, &n, "\n"); }
+    sys3(SYS_WRITEFILE, (int)"/etc/wm.conf", (int)d, n);
+    os_speed(mouse_speed);
 }
 
 static void sb_num2(char* b, int* n, uint32_t v) {
@@ -280,31 +254,11 @@ static void sb_num2(char* b, int* n, uint32_t v) {
     sb_num(b, n, v);
 }
 
-// ---------------------------------------------------------------- real-time clock (cmos)
-static uint8_t cmos_read(uint8_t reg) {
-    outb(0x70, reg);
-    return inb(0x71);
-}
-
-static int bcd2bin(int v) { return (v & 15) + (v >> 4) * 10; }
-
-static void rtc_read(int* hh, int* mm, int* day, int* mon) {
-    for (int spin = 0; (cmos_read(0x0A) & 0x80) && spin < 20000; spin++) { }
-    uint8_t sb = cmos_read(0x0B);
-    int h = cmos_read(0x04), m = cmos_read(0x02), d = cmos_read(0x07), mo = cmos_read(0x08);
-    int pm = h & 0x80;
-    h &= 0x7F;
-    if (!(sb & 4)) { h = bcd2bin(h); m = bcd2bin(m); d = bcd2bin(d); mo = bcd2bin(mo); }
-    if (!(sb & 2)) { h %= 12; if (pm) h += 12; }       // 12-hour mode
-    if (mo < 1 || mo > 12) mo = 1;
-    *hh = h; *mm = m; *day = d; *mon = mo;
-}
-
+// ---------------------------------------------------------------- the clock in the panel
 static char clock_top[16], clock_bot[16];
 
 static void clock_update(void) {
-    int hh, mm, dd, mo, n = 0;
-    rtc_read(&hh, &mm, &dd, &mo);
+    int hh = os.hour, mm = os.min, dd = os.day, mo = os.month, n = 0;
     clock_top[0] = '\0';
     sb_num2(clock_top, &n, (uint32_t)hh); sb_str(clock_top, &n, ":"); sb_num2(clock_top, &n, (uint32_t)mm);
     n = 0; clock_bot[0] = '\0';
@@ -386,7 +340,7 @@ static void term_putc(struct Win* w, char c) {
     w->cx++;
 }
 
-static void wm_hook(char c) { term_putc(g_hook_win, c); }
+static void term_print(struct Win* w, const char* s) { for (; *s; s++) term_putc(w, *s); }
 
 // erases the last typed character, stepping back over a line wrap
 static void term_backspace(struct Win* w) {
@@ -404,15 +358,16 @@ static void win_clear(struct Win* w, uint8_t a) {
     for (int i = 0; i < gw * gh; i++) w->cells[i] = wcell(' ', a);
 }
 
+enum { hist_max = 32 };
+static char cmd_history[hist_max][128];              // the commands typed in terminals, oldest first
+static int history_count;
+static void history_add(const char* s) {
+    if (history_count && !strcmp(cmd_history[history_count - 1], s)) return;
+    if (history_count == hist_max) { memmove(cmd_history, cmd_history + 1, sizeof cmd_history - sizeof cmd_history[0]); history_count--; }
+    strcpy(cmd_history[history_count++], s);
+}
 static void term_prompt(struct Win* w) {
-    g_hook_win = w;
-    print_hook = wm_hook;
-    print("[kittix@");
-    print(users[current_user].name);
-    print(" ");
-    print(vfs_prompt_name());
-    print("]$ ");
-    print_hook = (void*)0;
+    term_print(w, "[kittix@"); term_print(w, os.name); term_print(w, " "); term_print(w, os.prompt); term_print(w, "]$ ");
     w->len = 0;
     w->line[0] = '\0';
     w->hist_idx = history_count;
@@ -428,94 +383,98 @@ static void term_set_line(struct Win* w, const char* s) {
     w->line[w->len] = '\0';
 }
 
-// 1 if any pipeline stage starts with a command that needs the real text screen
-static int term_blocked(const char* line) {
-    const char* p = line;
-    while (1) {
-        while (*p == ' ') p++;
-        if (strncmp(p, "sudo ", 5) == 0) { p += 5; while (*p == ' ') p++; }
-        char tok[16];
-        int n = 0;
-        while (*p && *p != ' ' && *p != '|' && *p != '>' && n < 15) tok[n++] = *p++;
-        tok[n] = '\0';
-        if (strcmp(tok, "viw") == 0 || strcmp(tok, "su") == 0 ||
-            strcmp(tok, "passwd") == 0 || strcmp(tok, "installtod") == 0 || strcmp(tok, "mkkfs") == 0) return 1;
-        while (*p && *p != '|') p++;
-        if (*p == '\0') return 0;
-        p++;
-    }
-}
-
 static void wm_close(int slot);
 static int fx_open = -1;                              // a window that just opened: zoom it in before it's drawn
 static void fx_zoom(int slot, int opening);
 
-// programs started from terminal windows run beside the desktop, several at once (src/prog.c).
-// per task: the terminal its text goes to, and the window it may open (win_app), whose picture is
-// width*height pixels in the program's own memory
-static int t_term[PROG_MAX] = { [0 ... PROG_MAX - 1] = -1 }, t_app[PROG_MAX] = { [0 ... PROG_MAX - 1] = -1 };
-static int t_w[PROG_MAX], t_h[PROG_MAX];
-static const uint32_t* t_px[PROG_MAX];
+// programs started from terminal windows run beside the desktop, several at once; the kernel runs them and says what
+// they do (prog_event). per program: the terminal its text goes to (-1 = not ours any more), and the window it may
+// open (win_app) with a copy of its latest picture, width*height pixels
+enum { prog_max = 16 };
+static int t_term[prog_max] = { [0 ... prog_max - 1] = -1 }, t_app[prog_max] = { [0 ... prog_max - 1] = -1 };
+static int t_w[prog_max], t_h[prog_max];
+static uint32_t* t_px[prog_max];
 static void inv_win(const struct Win* w);
 static int wm_new(int type);
 static int win_at(int px, int py);
 static int task_of(int slot) {                        // the task a window belongs to, -1 = none
-    for (int t = 0; t < PROG_MAX; t++) if (prog_state(t) && (t_term[t] == slot || t_app[t] == slot)) return t;
+    for (int t = 0; t < prog_max; t++) if (t_term[t] >= 0 && (t_term[t] == slot || t_app[t] == slot)) return t;
     return -1;
 }
-static int wm_prog_out(int t, const char* s, int n) { struct Win* w = &wins[t_term[t]]; if (w->type == win_ide) ide_put(s, n); else for (int i = 0; i < n; i++) term_putc(w, s[i]); inv_win(w); return n; }
-static void wm_prog_clear(int t) { struct Win* w = &wins[t_term[t]]; win_clear(w, 0x07); w->cx = w->cy = 0; inv_win(w); }
-static int wm_app_open(int t, int w, int h, const char* title) {
-    if (t_app[t] >= 0) return 0;                      // already has one: keep it
+static void wm_app_open(int t, int w, int h, const char* title) {
     int s = wm_new(win_app);
-    if (s < 0) return -1;
+    if (s < 0) return;                                // shortcut: no window left: the program runs on unseen, its terminal's close button ends it
     struct Win* win = &wins[s];
-    t_app[t] = s; t_w[t] = w; t_h[t] = h; t_px[t] = 0;
+    t_app[t] = s; t_w[t] = w; t_h[t] = h;
+    t_px[t] = kmalloc((size_t)(w * h) * 4);
     win->w = w + 2 * win_border; win->h = h + 2 * win_border + title_h;
     int i = 0;
     while (title[i] && i < 31) { win->title[i] = title[i]; i++; }
     win->title[i] = 0;
     wm_clamp(win);
     inv_all();
-    return 0;
 }
-static void wm_app_show(int t, const uint32_t* px) { t_px[t] = px; if (t_app[t] >= 0) inv_win(&wins[t_app[t]]); }
-static int wm_app_mouse(int t, int* x, int* y) {
-    int s = t_app[t];
-    if (s < 0) return -1;
-    struct Win* w = &wins[s];
-    if (w->minimized || w->desk != wm_cur || win_at(mx, my) != s || !in_rect(mx, my, cl_x(w), cl_y(w), cl_w(w), cl_h(w))) return -1;
-    *x = (mx - cl_x(w)) * t_w[t] / cl_w(w);           // the picture is stretched to the window
-    *y = (my - cl_y(w)) * t_h[t] / cl_h(w);
-    return mbtn & 3;
+static void term_prompt(struct Win* w);
+static void ide_built(struct Win* w, const char* r);
+static void prog_event(const struct wm_event* e) {
+    int t = e->win;
+    if (t < 0 || t >= prog_max) return;
+    struct Win* w = t_term[t] >= 0 ? &wins[t_term[t]] : 0;   // 0: its terminal was closed, it is ending
+    if (e->type == WM_OPEN && w) wm_app_open(t, e->a, e->b, e->text);
+    else if (e->type == WM_PAINT && t_app[t] >= 0 && t_px[t]) {
+        struct wm_draw d = { t, t_px[t], t_w[t], t_h[t], 0, 0, 0, 0, t_w[t], t_h[t] };
+        sys3(SYS_WM_DRAW, (int)&d, 0, 0);
+        inv_win(&wins[t_app[t]]);
+    }
+    else if (e->type == WM_TEXT && w) { if (w->type == win_ide) ide_put(e->text, (int)strlen(e->text)); else term_print(w, e->text); inv_win(w); }
+    else if (e->type == WM_CLEAR && w) { win_clear(w, 0x07); w->cx = w->cy = 0; inv_win(w); }
+    else if (e->type == WM_END) {
+        int app = t_app[t];
+        t_term[t] = t_app[t] = -1;
+        if (app >= 0) wm_close(app);                  // the program's window goes with it
+        kfree(t_px[t]); t_px[t] = 0;
+        if (!w) return;
+        if (w->type == win_ide) ide_built(w, e->text[0] ? e->text : 0);   // cc, building
+        else { if (e->text[0]) { term_print(w, e->text); term_print(w, "\n"); } term_prompt(w); }
+        inv_win(w);
+    }
 }
-static const struct prog_hooks wm_hooks = { wm_prog_out, wm_prog_clear, wm_app_open, wm_app_show, wm_app_mouse };
+static void prog_key(int t, int k) { sys3(SYS_WM_SENDKEY, t, k, 0); }
+static void prog_kill(int t) { sys3(SYS_WM_KILL, t, 0, 0); }
+// tells the programs with a window where the pointer is in their picture, when that changed
+static void prog_mouse(void) {
+    static int sent[prog_max][2];
+    for (int t = 0; t < prog_max; t++) {
+        if (t_app[t] < 0) { sent[t][1] = -2; continue; }
+        struct Win* w = &wins[t_app[t]];
+        int at = 0, b = -1;
+        if (!w->minimized && w->desk == wm_cur && win_at(mx, my) == t_app[t] && in_rect(mx, my, cl_x(w), cl_y(w), cl_w(w), cl_h(w))) {
+            at = (mx - cl_x(w)) * t_w[t] / cl_w(w) | ((my - cl_y(w)) * t_h[t] / cl_h(w)) << 16;   // the picture is stretched to the window
+            b = mbtn & 3;
+        }
+        if (at != sent[t][0] || b != sent[t][1]) sys3(SYS_WM_POINT, t, sent[t][0] = at, sent[t][1] = b);
+    }
+}
 static void draw_app(struct Win* w) {
     int t = task_of((int)(w - wins));
     if (t >= 0 && t_px[t]) gfx_image(cl_x(w), cl_y(w), cl_w(w), cl_h(w), t_px[t], t_w[t], t_h[t]);
     else gfx_fill(cl_x(w), cl_y(w), cl_w(w), cl_h(w), 0);
 }
 
-// "name args" where name is a program file (and no pipes or redirection): start it.
-// 0 = not a program, 1 = started, 2 = couldn't (said why)
-static int term_try_prog(struct Win* w, const char* line) {
-    for (const char* c = line; *c; c++) if (*c == '|' || *c == '>') return 0;
-    char name[64]; int n = 0;
-    while (*line == ' ') line++;
-    while (*line && *line != ' ' && n < 63) name[n++] = *line++;
-    name[n] = 0;
-    if (is_command(name)) return 0;                   // built-in commands win, as in the text shell
-    struct FSNode* f = prog_find(name);
-    if (!f) return 0;
-    prog_gui = &wm_hooks;
-    const char* err;
-    int t = prog_start(f, name, line, 1, &err);
-    if (t < 0) { g_hook_win = w; print_hook = wm_hook; print(name); print(": "); print(err); print("\n"); print_hook = (void*)0; return 2; }
-    t_term[t] = (int)(w - wins); t_app[t] = -1; t_px[t] = 0;
+// starts "name args" for a window: 0 = no such program, 1 = started, 2 = couldn't
+static int prog_run(struct Win* w, const char* line) {
+    int t = sys3(SYS_WM_RUN, (int)line, 0, 0);
+    if (t < 0 || t >= prog_max) return t == -3 ? 2 : 0;
+    t_term[t] = (int)(w - wins); t_app[t] = -1;
     return 1;
 }
+static int term_try_prog(struct Win* w, const char* line) {
+    for (const char* c = line; *c; c++) if (*c == '|' || *c == '>') return 0;   // the kernel's shell does those
+    int r = prog_run(w, line);
+    if (r == 2) term_print(w, "can't start it: too many programs are running, or it's damaged\n");
+    return r;
+}
 
-static void term_prompt(struct Win* w);
 // runs "name args" in a new terminal: its slot, -1 = too many windows
 static int term_launch(const char* e) {
     int s = wm_new(win_term);
@@ -527,27 +486,6 @@ static int term_launch(const char* e) {
     if (r != 1) term_prompt(&wins[s]);
     return s;
 }
-// the main loop calls this every round: each program gets a turn; ended ones are cleaned up
-static int wm_prog_poll(void) {
-    int any = 0;
-    for (int t = 0; t < PROG_MAX; t++) {
-        if (t_term[t] < 0) continue;
-        if (prog_slice(t)) { any = 1; continue; }
-        struct Win* w = &wins[t_term[t]];
-        char buf[160];
-        const char* r = prog_result(t, buf);
-        if (w->type == win_ide) { t_term[t] = -1; ide_built(w, r); inv_win(w); continue; }   // cc, building
-        g_hook_win = w; print_hook = wm_hook;
-        if (r) { print(r); print("\n"); }
-        print_hook = (void*)0;
-        t_term[t] = -1;
-        if (t_app[t] >= 0) { int s = t_app[t]; t_app[t] = -1; wm_close(s); }   // the program's window goes with it
-        term_prompt(w);
-        inv_win(w);
-    }
-    return any;
-}
-
 static void term_exec(struct Win* w) {
     char buf[256];
     int r;
@@ -564,18 +502,12 @@ static void term_exec(struct Win* w) {
         } else if (strcmp(buf, "clear") == 0) {
             win_clear(w, 0x07);
             w->cx = 0; w->cy = 0;
-        } else if (term_blocked(buf)) {
-            g_hook_win = w;
-            print_hook = wm_hook;
-            print("that command needs the full text screen: quit wm with F10 and run it there.\n");
-            print_hook = (void*)0;
         } else if ((r = term_try_prog(w, buf)) != 0) {
             if (r == 1) return;                       // the prompt comes back when the program ends
         } else {
-            g_hook_win = w;
-            print_hook = wm_hook;
-            execute_line(buf);
-            print_hook = (void*)0;
+            static char out[1 << 18];                 // shortcut: a command's output is cut at 256 kb
+            os_shell(buf, out, sizeof out, 0);
+            term_print(w, out);
         }
     }
     term_prompt(w);
@@ -643,11 +575,13 @@ static int note_room(struct Win* w, int n) {
     w->text = t; w->tcap = c;
     return 1;
 }
-static void note_load(struct Win* w, const struct FSNode* f) {
-    int n = (int)strlen(f->data);
-    if (!note_room(w, n)) { note_retitle(w, " (too big for memory)"); n = 0; }
-    if (w->tcap) { memcpy(w->text, f->data, (uint32_t)n); w->text[n] = '\0'; }
+static int note_load(struct Win* w, struct FSNode* f) {   // 0 = out of memory
+    const char* d = vfs_data(f);
+    int n = d ? (int)strlen(d) : 0;
+    if (!d || !note_room(w, n)) return 0;
+    memcpy(w->text, d, (uint32_t)n); w->text[n] = '\0';
     w->tlen = n;
+    return 1;
 }
 
 // the file a notepad window saves to, or 0 if it was deleted behind its back.
@@ -671,13 +605,12 @@ static void note_save(struct Win* w) {
         if (!note_has_file(w)) { note_retitle(w, " (file was deleted)"); return; }
         f = w->fnode;
     } else {
-        f = find_node("~/note.txt");
-        if (f == (void*)0) { vfs_touch("~/note.txt"); f = find_node("~/note.txt"); }
+        f = vfs_lookup("~/note.txt");
+        if (f == (void*)0) { vfs_touch("~/note.txt"); f = vfs_lookup("~/note.txt"); }
     }
     if (f == (void*)0 || f->is_dir) return;
     if (!vfs_can_write(f)) { note_retitle(w, " (permission denied)"); return; }
     if (!vfs_write(f, w->text, (uint32_t)w->tlen)) { note_retitle(w, " (out of memory: not saved)"); return; }
-    f->size = 0;
     note_retitle(w, w->fnode ? " (saved)" : " (saved: ~/note.txt)");
 }
 
@@ -768,11 +701,12 @@ static void draw_info(struct Win* w) {
 
     if (w->page == 0) {
         uint32_t h, m, s;
-        get_uptime_hms(&h, &m, &s);
-        n = 0; b[0] = '\0'; sb_str(b, &n, users[current_user].name);
-        if (users[current_user].is_superuser) sb_str(b, &n, " (superuser)");
+        s = pit_ticks / PIT_HZ; h = s / 3600; m = s / 60 % 60; s %= 60;
+        n = 0; b[0] = '\0'; sb_str(b, &n, os.name);
+        if (os.superuser) sb_str(b, &n, " (superuser)");
         cc_row(px, ty, "user:", b);
-        cc_row(px, ty + 20, "system:", "kittix " KITTIX_VERSION " (i686)");
+        char sysv[48]; n = 0; sysv[0] = 0; sb_str(sysv, &n, "kittix "); sb_str(sysv, &n, os.version); sb_str(sysv, &n, " (i686)");
+        cc_row(px, ty + 20, "system:", sysv);
         cc_row(px, ty + 40, "kernel:", "kittix-kernel");
         cc_row(px, ty + 60, "processor:", wm_cpu);
         n = 0; b[0] = '\0';
@@ -780,14 +714,14 @@ static void draw_info(struct Win* w) {
         sb_num(b, &n, s); sb_str(b, &n, "s");
         cc_row(px, ty + 80, "uptime:", b);
         n = 0; b[0] = '\0';
-        sb_num(b, &n, heap_offset / 1024); sb_str(b, &n, " / ");
-        sb_num(b, &n, heap_size / 1024); sb_str(b, &n, " kb");
+        sb_num(b, &n, os.heap_used / 1024); sb_str(b, &n, " / ");
+        sb_num(b, &n, os.heap_size / 1024); sb_str(b, &n, " kb");
         cc_row(px, ty + 100, "heap:", b);
-        int bw = 200, filled = (int)(((uint32_t)bw * heap_offset) / heap_size);
+        int bw = 200, filled = (int)(((uint32_t)bw * os.heap_used) / os.heap_size);
         gfx_fill(px + 120, ty + 120, bw, 12, col_white);
         gfx_fill(px + 120, ty + 120, filled, 12, col_green);
         gfx_bevel(px + 120, ty + 120, bw, 12, col_lo, col_hi);
-        n = 0; b[0] = '\0'; sb_num(b, &n, (uint32_t)ata_device_count); sb_str(b, &n, " ata");
+        n = 0; b[0] = '\0'; sb_num(b, &n, (uint32_t)os.ndisks); sb_str(b, &n, " ata");
         cc_row(px, ty + 140, "disks:", b);
         n = 0; b[0] = '\0'; sb_num(b, &n, (uint32_t)wm_count);
         cc_row(px, ty + 160, "windows:", b);
@@ -795,13 +729,13 @@ static void draw_info(struct Win* w) {
         sb_str(b, &n, ", 32 bit colour");
         cc_row(px, ty + 180, "display:", b);
     } else if (w->page == 1) {
-        if (ata_device_count == 0) gfx_text(px, ty, "no ata disks found.", col_black, gfx_none);
-        for (int i = 0; i < ata_device_count; i++) {
+        if (os.ndisks == 0) gfx_text(px, ty, "no ata disks found.", col_black, gfx_none);
+        for (int i = 0; i < os.ndisks; i++) {
             n = 0; b[0] = '\0';
-            sb_str(b, &n, ata_devices[i].name); sb_str(b, &n, "  ");
-            sb_num(b, &n, ata_devices[i].sectors / 2048); sb_str(b, &n, " mb");
+            sb_str(b, &n, os.disk[i].name); sb_str(b, &n, "  ");
+            sb_num(b, &n, os.disk[i].mb); sb_str(b, &n, " mb");
             gfx_text(px, ty + i * 40, b, col_black, gfx_none);
-            gfx_text(px + 16, ty + 18 + i * 40, ata_devices[i].model, col_text_dim, gfx_none);
+            gfx_text(px + 16, ty + 18 + i * 40, os.disk[i].model, col_text_dim, gfx_none);
         }
     } else if (w->page == 2) {
         int row = 0;
@@ -818,7 +752,7 @@ static void draw_info(struct Win* w) {
         cc_row(px, ty, "resolution:", b);
         cc_row(px, ty + 20, "depth:", "32 bits per pixel");
         cc_row(px, ty + 40, "driver:", "bochs vbe (linear fb)");
-        cc_row(px, ty + 60, "mouse:", has_mouse ? "connected" : "not found");
+        cc_row(px, ty + 60, "mouse:", os.mouse ? "connected" : "not found");
         n = 0; b[0] = '\0';
         sb_num(b, &n, (uint32_t)mx); sb_str(b, &n, ", "); sb_num(b, &n, (uint32_t)my);
         cc_row(px, ty + 80, "pointer:", b);
@@ -1051,7 +985,6 @@ static int fm_inside(const struct FSNode* n, const struct FSNode* anc) {
 // out of the doomed subtree, so nothing is left pointing into freed nodes
 static int fm_delete(struct FSNode* n) {
     if (!vfs_can_delete(n)) return 0;
-    if (fm_inside(current_dir, n)) current_dir = n->parent;
     for (int i = 0; i < win_max; i++) {
         struct Win* w = &wins[i];
         if (!w->used) continue;
@@ -1081,7 +1014,7 @@ static int fm_name_ok(const char* s) {
 static void fm_open_item(struct Win* w, struct FSNode* n) {
     int l = (int)strlen(n->name);
     if (n->is_dir) fm_goto(w, n);
-    else if (n->size > strlen(n->data)) hex_open(n);  // a 0 byte inside: not text, and notepad would cut it there
+    else if (n->binary) hex_open(n);  // a 0 byte inside: not text, and notepad would cut it there
     else if (l > 2 && (!strcmp(n->name + l - 2, ".c") || !strcmp(n->name + l - 2, ".h"))) ide_open(n);
     else wm_open_file(n);
 }
@@ -1099,7 +1032,7 @@ static void fm_commit(struct Win* w) {
             if (c != w->sel && strcmp(c->name, w->pbuf) == 0) { fm_msg(w, "something with that name already exists"); return; }
         if (w->sel != (void*)0) {
             if (!vfs_can_delete(w->sel)) { fm_msg(w, "permission denied"); w->prompt = pm_none; return; }
-            strcpy(w->sel->name, w->pbuf);
+            if (!vfs_rename(w->sel, w->pbuf)) { fm_msg(w, "can't rename it"); w->prompt = pm_none; return; }
         }
         w->msg[0] = '\0';
     } else {
@@ -1116,7 +1049,7 @@ static void fm_do_button(struct Win* w, int b) {
     w->msg[0] = '\0';
     switch (b) {
         case 0: if (w->dir != root_dir) fm_goto(w, w->dir->parent); break;
-        case 1: fm_goto(w, user_home(current_user)); break;
+        case 1: fm_goto(w, vfs_lookup(os.home)); break;
         case 2: w->prompt = pm_newdir; w->plen = 0; w->pbuf[0] = '\0'; break;
         case 3: w->prompt = pm_newfile; w->plen = 0; w->pbuf[0] = '\0'; break;
         case 4:
@@ -1155,7 +1088,7 @@ static int wm_new(int type) {
     if (!w->tcap) w->text = note_none;               // a real buffer comes with the first character
     w->text[0] = '\0';
     w->fnode = (void*)0;
-    w->dir = current_dir;                     // file manager starts where the shell is
+    w->dir = vfs_lookup(os.cwd); if (!w->dir) w->dir = root_dir;                     // file manager starts where the shell is
     w->dir_gen = w->dir->gen;
     w->sel = (void*)0;
     w->scroll = 0;
@@ -1187,11 +1120,7 @@ static int wm_new(int type) {
     wm_order[wm_count++] = slot;
 
     if (type == win_term) {
-        g_hook_win = w;
-        print_hook = wm_hook;
-        print("kittix window manager. type 'exit' to close this window,\n");
-        print("'clear' to wipe it, F10 to leave the window manager.\n\n");
-        print_hook = (void*)0;
+        term_print(w, "kittix desktop. type 'exit' to close this window,\n'clear' to wipe it, F10 to leave the desktop.\n\n");
         term_prompt(w);
     } else if (type == win_web) {
         web_init(w);
@@ -1204,7 +1133,7 @@ static int wm_new(int type) {
     } else if (type == win_ide) {
         ide_init();
     } else if (type == win_note) {
-        struct FSNode* f = find_node("~/note.txt");
+        struct FSNode* f = vfs_lookup("~/note.txt");
         if (f != (void*)0 && !f->is_dir) {
             note_load(w, f);
         }
@@ -1219,7 +1148,7 @@ static int wm_open_file(struct FSNode* node) {
     int slot = wm_new(win_note);
     if (slot < 0) return -1;
     struct Win* w = &wins[slot];
-    note_load(w, node);
+    if (!note_load(w, node)) { wm_close(slot); notify("that file is too big for notepad"); return -1; }
     w->fnode = node;
     w->fnode_gen = node->gen;
     note_retitle(w, "");
@@ -1231,7 +1160,7 @@ static void wm_close(int slot) {
     fx_zoom(slot, 0);                                 // while the window (and its program) still exists
     int t = task_of(slot);                            // closing a program's terminal or window ends it
     if (t >= 0 && t_app[t] == slot) { t_app[t] = -1; prog_kill(t); }   // its terminal gets the prompt back
-    else if (t >= 0) { char buf[160]; prog_kill(t); prog_result(t, buf); t_term[t] = -1; if (t_app[t] >= 0) { int s = t_app[t]; t_app[t] = -1; wm_close(s); } }
+    else if (t >= 0) { prog_kill(t); t_term[t] = -1; if (t_app[t] >= 0) { int s = t_app[t]; t_app[t] = -1; wm_close(s); } }
     int idx = -1;
     for (int i = 0; i < wm_count; i++) if (wm_order[i] == slot) idx = i;
     if (idx < 0) return;
@@ -1670,7 +1599,7 @@ static void draw_files(struct Win* w) {
                 char sz[16];
                 int sn = 0;
                 sz[0] = '\0';
-                sb_num(sz, &sn, (uint32_t)strlen(it->data));
+                sb_num(sz, &sn, (uint32_t)it->len);
                 gfx_text(rx + g.view_w - 150, ry + 2, sz, tc, gfx_none);
             }
             gfx_text(rx + g.view_w - 72, ry + 2, it->is_dir ? "folder" : "file", sel ? col_white : col_text_dim, gfx_none);
@@ -1735,7 +1664,7 @@ static void draw_files(struct Win* w) {
         if (w->sel != (void*)0) {
             sb_str(b, &n, "   selected: "); sb_str(b, &n, w->sel->name);
             if (!w->sel->is_dir) {
-                sb_str(b, &n, ", "); sb_num(b, &n, (uint32_t)strlen(w->sel->data)); sb_str(b, &n, " bytes");
+                sb_str(b, &n, ", "); sb_num(b, &n, (uint32_t)w->sel->len); sb_str(b, &n, " bytes");
             }
         }
         gfx_clip_push(g.ox, g.status_y, g.cw, fm_status_h);
@@ -1823,7 +1752,7 @@ static void clock_text(char* out) { int n = 0; out[0] = '\0'; sb_str(out, &n, cl
 static int pager_x0(void) {
     char ct[40];
     clock_text(ct);
-    return gfx_w - 12 - gfx_text_w(users[current_user].name) - 20 - gfx_text_w(ct) - 18 - (win_desks * (pg_w + 3) - 3);
+    return gfx_w - 12 - gfx_text_w(os.name) - 20 - gfx_text_w(ct) - 18 - (win_desks * (pg_w + 3) - 3);
 }
 static void pager_pos(int d, int* x, int* y) { *x = pager_x0() + d * (pg_w + 3); *y = (taskbar_h - pg_h) / 2; }
 static int tb_x0(void) { return apps_w + 6; }
@@ -1864,9 +1793,9 @@ static void draw_taskbar(int fi) {
     }
     char ct[40];
     clock_text(ct);
-    int ux = gfx_w - 12 - gfx_text_w(users[current_user].name);
+    int ux = gfx_w - 12 - gfx_text_w(os.name);
     gfx_text(ux - 20 - gfx_text_w(ct), 7, ct, col_bar_text, gfx_none);
-    gfx_text(ux, 7, users[current_user].name, col_bar_text, gfx_none);
+    gfx_text(ux, 7, os.name, col_bar_text, gfx_none);
 }
 
 struct kitem { const char* label; const char* key; };
@@ -1891,7 +1820,8 @@ static void menu_apps_load(void) {
         int nl = (int)strlen(c->name);
         if (c->is_dir || nl < 9 || strcmp(c->name + nl - 8, ".desktop")) continue;
         ma_name[ma_n][0] = ma_exec[ma_n][0] = 0;
-        for (const char* l = c->data; *l; ) {
+        const char* l = vfs_data(c);
+        while (l && *l) {
             char* to = !strncmp(l, "Name=", 5) ? ma_name[ma_n] : !strncmp(l, "Exec=", 5) ? ma_exec[ma_n] : 0;
             int lim = to == ma_name[ma_n] ? 31 : 63, k = 0;
             if (to) { l += 5; while (l[k] && l[k] != '\n' && l[k] != '\r' && k < lim) { to[k] = l[k]; k++; } to[k] = 0; }
@@ -2897,16 +2827,18 @@ static int web_bm_line(const char* t, const char* url) {   // where url's line s
     }
     return -1;
 }
-static int web_bm_has(void) { struct FSNode* f = web_cur[0] ? vfs_lookup(web_bm_file) : 0; return f && !f->is_dir && web_bm_line(f->data, web_cur) >= 0; }
+static int web_bm_has(void) { struct FSNode* f = web_cur[0] ? vfs_lookup(web_bm_file) : 0; const char* d = f && !f->is_dir ? vfs_data(f) : 0; return d && web_bm_line(d, web_cur) >= 0; }
 static void web_bm_toggle(void) {
     if (memcmp(web_cur, "http", 4)) { strcpy(web_status, "only web pages can be bookmarked"); return; }
     struct FSNode* f = vfs_lookup(web_bm_file);
     if (!f) { vfs_touch(web_bm_file); f = vfs_lookup(web_bm_file); }
     if (!f || f->is_dir || !vfs_can_write(f)) { strcpy(web_status, "can't write ~/bookmarks.txt"); return; }
-    int n = (int)strlen(f->data), at = web_bm_line(f->data, web_cur);
+    const char* d = vfs_data(f);
+    if (!d) { strcpy(web_status, "can't read ~/bookmarks.txt"); return; }
+    int n = (int)strlen(d), at = web_bm_line(d, web_cur);
     char* t = (char*)kmalloc((size_t)n + 2 * web_url_max + 40);
     if (!t) { strcpy(web_status, "out of memory"); return; }
-    memcpy(t, f->data, (uint32_t)n);
+    memcpy(t, d, (uint32_t)n);
     if (at >= 0) {
         int e = at; while (e < n && t[e] != '\n') e++;
         if (e < n) e++;
@@ -2919,7 +2851,6 @@ static void web_bm_toggle(void) {
         t[n++] = '\n';
     }
     strcpy(web_status, !vfs_write(f, t, (uint32_t)n) ? "out of memory" : at >= 0 ? "bookmark removed" : "bookmarked: the h button shows your bookmarks");
-    f->size = 0;
     kfree(t);
 }
 
@@ -2928,10 +2859,11 @@ static void web_show_start(void) {
     int n = (int)sizeof web_start - 1;
     memcpy(web_page, web_start, (uint32_t)n);
     struct FSNode* f = vfs_lookup(web_bm_file);
-    if (f && !f->is_dir && f->data[0]) {
+    const char* marks = f && !f->is_dir ? vfs_data(f) : 0;
+    if (marks && marks[0]) {
         #define PUT(str) do { const char* s_ = str; while (*s_) web_page[n++] = *s_++; } while (0)
         PUT("<h3>bookmarks</h3><ul>");
-        for (const char* p = f->data; *p && n < 200000; ) {   // the address goes in twice when there is no title
+        for (const char* p = marks; *p && n < 200000; ) {   // the address goes in twice when there is no title
             const char* e = p; while (*e && *e != ' ' && *e != '\n') e++;
             const char* a = p, *b = e, *end = e; while (*end && *end != '\n') end++;
             for (int part = 0; part < 2; part++) {
@@ -3300,24 +3232,6 @@ static void web_js_err(void) {
     char b[200]; int n = 0; b[0] = 0;
     sb_str(b, &n, "error: "); sb_str(b, &n, m);
     web_log(b, n);
-}
-
-// milliseconds since 1970: the cmos clock once, then the timer
-long long js_host_now_ms(void) {
-    static long long base; static uint32_t base_ticks;
-    if (!base) {
-        for (int spin = 0; (cmos_read(0x0A) & 0x80) && spin < 20000; spin++) { }
-        int bin = cmos_read(0x0B) & 4;
-        int v[6] = { cmos_read(0x09), cmos_read(0x08), cmos_read(0x07), cmos_read(0x04) & 0x7F, cmos_read(0x02), cmos_read(0x00) };
-        if (!bin) for (int i = 0; i < 6; i++) v[i] = bcd2bin(v[i]);
-        int y = 2000 + v[0], m = v[1] < 1 || v[1] > 12 ? 1 : v[1];   // ints: no 64-bit division in the kernel
-        y -= m <= 2;                                  // days from civil (h. hinnant), 1970-01-01 = 0
-        int era = y / 400, yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + v[2] - 1;
-        int days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
-        base = (((long long)days * 24 + v[3]) * 60 + v[4]) * 60000 + v[5] * 1000LL;
-        base_ticks = pit_ticks;
-    }
-    return base + (long long)(pit_ticks - base_ticks) * (1000 / PIT_HZ);
 }
 
 // ---- web_doc: tags, attributes and elements
@@ -5285,7 +5199,6 @@ static void on_motion(void) {
 static void wm_set_res(int w, int h) {
     if (w == gfx_w && h == gfx_h) return;
     if (!gfx_set_mode(w, h)) return;
-    pref_w = gfx_w; pref_h = gfx_h;
     wm_conf_save();
     for (int i = 0; i < win_max; i++) {
         struct Win* win = &wins[i];
@@ -5299,19 +5212,6 @@ static void wm_set_res(int w, int h) {
     drag = 0;
     dirty = 0;
     inv_all();
-}
-
-// parses "1920x1080"
-static int parse_res(const char* s, int* w, int* h) {
-    int a = 0, b = 0, n = 0;
-    while (*s >= '0' && *s <= '9') { a = a * 10 + (*s - '0'); s++; n++; if (a > 99999) return 0; }
-    if (n == 0 || (*s != 'x' && *s != 'X')) return 0;
-    s++;
-    n = 0;
-    while (*s >= '0' && *s <= '9') { b = b * 10 + (*s - '0'); s++; n++; if (b > 99999) return 0; }
-    if (n == 0 || *s != '\0') return 0;
-    *w = a; *h = b;
-    return 1;
 }
 
 // ---------------------------------------------------------------- keyboard
@@ -5391,8 +5291,9 @@ static void wm_handle_key(int k) {
 // ---------------------------------------------------------------- entry point
 // twice a second: blink the text cursor, refresh the clock and the control center
 static void tick(void) {
-    static int saves = 0;
-    if (++saves >= 10) { saves = 0; kfs_save(0); }   // every ~5 s, writes only if something changed
+    static int phones;
+    os_refresh();
+    if (os.phone != phones) { phones = os.phone; notify("a phone is connected (remote control)"); }
     char old[16];
     strcpy(old, clock_top);
     clock_update();
@@ -5454,36 +5355,27 @@ static void login_draw(const char* name, const char* pass, int focus, const char
     gfx_present(0, 0, W, H);
 }
 
-int wm_login(void) {
-    wm_conf_load();
-    if (!gfx_open(pref_w, pref_h)) return 0;
-    int mouse = input_open(), lx = gfx_w / 2, ly = gfx_h * 3 / 4, btn = 0, hover = 0, fx2 = 0, fy2 = 0;
+static int login(void) {                             // until somebody is logged in (or f10, which ends the session)
+    int lx = gfx_w / 2, ly = gfx_h / 2, btn = 0, hover = 0, focus = 0, submit = 0, changed = 1;
     char name[32] = "", pass[32] = "", msg[48] = "";
-    int focus = 0, done = 0, submit = 0;
     uint32_t last = 0xFFFFFFFFu;
-    while (!done) {
-        int k, changed = 0, moved = 0;
-        struct mouse_evt e;
-        while (input_mouse(&e)) {                      // the same pointer maths as the desktop
-            fx2 += e.dx * mouse_speed; fy2 += e.dy * mouse_speed;
-            lx += fx2 / 2; fx2 %= 2; ly += fy2 / 2; fy2 %= 2;
-            if (lx < 0) lx = 0;
-            if (ly < 0) ly = 0;
-            if (lx > gfx_w - 1) lx = gfx_w - 1;
-            if (ly > gfx_h - 1) ly = gfx_h - 1;
-            int was = btn, hit = -1;
-            btn = e.buttons;
-            for (int i = 0; i < 3; i++) { int bx, by, bw; login_box(i, &bx, &by, &bw); if (in_rect(lx, ly, bx, by, bw, 40)) hit = i; }
-            if ((hit == 2) != hover) { hover = hit == 2; changed = 1; }
-            if ((btn & 1) && !(was & 1) && hit >= 0) {
-                if (hit == 2) submit = 1; else focus = hit;
-                changed = 1;
+    for (;;) {
+        static struct wm_event e;
+        while (!submit && os_event(&e, changed ? 0 : 20)) {
+            if (e.type == WM_MOUSE) {
+                int was = btn, hit = -1;
+                lx = e.a; ly = e.b; btn = e.c;
+                for (int i = 0; i < 3; i++) { int bx, by, bw; login_box(i, &bx, &by, &bw); if (in_rect(lx, ly, bx, by, bw, 40)) hit = i; }
+                if ((hit == 2) != hover) { hover = hit == 2; changed = 1; }
+                if ((btn & 1) && !(was & 1) && hit >= 0) {
+                    if (hit == 2) submit = 1; else focus = hit;
+                    changed = 1;
+                }
+                continue;
             }
-            moved = 1;
-        }
-        while ((k = input_key()) != 0 && !done) {
+            if (e.type != WM_KEY) continue;
             char* b = focus ? pass : name;
-            int n = (int)strlen(b);
+            int n = (int)strlen(b), k = e.a;
             changed = 1;
             if (k == '\t' || k == KEY_UP || k == KEY_DOWN) focus ^= 1;
             else if (k == 27) { name[0] = pass[0] = msg[0] = 0; focus = 0; }
@@ -5494,20 +5386,16 @@ int wm_login(void) {
         }
         if (submit) {
             submit = 0;
-            int idx = user_find(name);
-            if (idx >= 0 && pw_check(idx, pass)) { current_user = idx; done = 1; }
-            else { strcpy(msg, "wrong user name or password"); pass[0] = 0; focus = 1; }
+            int ok = os_login(name, pass);
+            for (int i = 0; i < 32; i++) ((volatile char*)pass)[i] = 0;   // don't leave the password in memory
+            if (ok) return 1;
+            strcpy(msg, "wrong user name or password"); focus = 1; changed = 1;
         }
         uint32_t t = pit_ticks / 50;                   // the clock and the blinking caret
-        if (t != last) { last = t; changed = 1; }
-        if (changed && !done) login_draw(name, pass, focus, msg, hover);
-        if ((mouse || usb_has_mouse()) && (changed || moved) && !done) gfx_cursor(lx, ly, cur_arrow);
-        if (!changed && !moved && !usb_has_mouse()) __asm__ volatile("hlt");
+        if (t != last) { last = t; changed = 1; os_refresh(); }
+        if (changed) login_draw(name, pass, focus, msg, hover);
+        changed = 0;
     }
-    for (int i = 0; i < 32; i++) pass[i] = 0;          // don't leave the password in memory
-    input_close();
-    kbd_reset_state();
-    return 1;                                         // the screen stays open: cmd_wm takes it over
 }
 
 // ---------------------------------------------------------------- desktop extras
@@ -5615,12 +5503,6 @@ static void sw_draw(void) {
 
 // -- the calendar under the clock
 static int cal_on, cal_y, cal_m;                      // the month shown
-static int rtc_year(void) {
-    uint8_t sb = cmos_read(0x0B);
-    int y = cmos_read(0x09);
-    if (!(sb & 4)) y = bcd2bin(y);
-    return 2000 + y;
-}
 static int dow(int y, int m, int d) {                 // 0 = sunday (sakamoto)
     static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
     if (m < 3) y--;
@@ -5631,10 +5513,10 @@ static int mdays(int y, int m) {
     return m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0) ? 29 : n[m - 1];
 }
 enum { cal_w = 266, cal_h = 262 };
-static int clock_x(void) { char ct[40]; clock_text(ct); return gfx_w - 12 - gfx_text_w(users[current_user].name) - 20 - gfx_text_w(ct); }
+static int clock_x(void) { char ct[40]; clock_text(ct); return gfx_w - 12 - gfx_text_w(os.name) - 20 - gfx_text_w(ct); }
 static int cal_x(void) { int x = clock_x() - 60; return x + cal_w > gfx_w - 6 ? gfx_w - 6 - cal_w : x; }
 static void cal_draw(void) {
-    int x = cal_x(), y = taskbar_h + 4, hh, mm, dd, mo;
+    int x = cal_x(), y = taskbar_h + 4;
     win_shadow_draw(x, y, cal_w, cal_h, 120);
     gfx_rrect16(x * 16, y * 16, cal_w * 16, cal_h * 16, 10 * 16, 0x2B2B2B, 0x2B2B2B, 256, 16);
     static const char* const mname[12] = { "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december" };
@@ -5645,8 +5527,7 @@ static void cal_draw(void) {
     gfx_text(x + cal_w - 22, y + 12, ">", col_bar_text, gfx_none);
     static const char* const wd[7] = { "mo", "tu", "we", "th", "fr", "sa", "su" };
     for (int i = 0; i < 7; i++) gfx_text(x + 14 + i * 34 + (24 - gfx_text_w(wd[i])) / 2, y + 44, wd[i], 0x8A8A8A, gfx_none);
-    rtc_read(&hh, &mm, &dd, &mo);
-    int first = (dow(cal_y, cal_m, 1) + 6) % 7, today = (cal_m == mo && cal_y == rtc_year()) ? dd : 0;
+    int first = (dow(cal_y, cal_m, 1) + 6) % 7, today = (cal_m == os.month && cal_y == os.year) ? os.day : 0;
     for (int d = 1; d <= mdays(cal_y, cal_m); d++) {
         int k = first + d - 1, cx = x + 14 + (k % 7) * 34, cy = y + 70 + (k / 7) * 30;
         if (d == today) gfx_rrect16((cx - 2) * 16, (cy - 4) * 16, 28 * 16, 26 * 16, 13 * 16, col_accent, col_accent, 256, 16);
@@ -5722,7 +5603,7 @@ static int extras_press(void) {                       // 1 = the click was used 
         if (i >= 0) ctx_do(i);
         return 1;
     }
-    int on_clock = my < taskbar_h && mx >= clock_x() - 4 && mx < gfx_w - 12 - gfx_text_w(users[current_user].name) - 14;
+    int on_clock = my < taskbar_h && mx >= clock_x() - 4 && mx < gfx_w - 12 - gfx_text_w(os.name) - 14;
     if (cal_on) {
         int x = cal_x(), y = taskbar_h + 4;
         if (in_rect(mx, my, x, y, cal_w, cal_h)) {
@@ -5738,9 +5619,7 @@ static int extras_press(void) {                       // 1 = the click was used 
         return on_clock;
     }
     if (on_clock) {
-        int hh, mm, dd;
-        rtc_read(&hh, &mm, &dd, &cal_m);
-        cal_y = rtc_year(); cal_on = 1; inv_all();
+        cal_m = os.month; cal_y = os.year; cal_on = 1; inv_all();
         return 1;
     }
     return 0;
@@ -5897,13 +5776,12 @@ static void draw_tasks(struct Win* w) {
     sb_str(t, &n, "up "); sb_num(t, &n, up / 3600); sb_str(t, &n, "h "); sb_num(t, &n, up / 60 % 60); sb_str(t, &n, "m "); sb_num(t, &n, up % 60); sb_str(t, &n, "s");
     gfx_text_font(font_bold, ox + 12, oy + 12, wm_cpu[0] ? wm_cpu : "processor", col_white);
     gfx_text(ox + 12, oy + 36, t, col_bar_text, gfx_none);
-    n = 0; t[0] = 0; sb_num(t, &n, heap_offset / 1024); sb_str(t, &n, " / "); sb_num(t, &n, heap_size / 1024); sb_str(t, &n, " kb");
-    tasks_bar(ox + 12, oy + 66, "file memory", heap_offset, heap_size, t);
-    int run = 0;
-    for (int k = 0; k < PROG_MAX; k++) if (prog_state(k) == 1) run++;
-    n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)run); sb_str(t, &n, " of "); sb_num(t, &n, PROG_MAX);
-    tasks_bar(ox + 12, oy + 90, "programs", (uint32_t)run, PROG_MAX, t);
-    n = 0; t[0] = 0; sb_num(t, &n, ram_free_size >> 20); sb_str(t, &n, " mb of free memory");
+    n = 0; t[0] = 0; sb_num(t, &n, os.heap_used / 1024); sb_str(t, &n, " / "); sb_num(t, &n, os.heap_size / 1024); sb_str(t, &n, " kb");
+    tasks_bar(ox + 12, oy + 66, "file memory", os.heap_used, os.heap_size, t);
+    int run = os.programs;
+    n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)run); sb_str(t, &n, " of "); sb_num(t, &n, (uint32_t)os.programs_max);
+    tasks_bar(ox + 12, oy + 90, "programs", (uint32_t)run, (uint32_t)os.programs_max, t);
+    n = 0; t[0] = 0; sb_num(t, &n, os.free_mem >> 20); sb_str(t, &n, " mb of free memory");
     gfx_text(ox + 12, oy + 114, t, 0x8A8A8A, gfx_none);
     gfx_hline(ox + 12, oy + 138, cw - 24, 0x333333);
     int row = 0;
@@ -5954,7 +5832,8 @@ static int pk_has(const char* s, const char* q) {
     return !n;
 }
 static void pkgs_load(void) {
-    pk_n = pkg_rows(pk_rows, pk_max);
+    pk_n = sys3(SYS_WM_PKGS, (int)pk_rows, pk_max, 0);
+    if (pk_n < 0) pk_n = 0;
     pk_avail = 0; pk_nshow = 0;
     for (int i = 0; i < pk_n; i++) {
         if (pk_rows[i].avail[0]) pk_avail = 1;
@@ -5982,10 +5861,9 @@ static void draw_pkgs(struct Win* w) {
     if (pk_find[0]) gfx_fill(ox + 267 + gfx_text_w(pk_find), oy + 15, 2, 15, col_white);
     gfx_hline(ox, oy + pk_bar, cw, 0x333333);
     {
-        const char* nv = 0;
-        int y = pk_row_y(w, -1), st = sys_newer(&nv), n = 0;
+        int y = pk_row_y(w, -1), st = os.newer, n = 0;
         char v[80]; v[0] = 0;
-        sb_str(v, &n, KITTIX_VERSION); sb_str(v, &n, st ? " -> " : " installed"); if (st) sb_str(v, &n, nv);
+        sb_str(v, &n, os.version); sb_str(v, &n, st ? " -> " : " installed"); if (st) sb_str(v, &n, os.newest);
         if (y >= 0) {                                 // else the window is too small for any row
         gfx_text_font(font_bold, ox + 12, y + 2, "kittix", col_white);
         gfx_text(ox + 12, y + 20, st == 2 ? "installed: restart to use it" : "the system itself", 0x8A8A8A, gfx_none);
@@ -6004,9 +5882,9 @@ static void draw_pkgs(struct Win* w) {
         struct pkg_row* r = &pk_rows[pk_show[i]];
         gfx_text_font(font_bold, ox + 12, y + 2, r->name, col_white);
         char v[80]; int n = 0; v[0] = 0;
-        if (r->inst[0]) { sb_str(v, &n, r->inst); sb_str(v, &n, pkg_newer(r->avail, r->inst) ? " -> " : " installed"); if (pkg_newer(r->avail, r->inst)) sb_str(v, &n, r->avail); }
+        if (r->inst[0]) { sb_str(v, &n, r->inst); sb_str(v, &n, r->newer ? " -> " : " installed"); if (r->newer) sb_str(v, &n, r->avail); }
         else sb_str(v, &n, r->avail);
-        int up = pkg_newer(r->avail, r->inst), vx = ox + cw - 106 - (up ? 88 : 0) - gfx_text_w(v);
+        int up = r->newer, vx = ox + cw - 106 - (up ? 88 : 0) - gfx_text_w(v);
         gfx_clip_push(ox + 12, y + 18, vx - ox - 24, 20);   // the description stops before the version
         gfx_text(ox + 12, y + 20, r->desc, 0x8A8A8A, gfx_none);
         gfx_clip_pop();
@@ -6032,9 +5910,8 @@ static void pkgs_do(struct Win* w, const char* cmd) {
     { int n = 0; pk_msg[0][0] = 0; sb_str(pk_msg[0], &n, "working: pkg "); sb_str(pk_msg[0], &n, cmd); }
     pk_msg[1][0] = pk_msg[2][0] = 0;
     inv_win(w); render();                             // show it before the download blocks
-    pk_win = w; pk_tick = 0; http_progress = pk_progress;
-    pkg_run(cmd, out, sizeof out);
-    http_progress = 0;
+    pk_win = w; pk_tick = 0;
+    { char line[96] = "sudo pkg "; int n = 9; sb_str(line, &n, cmd); os_shell(line, out, sizeof out, pk_progress); }
     pk_msg[0][0] = 0;
     for (const char* l = out; *l; ) {                 // keep the last three lines
         int k = 0;
@@ -6052,13 +5929,12 @@ static void pkgs_press(struct Win* w) {
     int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w);
     if (in_rect(mx, my, ox + 12, oy + 10, 110, 24)) { pkgs_do(w, "refresh"); return; }
     if (in_rect(mx, my, ox + 130, oy + 10, 110, 24)) { pkgs_do(w, "upgrade"); return; }
-    const char* nv;
-    if (in_rect(mx, my, ox + cw - 92, pk_row_y(w, -1) + 6, 80, 24) && sys_newer(&nv) == 1) { pkgs_do(w, "upgrade kittix"); return; }
+    if (in_rect(mx, my, ox + cw - 92, pk_row_y(w, -1) + 6, 80, 24) && os.newer == 1) { pkgs_do(w, "upgrade kittix"); return; }
     for (int i = pk_top; i < pk_nshow; i++) {
         int y = pk_row_y(w, i);
         if (y < 0) break;
         struct pkg_row* r = &pk_rows[pk_show[i]];
-        int up = pkg_newer(r->avail, r->inst) && in_rect(mx, my, ox + cw - 180, y + 6, 80, 24);
+        int up = r->newer && in_rect(mx, my, ox + cw - 180, y + 6, 80, 24);
         if (!up && !in_rect(mx, my, ox + cw - 92, y + 6, 80, 24)) continue;
         char c[48]; int n = 0; c[0] = 0;
         sb_str(c, &n, r->inst[0] && !up ? "remove " : "install "); sb_str(c, &n, r->name);   // install of an installed package = update it
@@ -6085,7 +5961,7 @@ enum { hx_bar = 34, hx_foot = 26 };
 static char hx_msg[64];
 static uint32_t hx_size(const struct Win* w) {       // 0 also when there is no file (any more)
     if (!note_has_file(w)) return 0;
-    return w->fnode->size ? w->fnode->size : (uint32_t)strlen(w->fnode->data);
+    return w->fnode->len;
 }
 static int hx_rows(const struct Win* w) { int r = (cl_h(w) - hx_bar - hx_foot - 24) / 16; return r < 1 ? 1 : r; }
 static void hx_move(struct Win* w, int to) {          // w->cx: the selected byte, w->scroll: the first row shown
@@ -6115,7 +5991,8 @@ static void draw_hex(struct Win* w) {
     int n = (int)hx_size(w), rows = hx_rows(w), y0 = oy + hx_bar + 24;
     if (w->cx >= n) hx_move(w, w->cx);                // the file shrank
     gfx_text_mono(ox + 96, oy + hx_bar + 5, "0  1  2  3  4  5  6  7   8  9  a  b  c  d  e  f", 0x6A6A6A, gfx_none);
-    const uint8_t* d = n ? (const uint8_t*)w->fnode->data : 0;
+    const uint8_t* d = n ? (const uint8_t*)vfs_data(w->fnode) : 0;
+    if (!d) n = 0;                                    // out of memory, or just deleted
     for (int r = 0; r < rows && (w->scroll + r) * 16 < n; r++) {
         int at = (w->scroll + r) * 16, y = y0 + r * 16, k = 0;
         char t[12];
@@ -6259,16 +6136,18 @@ static void ide_see(const struct Win* w) {            // scrolls so the cursor s
     if (c >= ide_left + cols) ide_left = c - cols + 1;
 }
 static void ide_load(struct FSNode* f) {              // f: the file, or 0 for a new one at ide_path
-    int n = f ? (int)(f->size ? f->size : strlen(f->data)) : 0, k = 0;
+    const char* d = f ? vfs_data(f) : "";
+    if (!d) { strcpy(ide_msg, "the file is too big"); return; }
+    int n = f ? (int)f->len : 0, k = 0;
     for (int i = 0; i < n; i++) {
-        if (!f->data[i]) { strcpy(ide_msg, "not a text file: open it in the hex viewer"); return; }
-        k += f->data[i] == '\t' ? 4 : 1;
+        if (!d[i]) { strcpy(ide_msg, "not a text file: open it in the hex viewer"); return; }
+        k += d[i] == '\t' ? 4 : 1;
     }
     if (!ide_room(k + 1)) { strcpy(ide_msg, "the file is too big"); return; }
     ide_n = 0;
     for (int i = 0; i < n; i++) {
-        if (f->data[i] == '\t') { memset(ide_t + ide_n, ' ', 4); ide_n += 4; }
-        else if (f->data[i] != '\r') ide_t[ide_n++] = f->data[i];
+        if (d[i] == '\t') { memset(ide_t + ide_n, ' ', 4); ide_n += 4; }
+        else if (d[i] != '\r') ide_t[ide_n++] = d[i];
     }
     ide_cur = ide_top = ide_left = ide_want = ide_un_n = ide_dirty = ide_errline = ide_focus = ide_on = 0;
     ide_out[0] = 0;
@@ -6291,12 +6170,12 @@ static void ide_open(struct FSNode* f) {              // from the file manager
 }
 static void ide_init(void) {                          // the window opened
     ide_focus = 0;
-    if (ide_open_path[0] && ide_user == current_user) return;   // still has its text from last time
-    ide_user = current_user; ide_dirty = ide_sure = 0;
+    if (ide_open_path[0] && ide_user == os.user) return;   // still has its text from last time
+    ide_user = os.user; ide_dirty = ide_sure = 0;
     static const char hello[] = "// type here. ctrl+r builds and runs it.\nint main() {\n    print(\"hello from kittix!\\n\");\n    return 0;\n}\n";
     struct FSNode* f = vfs_lookup("~/main.c");
     if (f && f->is_dir) f = 0;
-    fm_path(user_home(current_user), ide_path, 80); strcpy(ide_path + strlen(ide_path), "/main.c");
+    fm_path(vfs_lookup(os.home), ide_path, 80); strcpy(ide_path + strlen(ide_path), "/main.c");
     ide_load(f);
     if (!f && ide_room(sizeof hello)) { ide_n = (int)sizeof hello - 1; memcpy(ide_t, hello, (uint32_t)ide_n); }
 }
@@ -6314,7 +6193,6 @@ static int ide_save(void) {
     if (!f || f->is_dir) { strcpy(ide_msg, "can't create that file (is the folder there, and yours?)"); return 0; }
     if (!vfs_can_write(f)) { strcpy(ide_msg, "permission denied"); return 0; }
     if (!vfs_write(f, ide_t, (uint32_t)ide_n)) { strcpy(ide_msg, "out of memory: not saved"); return 0; }
-    f->size = 0;                                      // text, as notepad leaves it
     fm_path(f, ide_open_path, sizeof ide_open_path); strcpy(ide_path, ide_open_path);
     ide_dirty = ide_sure = 0;
     strcpy(ide_msg, "saved");
@@ -6329,13 +6207,9 @@ static void ide_build(struct Win* w, int run) {
     if (l < 3 || strcmp(ide_open_path + l - 2, ".c")) { strcpy(ide_msg, "saved, but only .c files can be built"); return; }
     if (l > 88) { strcpy(ide_msg, "saved, but the path is too long for cc"); return; }
     for (int i = 0; i < l; i++) if (ide_open_path[i] == ' ') { strcpy(ide_msg, "saved, but cc can't take a path with spaces"); return; }
-    struct FSNode* cc = vfs_lookup("/bin/cc");
-    if (!cc) { strcpy(ide_msg, "/bin/cc is missing"); return; }
-    const char* err;
-    prog_gui = &wm_hooks;
-    int t = prog_start(cc, "cc", ide_open_path, 1, &err);
-    if (t < 0) { strcpy(ide_msg, err); return; }
-    t_term[t] = slot; t_app[t] = -1; t_px[t] = 0;
+    char line[110] = "/bin/cc "; strcpy(line + 8, ide_open_path);
+    int r = prog_run(w, line);
+    if (r != 1) { strcpy(ide_msg, r ? "too many programs are running" : "/bin/cc is missing"); return; }
     ide_run = run;
     strcpy(ide_msg, "building...");
 }
@@ -6537,14 +6411,14 @@ static void ide_key(struct Win* w, int k) {
 
 // ---------------------------------------------------------------- photos
 // .jpg / .png pictures off fat partitions (fat.c): a grid of thumbnails, one big, or the wallpaper.
-// memory: big_mem past the remote's part holds the file, the thumbnails, the scaled view and the picture.
+// memory: photo_mem holds the file, the thumbnails, the scaled view and the picture.
 enum { ph_max = 96, ph_tw = 160, ph_th = 120, ph_cw = 180, ph_ch = 156, ph_bar = 36 };
 #define PH_FILE_MAX (24u << 20)
-#define PH_FILE  ((uint8_t*)(big_mem + BIG_RM_BYTES))
-#define PH_THUMB ((uint32_t*)(big_mem + BIG_RM_BYTES + PH_FILE_MAX))
+#define PH_FILE  ((uint8_t*)(photo_mem))
+#define PH_THUMB ((uint32_t*)(photo_mem + PH_FILE_MAX))
 #define PH_VIEW  (PH_THUMB + ph_max * ph_tw * ph_th)
 #define PH_PIX   (PH_VIEW + gfx_max_w * gfx_max_h)
-#define PH_PIX_BYTES (big_mem + BIG_BYTES - (uint32_t)PH_PIX)
+#define PH_PIX_BYTES (photo_mem + PHOTO_BYTES - (uint32_t)PH_PIX)
 static struct Pic ph_list[ph_max];
 static signed char ph_thumb[ph_max];                  // 0 not made yet, 1 made, -1 can't be read
 static int ph_n, ph_view = -1, ph_sel, ph_loaded = -1;
@@ -6614,7 +6488,7 @@ static void ph_cover(uint32_t* dst, int dp, int dw, int dh) {   // fills dw x dh
 }
 
 static int ph_decode(const struct Pic* p) {          // the file into PH_PIX. 1 = ok
-    if (!big_mem) return 0;
+    if (!photo_mem) return 0;
     int n = pic_read(p, PH_FILE, PH_FILE_MAX);
     if (n <= 0) return 0;
     if (!jpeg_decode(PH_FILE, n, PH_PIX, (int)(PH_PIX_BYTES / 4), &ph_iw, &ph_ih)) ph_orient = jpeg_orient(PH_FILE, n);
@@ -6699,7 +6573,7 @@ static void draw_photos(struct Win* w) {
         gfx_rrect16(bx * 16, by * 16, bw * 16, 26 * 16, 13 * 16, c, c, 256, 16);
         gfx_text(bx + 12, by + 5, ph_lbl[i], col_white, gfx_none);
     }
-    if (!big_mem) { gfx_text(ox + 12, oy + ph_bar + 12, "photos need more memory than this pc has free.", col_bar_text, gfx_none); return; }
+    if (!photo_mem) { gfx_text(ox + 12, oy + ph_bar + 12, "photos need more memory than this pc has free.", col_bar_text, gfx_none); return; }
     if (ph_view >= 0) {
         int bx, by, bw;
         ph_btn(w, 3, &bx, &by, &bw);
@@ -6839,89 +6713,10 @@ static void mouse_apply(int nx, int ny, int buttons) {
     if (moved && !(was & 1)) on_motion();
 }
 
-// the screen for the phone: 32x32 tiles that changed since the last call (all of them when full),
-// each as tile x, tile y (u16) and runs of { count - 1 (u8), rgb565 (u16) }. header: width, height (u16), tile size (u8)
-// shortcut: one phone at a time; a second one would take the first one's updates
-enum { rm_tile = 32, rm_max = 1 << 20 };
-static int rm_w, rm_h;
-static int remote_frame_make(const uint8_t** out, int full) {
-    uint16_t* rm_prev = (uint16_t*)big_mem;           // in ram past the kernel: too big for its bss
-    uint8_t* rm_out = (uint8_t*)big_mem + gfx_max_w * gfx_max_h * 2;
-    if (!big_mem) { *out = (const uint8_t*)""; return 0; }
-    if (full && rm_w) notify("a phone is connected (remote control)");
-    const uint32_t* bb = gfx_back();
-    int W = gfx_w, H = gfx_h, n = 5;
-    if (W != rm_w || H != rm_h) { full = 1; rm_w = W; rm_h = H; }
-    rm_out[0] = (uint8_t)W; rm_out[1] = (uint8_t)(W >> 8); rm_out[2] = (uint8_t)H; rm_out[3] = (uint8_t)(H >> 8); rm_out[4] = rm_tile;
-    for (int ty = 0; ty * rm_tile < H; ty++)
-        for (int tx = 0; tx * rm_tile < W; tx++) {
-            int x0 = tx * rm_tile, y0 = ty * rm_tile, tw = W - x0 < rm_tile ? W - x0 : rm_tile, th = H - y0 < rm_tile ? H - y0 : rm_tile;
-            int same = !full;
-            for (int y = 0; y < th && same; y++)
-                for (int x = 0; x < tw; x++) {
-                    uint32_t c = bb[(y0 + y) * W + x0 + x];
-                    if (rm_prev[(y0 + y) * W + x0 + x] != (uint16_t)((c >> 8 & 0xF800) | (c >> 5 & 0x07E0) | (c >> 3 & 0x1F))) { same = 0; break; }
-                }
-            if (same) continue;
-            if (n + 4 + rm_tile * rm_tile * 3 > rm_max) { *out = rm_out; return n; }   // full: the rest goes next time
-            rm_out[n++] = (uint8_t)tx; rm_out[n++] = (uint8_t)(tx >> 8); rm_out[n++] = (uint8_t)ty; rm_out[n++] = (uint8_t)(ty >> 8);
-            int run = -1; uint16_t cur = 0;
-            for (int y = 0; y < th; y++)
-                for (int x = 0; x < tw; x++) {
-                    uint32_t c = bb[(y0 + y) * W + x0 + x];
-                    uint16_t v = (uint16_t)((c >> 8 & 0xF800) | (c >> 5 & 0x07E0) | (c >> 3 & 0x1F));
-                    rm_prev[(y0 + y) * W + x0 + x] = v;
-                    if (run >= 0 && v == cur && run < 255) { run++; continue; }
-                    if (run >= 0) { rm_out[n++] = (uint8_t)run; rm_out[n++] = (uint8_t)cur; rm_out[n++] = (uint8_t)(cur >> 8); }
-                    cur = v; run = 0;
-                }
-            rm_out[n++] = (uint8_t)run; rm_out[n++] = (uint8_t)cur; rm_out[n++] = (uint8_t)(cur >> 8);
-        }
-    *out = rm_out;
-    return n;
-}
-
-void cmd_wm(const char* args) {
-    if (print_hook != (void*)0) { print("wm: already running\n"); return; }
-    if (redir_active || g_stdin_data != (void*)0) {
-        print("wm: cannot be used in a pipe or redirect\n");
-        return;
-    }
-    wm_conf_load();
-    int rw = pref_w, rh = pref_h;
-    char name[64]; int n = 0;                         // another window manager: a program
-    while (args[n] && args[n] != ' ' && n < 63) { name[n] = args[n]; n++; }
-    name[n] = 0;
-    struct FSNode* f = n ? prog_find(name) : 0;
-    if (f) { wm_host(f, name, args + n, rw, rh, mouse_speed); return; }
-    if (args[0] != '\0' && !parse_res(args, &rw, &rh)) {
-        print("usage: wm [WIDTHxHEIGHT]    e.g. wm 1920x1080 (default: the last size used, 1024x768 at first)\n");
-        print("       wm <program>         another window manager, e.g. wm tile\n");
-        return;
-    }
-    if (!gfx_open(rw, rh)) {
-        print("wm: could not start the gui");
-        if (args[0] != '\0') { print(" at "); print(args); }
-        print(".\n");
-        print("it needs a bochs-vbe display (qemu -vga std, bochs, virtualbox) or, on real hardware,\n");
-        print("a vesa bios offering that size in 32-bit colour (boot in bios/csm mode, not uefi).\n");
-        print("640x480 up to 1920x1080 are accepted; try wm 1024x768 or wm 800x600. see README.md.\n");
-        return;
-    }
-
-    for (int i = 0; i < win_max; i++) wins[i].used = 0;
-    wm_count = 0;
-    wm_cur = 0;
-    wm_mode = 0;
-    wm_menu = 0;
-    wm_quit = 0;
-    wm_serial = 0;
-    drag = 0;
+static void desktop(void) {
     sel_icon = -1;
-    mbtn = 0;
     mx = gfx_w / 2;
     my = gfx_h / 2;
-    cpu_get_brand(wm_cpu);
     clock_update();
 
     wm_new(win_term);
@@ -6929,77 +6724,60 @@ void cmd_wm(const char* args) {
     if (cc >= 0) { wins[cc].x = 360; wins[cc].y = 200; wm_clamp(&wins[cc]); }   // peeks out from behind the terminal
     wm_cycle();                  // focus the terminal (the first window) again
 
-    cursor_enable(0);
-    has_mouse = input_open();
-    remote_frame = remote_frame_make;
-    rm_w = 0;                                         // the phone gets a whole screen first
-    { char hi[48]; int n = 0; hi[0] = 0; sb_str(hi, &n, "welcome, "); sb_str(hi, &n, users[current_user].name); notify(hi); }
-    if (kfs_warning[0]) notify(kfs_warning);
+    { char hi[48]; int n = 0; hi[0] = 0; sb_str(hi, &n, "welcome, "); sb_str(hi, &n, os.name); notify(hi); }
+    if (os.warning[0]) notify(os.warning);
     pkgs_load();                                      // updates known from the last pkg refresh (no network here)
-    { int up = 0; for (int i = 0; i < pk_n; i++) if (pkg_newer(pk_rows[i].avail, pk_rows[i].inst)) up++;
+    { int up = 0; for (int i = 0; i < pk_n; i++) up += pk_rows[i].newer;
       if (up) { char t[64]; int n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)up); sb_str(t, &n, up == 1 ? " package update: applications > packages" : " package updates: applications > packages"); notify(t); } }
-    { const char* nv; if (sys_newer(&nv) == 1) { char t[64]; int n = 0; t[0] = 0; sb_str(t, &n, "kittix "); sb_str(t, &n, nv); sb_str(t, &n, " is out: open packages"); notify(t); } }
+    if (os.newer == 1) { char t[64]; int n = 0; t[0] = 0; sb_str(t, &n, "kittix "); sb_str(t, &n, os.newest); sb_str(t, &n, " is out: open packages"); notify(t); }
     inv_all();
     render();
-    gfx_cursor(mx, my, cur_arrow);
 
     uint32_t last_tick = 0xFFFFFFFFu;
-    while (!wm_quit) {
-        int moved = 0, k;
-
-        while ((k = input_key()) != 0) {
-            wm_handle_key(k);
-            if (k >= 2000 || k == 27 || wm_mode || wm_menu) {
-                inv_all();                              // shortcuts can change anything
-            } else {
-                int f = wm_focus();                     // plain typing only touches the focused window
-                if (f >= 0) inv_win(&wins[f]);
-                inv(0, 0, gfx_w, taskbar_h);
-            }
+    int busy = 1;
+    while (!wm_quit) {                                // f10 never arrives: the kernel ends the session itself
+        static struct wm_event e;
+        while (os_event(&e, busy ? 0 : 10)) {
+            busy = 1;                                 // take what is there, then draw
+            if (e.type == WM_KEY) {
+                int k = e.a;
+                wm_handle_key(k);
+                if (k >= 2000 || k == 27 || wm_mode || wm_menu) {
+                    inv_all();                        // shortcuts can change anything
+                } else {
+                    int f = wm_focus();               // plain typing only touches the focused window
+                    if (f >= 0) inv_win(&wins[f]);
+                    inv(0, 0, gfx_w, taskbar_h);
+                }
+            } else if (e.type == WM_MOUSE) {
+                mouse_apply(e.a, e.b, e.c);
+                if (e.d) wm_wheel(e.d);
+            } else prog_event(&e);
+            if (e.type == WM_PAINT) break;            // one frame of a game at a time
         }
-
-        struct mouse_evt e;
-        while (input_mouse(&e)) {
-            frac_x += e.dx * mouse_speed;              // speed is in half pixels per count
-            frac_y += e.dy * mouse_speed;
-            int nx = mx + frac_x / 2, ny = my + frac_y / 2;
-            frac_x %= 2; frac_y %= 2;
-            mouse_apply(nx, ny, e.buttons);
-            if (e.dz) wm_wheel(e.dz);
-            moved = 1;
-        }
-        int rx, ry, rb, rk;                            // taps and keys from the phone (`remote`)
-        while (remote_event(&rx, &ry, &rb, &rk)) {
-            if (rk) { wm_handle_key(rk); inv_all(); }
-            else { mouse_apply(rx, ry, rb); moved = 1; }
-        }
-
         uint32_t t = pit_ticks / 50;
         if (t != last_tick) { last_tick = t; tick(); }
 
         if (fx_open >= 0) { int s = fx_open; fx_open = -1; fx_zoom(s, 1); }
-        int painted = dirty;
-        if (painted) render();
-        if (moved || painted) gfx_cursor(mx, my, cursor_shape());
-        // ps/2 interrupts wake hlt; usb is polled, so with a usb mouse keep looping or it only moves every 10 ms tick
+        if (dirty) render();
+        gfx_cursor(cursor_shape());
+        prog_mouse();
         web_poll();                                   // a page loading in the background
         games_poll();                                 // the snake moves on a timer
-        int progs = wm_prog_poll();                   // running programs get their turn
-        int serving = net_serve();                    // the phone remote, if `remote` is on
-        int thumbs = photos_poll();                   // photos: one more thumbnail
-        if (!moved && !painted && !usb_has_mouse() && !web_loading && !progs && !serving && !thumbs) __asm__ volatile("hlt");
+        busy = photos_poll() || web_loading;          // photos: one more thumbnail
     }
+}
 
-    for (int t = 0; t < PROG_MAX; t++)      // leaving the desktop ends the programs running in it
-        if (t_term[t] >= 0) { char buf[160]; prog_kill(t); prog_result(t, buf); t_term[t] = t_app[t] = -1; }
-    prog_gui = 0;
-    pref_w = gfx_w;                         // the next `wm` starts at the size we leave at
-    pref_h = gfx_h;
-    remote_frame = 0;
-    input_close();
-    gfx_close();
-    print_hook = (void*)0;
-    cursor_enable(1);
-    kbd_reset_state();
-    clear_screen();
+void _start(void) {
+    int w, h;
+    if (sys3(SYS_WM_SCREEN, (int)&w, (int)&h, 0)) {
+        static const char no[] = "this is the desktop: leave the one you are in (F10), then type wm\n";
+        sys3(SYS_WRITE, (int)no, sizeof no - 1, 0);
+        sys3(SYS_EXIT, 1, 0, 0);
+    }
+    os_open();
+    wm_conf_load();
+    if (os.logged || login()) desktop();
+    sys3(SYS_EXIT, 0, 0, 0);
+    for (;;) { }
 }

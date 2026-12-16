@@ -13,3 +13,4 @@ qemu.log
 pictures/*
 !pictures/README.txt
 .idea/
+desktop.kpkg

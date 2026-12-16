@@ -1,5 +1,5 @@
 // io.h - port i/o helpers and basic integer types, shared by every source file.
-// (moved out of kernel.c so gfx.c, input.c and wm.c can use them too.)
+// (moved out of kernel.c so gfx.c and input.c can use them too.)
 #pragma once
 
 typedef unsigned char uint8_t;

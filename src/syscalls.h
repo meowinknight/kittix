@@ -25,7 +25,47 @@ enum {
     SYS_WM_SENDKEY = 18, // (number, key)
     SYS_WM_POINT = 19,   // (number, x | y << 16, buttons)         the pointer, in its picture; buttons -1 = elsewhere
     SYS_WM_KILL = 20,    // (number)                               WM_END follows
+    // what a whole desktop needs on top (desktop/). new fields only ever go at the end of a struct and new
+    // calls at the end of this list: kernel and desktop are updated separately
+    SYS_WM_MEM = 21,     // () -> bytes of extra memory at WM_MEM_AT, zeroed
+    SYS_WM_MODE = 22,    // (width, height, 1 = only ask) -> 0, -1 = the display can't
+    SYS_WM_POINTER = 23, // (shape WP_..., speed 1..10)            -1 = as it is
+    SYS_WM_LOGIN = 24,   // (name, password) -> 0, -1 = wrong. until somebody is logged in, files, programs and the network are refused
+    SYS_WM_INFO = 25,    // (struct wm_info*)
+    SYS_WM_SHELL = 26,   // (command line, out, max)               runs it in the kernel's shell; its text goes to out, 0-terminated
+    SYS_WM_JOB = 27,     // (int* downloaded) -> 1 = that command is still running, 0 = done
+    SYS_WM_FILES = 28,   // (struct wm_file*, max, version) -> how many (every file, depth first), -1 = no change since version
+    SYS_WM_FILEOP = 29,  // (WF_..., path, name)
+    SYS_WM_FETCH = 30,   // (struct wm_fetch*, or 0 = stop)        a web page or file, in the background
+    SYS_WM_FETCHED = 31, // (struct wm_fetched*) -> 1 = still loading
+    SYS_WM_PICS = 32,    // (struct Pic*, max) -> how many         pictures on fat partitions
+    SYS_WM_PIC = 33,     // (struct Pic*, buffer, max) -> its size, -1 = can't
+    SYS_WM_PKGS = 34,    // (struct pkg_row*, max) -> how many
+    SYS_WM_LAST = 34
 };
+#define WM_MEM_AT 0x10000000
+enum { net_url_max = 1024 };            // every url buffer: a redirect writes the new address into it
+enum { WP_ARROW, WP_EW, WP_NS, WP_NWSE, WP_NESW, WP_HAND };
+enum { WF_FILE, WF_DIR, WF_DELETE, WF_RENAME,   // make name in folder path; delete path; path gets a new name
+       WF_CAN_WRITE, WF_CAN_DELETE };           // 0 = yes
+struct wm_info {
+    int logged, user, superuser;        // logged: 0 = nobody yet
+    char name[32], home[64], cwd[256], prompt[32];   // prompt: "~", "/" or the folder's name
+    int hour, min, day, month, year;
+    unsigned ms_lo, ms_hi;              // milliseconds since 1970
+    unsigned heap_used, heap_size, free_mem;         // bytes
+    int programs, programs_max;
+    int mouse, phone;                   // phone: how often one connected to `remote`
+    int ndisks; struct { char name[16], model[41]; unsigned mb; } disk[4];
+    char cpu[64], version[16], newest[16], warning[128];   // newest: a newer kittix
+    int newer;                          // 0 none known, 1 out, 2 installed and waiting for a restart
+};
+struct wm_file { unsigned id, gen, len; unsigned char depth, is_dir, sys, binary; char name[32]; };   // gen: changes when id is deleted
+struct wm_fetch { char url[net_url_max]; char* buf; int max, page; const char* body; };   // page: one the user opened (cookies). body: a form to post, or 0
+struct wm_fetched { char url[net_url_max]; int len; unsigned got; char err[128]; };       // url: after redirects. len: -1 = failed
+struct Pic { char name[64]; int part; unsigned clus, size; };
+struct pkg_row { char name[32], inst[32], avail[32], desc[96]; int newer; };   // inst / avail: "" = not installed / not in the repository
+
 enum { WM_KEY = 1,       // a = key
        WM_MOUSE,         // a, b = x, y on the screen; c = buttons (1 left, 2 right, 4 middle); d = wheel, + = down
        WM_OPEN,          // win opened its window: a, b = width, height of its picture; text = title

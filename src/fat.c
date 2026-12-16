@@ -1,7 +1,7 @@
 // fat.c - reads pictures off fat16 / fat32 partitions (the efi system partition, or any other):
 // .jpg / .jpeg / .png files in the top folder, in /pictures, and in /efi/limine/pictures (where
 // build.bat puts the project's pictures folder). read-only,
-// long file names understood. the photos app in wm.c lists and loads them through this.
+// long file names understood. the desktop's photos app lists and loads them through this.
 // fat_replace (the system update) is the one writer: it swaps one file's contents for new ones.
 #include "kernel.h"
 

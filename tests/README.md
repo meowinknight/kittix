@@ -18,7 +18,7 @@ by a tool, not assumed.
 - `tests/web/js.html`: the browser's javascript test page; serve it with
   `python -m http.server 8000 --bind 127.0.0.1 --directory tests/web` and open `http://10.0.2.2:8000/js.html`
   in kittix. it prints "N passed, M failed". `css.html` and `linked.html` (with `linked.css`) test styles: each line says how it should look.
-- `tests/js/`: the javascript engine on the host: `clang -m32 -Isrc tests/js/host.c src/js.c src/js_lib.c -o js_host.exe`,
+- `tests/js/`: the javascript engine on the host: `clang -m32 -Isrc -Idesktop tests/js/host.c desktop/js.c desktop/js_lib.c -o js_host.exe`,
   then `js_host.exe tests/js/engine.js` (136 checks).
 
 typical qemu lines (add `-display none` for a headless run):
@@ -66,8 +66,11 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | endless loop plus two busy programs | all run; task manager "end" stopped the loop |
 | gui program: closing its window ends it | pass |
 | window manager calls (`kxtest wm`) from a normal program, in the desktop and in the text shell | all refused |
-| the same calls from a real window manager (`wm kxtest wm`) with bad pointers, sizes, places and program numbers | all refused, a good one draws the right pixels |
-| a window manager that crashes (`wm crash`), ends at once (`wm paint`) or hangs (`wm kxtest loop`, then f10) | back at the text shell with the reason, the built-in desktop starts afterwards |
+| the same calls from a real window manager (`wm kxtest wm`) with bad pointers, sizes, places, program numbers, file names and photos | all refused, a good one draws the right pixels |
+| the same before login (`sudo cp /usr/bin/kxtest /usr/bin/desktop`, restart): files, programs, commands, network, wrong passwords | all refused, then the text login |
+| the kernel without the desktop: no module at all, after `pkg remove desktop` and a restart, 128 mb of ram | text login and shell, `wm` says how to get one |
+| the desktop as a package (1.1.0): terminal, programs, files, notepad, ide, hex, photos, packages, browser with scripts and https, remote, 192 mb to 2 gb, bios and uefi | pass |
+| a window manager that crashes (`wm crash`), ends at once (`wm paint`) or hangs (`wm kxtest loop`, then f10) | back at the text shell with the reason, the desktop starts afterwards |
 | `wm tile`: text, picture, crashing, endless and 3000-line programs side by side, keys, clicks, drawing in paint, 1024x768 and 1920x1080 | pass, no text lost |
 
 ### storage

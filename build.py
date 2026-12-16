@@ -159,6 +159,35 @@ blob += ["struct prog_blob { const char* name; const unsigned char* data; unsign
 Path("src/programs_blob.c").write_text("\n".join(blob) + "\n", newline="\n")
 print(f"programs: {len(table)} built")
 
+# a .kpkg: what `pkg install` takes (docs/kpkg.md). info: the PKGINFO, files: (path, bytes)
+import hashlib
+def pkginfo(d): return dict(l.split("=", 1) for l in d.joinpath("PKGINFO").read_text().splitlines() if "=" in l)
+def make_kpkg(name, info, files):                # -> the package, its entry for repo.db
+    arch = "i686" if any(p.startswith("/usr/bin/") for p, _ in files) else "any"
+    head = (f"KPKG 1\nname={name}\nversion={info['version']}\ndesc={info.get('desc', '')}\narch={arch}\n"
+            f"maintainer={info.get('maintainer', 'kittix')}\ndepends={info.get('depends', '')}\noptdepends={info.get('optdepends', '')}\n")
+    head += "".join(f"file={p} {len(b)} {hashlib.sha256(b).hexdigest()}\n" for p, b in files) + "\n"
+    kpkg = head.encode() + b"".join(b for _, b in files)
+    return kpkg, (f"name={name}\nversion={info['version']}\ndesc={info.get('desc', '')}\narch={arch}\n"
+                  f"depends={info.get('depends', '')}\nfile=packages/{name}-{info['version']}.kpkg\nsize={len(kpkg)}\nsha256={hashlib.sha256(kpkg).hexdigest()}\n")
+
+cflags = ["-target", "i686-elf", "-m32", "-ffreestanding", "-fno-stack-protector",
+          "-fno-pic", "-O2", "-Wall", "-Wextra", "-mno-sse", "-mno-sse2", "-mno-mmx",
+          "-mno-3dnow", "-mno-avx", "-msoft-float", "-fno-exceptions", "-fno-rtti",
+          "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections"]
+# the desktop: not part of the kernel but a program of its own, the package `desktop`. it goes next to the
+# kernel on the iso (a multiboot module the kernel installs) and into the repository
+Path("build/desktop").mkdir(parents=True, exist_ok=True)
+desk_objs = []
+for c in sorted(Path("desktop").glob("*.c")) + [Path("src/mem.c"), Path("src/font8x16.c")]:
+    desk_objs.append(Path("build/desktop") / (c.stem + ".o"))
+    run([need("clang"), *cflags, "-Isrc", "-c", c, "-o", desk_objs[-1]])
+run([need("ld.lld", "ld"), "-m", "elf_i386", "-N", "--strip-all", "--gc-sections", "-T", "desktop/desktop.ld", "-o", "build/desktop/desktop", *desk_objs])
+desktop_info = pkginfo(Path("desktop"))
+desktop_kpkg = make_kpkg("desktop", desktop_info, [("/usr/bin/desktop", Path("build/desktop/desktop").read_bytes())])
+Path("desktop.kpkg").write_bytes(desktop_kpkg[0])
+print(f"desktop {desktop_info['version']}: {len(desktop_kpkg[0]) // 1024} kb")
+
 # the online package repository (--repo): every repository/src/<name>/ becomes a package. its PKGINFO
 # holds version=, desc=, depends=, optdepends=; a <name>.c is built into /usr/bin/<name>, files under
 # share/ go to /usr/share/<name>/. writes repository/packages/*.kpkg and repository/repo.db, which ends
@@ -166,7 +195,7 @@ print(f"programs: {len(table)} built")
 # ~/.kittix/repo-signing-key.txt (never in git; one file, so a cdn can't pair an old signature with a new list),
 # whose public half is built into kittix (src/pkg.c, repo_key). commit and push repository/ to publish.
 if "--repo" in args:
-    import hashlib, time
+    import time
     sys.path.insert(0, str(Path("tools").resolve()))
     import ecdsa_p256
     keyfile = Path.home() / ".kittix" / "repo-signing-key.txt"
@@ -180,8 +209,7 @@ if "--repo" in args:
         out = root / "packages"; out.mkdir(parents=True, exist_ok=True)
         index = [f"KREPO 1\ngenerated={int(time.time())}\n"]
         for d in sorted(p for p in (root / "src").iterdir() if p.is_dir()):
-            info = dict(l.split("=", 1) for l in d.joinpath("PKGINFO").read_text().splitlines() if "=" in l)
-            name, files = d.name, []
+            info, name, files = pkginfo(d), d.name, []
             for c in d.glob("*.c"):
                 o, elf = Path("build/prog") / ("repo_" + c.stem + ".o"), Path("build/prog") / ("repo_" + c.stem)
                 run([need("clang"), *prog_cflags, "-c", c, "-o", o])
@@ -191,15 +219,13 @@ if "--repo" in args:
                 if f.is_file(): files.append((f"/usr/share/{name}/" + f.relative_to(d / "share").as_posix(), f.read_bytes().replace(b"\r\n", b"\n")))
             for f in d.glob("*.desktop"):
                 files.append((f"/usr/share/applications/{f.name}", f.read_bytes().replace(b"\r\n", b"\n")))
-            arch = "i686" if any(p.startswith("/usr/bin/") for p, _ in files) else "any"
-            head = (f"KPKG 1\nname={name}\nversion={info['version']}\ndesc={info.get('desc', '')}\narch={arch}\n"
-                    f"maintainer={info.get('maintainer', 'kittix')}\ndepends={info.get('depends', '')}\noptdepends={info.get('optdepends', '')}\n")
-            head += "".join(f"file={p} {len(b)} {hashlib.sha256(b).hexdigest()}\n" for p, b in files) + "\n"
-            kpkg = head.encode() + b"".join(b for _, b in files)
-            fn = f"{name}-{info['version']}.kpkg"
-            out.joinpath(fn).write_bytes(kpkg)
-            index.append(f"name={name}\nversion={info['version']}\ndesc={info.get('desc', '')}\narch={arch}\n"
-                         f"depends={info.get('depends', '')}\nfile=packages/{fn}\nsize={len(kpkg)}\nsha256={hashlib.sha256(kpkg).hexdigest()}\n")
+            kpkg, entry = make_kpkg(name, info, files)
+            out.joinpath(f"{name}-{info['version']}.kpkg").write_bytes(kpkg)
+            index.append(entry)
+        if root == Path("repository"):           # shortcut: committed to git like the kernel below, old ones deleted
+            for old in out.glob("desktop-*.kpkg"): old.unlink()
+            out.joinpath(f"desktop-{desktop_info['version']}.kpkg").write_bytes(desktop_kpkg[0])
+            index.append(desktop_kpkg[1])
         db = "\n".join(index).encode()
         sig = ecdsa_p256.sign(key, db)
         assert ecdsa_p256.verify(bytes.fromhex(pub), db, sig)
@@ -208,16 +234,12 @@ if "--repo" in args:
         if root != Path("repository"): run([sys.executable, "tools/make_test_cases.py"])   # its broken packages
 
 # 1-2. Compile + link. SSE/MMX/FPU disabled: the CPU boots with them off.
-#      every src/*.c file is compiled (kernel, gfx, input, wm, mem, font) and linked with boot.s.
+#      every src/*.c file is compiled (kernel, gfx, input, prog, mem, ...) and linked with boot.s.
 c_files = sorted(Path("src").glob("*.c"))
 objs = [Path("src/boot.o")] + [f.with_suffix(".o") for f in c_files]
 for f in objs + [Path("kittix.bin")]:
     f.unlink(missing_ok=True)
 clang = need("clang")
-cflags = ["-target", "i686-elf", "-m32", "-ffreestanding", "-fno-stack-protector",
-          "-fno-pic", "-O2", "-Wall", "-Wextra", "-mno-sse", "-mno-sse2", "-mno-mmx",
-          "-mno-3dnow", "-mno-avx", "-msoft-float", "-fno-exceptions", "-fno-rtti",
-          "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections"]
 run([clang, "-target", "i686-elf", "-x", "assembler", "-c", "src/boot.s", "-o", "src/boot.o"])
 for c in c_files:
     run([clang, *cflags, "-Ithird_party/shim", "-Ithird_party/bearssl/inc", "-c", c, "-o", c.with_suffix(".o")])
@@ -271,6 +293,7 @@ if "--iso" in args:
     Path("iso_root/boot").mkdir(parents=True)
     Path("iso_root/EFI/BOOT").mkdir(parents=True)
     shutil.copy("kittix.bin", "iso_root/boot/")
+    shutil.copy("desktop.kpkg", "iso_root/boot/")
     shutil.copy("limine.conf", "iso_root/boot/")
     for f in ("limine-bios-cd.bin", "limine-bios.sys", "limine-uefi-cd.bin"):
         shutil.copy(lim / f, "iso_root/")
@@ -297,7 +320,7 @@ if "--no-run" not in args:
     qemu = need("qemu-system-x86_64" if "--uefi" in args else "qemu-system-i386")
     cmd = [qemu, "-m", "768M", "-vga", "std", "-no-reboot", "-no-shutdown", "-d", "int,cpu_reset",
            "-D", "qemu.log", "-drive", "file=test_target.img,format=raw,if=ide"]
-    cmd += ["-cdrom", "kittix.iso", "-boot", "d"] if "--iso" in args else ["-kernel", "kittix-qemu.bin"]
+    cmd += ["-cdrom", "kittix.iso", "-boot", "d"] if "--iso" in args else ["-kernel", "kittix-qemu.bin", "-initrd", "desktop.kpkg"]
     if "--uefi" in args:
         fw = Path(qemu).parent / "share" / "edk2-x86_64-code.fd"
         if not fw.exists():

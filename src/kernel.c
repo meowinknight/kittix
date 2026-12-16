@@ -26,7 +26,7 @@ void panic(const char* msg); // defined further down, once the screen driver exi
 
 static uint8_t heap_boot[4u << 20] __attribute__((aligned(16)));   // until heap_init (and if ram is tiny)
 static uint8_t* heap;
-uint32_t heap_size, heap_offset;
+uint32_t heap_size, heap_offset, vfs_version = 1;
 struct hfree { uint32_t size; struct hfree* next; };
 static struct hfree* hfree_list;
 
@@ -495,6 +495,7 @@ static char vfs_empty[1];                             // what every empty file's
 
 // makes room for len bytes (and the 0 after them), keeping what is there. 0 = out of memory
 int vfs_reserve(struct FSNode* n, uint32_t len) {
+    vfs_version++;
     if (len < n->cap) return 1;
     if (len > 0x3FFFFFFFu) return 0;
     uint32_t cap = n->cap * 2 > len + 1 ? n->cap * 2 : len + 1;
@@ -516,6 +517,7 @@ int vfs_write(struct FSNode* n, const void* src, uint32_t len) {
     return 1;
 }
 static void vfs_drop_data(struct FSNode* n) {
+    vfs_version++;
     if (n->cap) kfree(n->data);
     n->data = vfs_empty; n->cap = 0; n->size = 0;
 }
@@ -564,6 +566,7 @@ static void node_free_tree(struct FSNode* n) {
 }
 
 static void node_link(struct FSNode* parent, struct FSNode* n) {
+    vfs_version++;
     n->parent = parent;
     n->next_sibling = (void*)0;
     if (parent->first_child == (void*)0) {
@@ -576,6 +579,7 @@ static void node_link(struct FSNode* parent, struct FSNode* n) {
 }
 
 static void node_unlink(struct FSNode* n) {
+    vfs_version++;
     struct FSNode* p = n->parent;
     if (p->first_child == n) {
         p->first_child = n->next_sibling;
@@ -2140,19 +2144,12 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                                             "catfetch - prints Kittix's ascii art alongside uptime, CPU, memory,\n"
                                                                                             "and kernel info. Uptime comes from a real PIT-driven timer.",
                                                                                             0, cmd_catfetch },
-                                                                                            { "wm", "start the graphical window manager (mouse, up to 1920x1080)",
-                                                                                                "wm [WIDTHxHEIGHT] - starts the Kittix desktop, styled after Xfce: a 32-bit\n"
-                                                                                                "framebuffer (default 1024x768, e.g. `wm 1920x1080`; the resolution can also be\n"
-                                                                                                "changed live in the control center), ps/2 mouse, movable / resizable /\n"
-                                                                                                "minimizable windows (terminal, file manager, control center, notepad) on four desktops.\n"
-                                                                                                "mouse: drag title bars to move, edges and corners to resize, double-click\n"
-                                                                                                "a title bar to maximize, click the K button for the menu, double-click\n"
-                                                                                                "desktop icons to launch.\n"
-                                                                                                "keys: F1 next window, F2 terminal, F3 control center, F9 notepad, F12 file manager,\n"
-                                                                                                "F4 close, F5 move, F6 resize, F7 maximize, F8 tile, F11 applications menu,\n"
-                                                                                                "Ctrl+F1-F4 switch desktop, Shift+F1-F4 send window to desktop, F10 quit.\n"
-                                                                                                "wm <program>: use that program as the window manager instead, e.g. wm tile.\n"
-                                                                                                "needs a bochs-vbe display (qemu -vga std, the default).",
+                                                                                            { "wm", "start the desktop, or another window manager",
+                                                                                                "wm [WIDTHxHEIGHT] - starts the desktop (the package desktop), e.g. wm 1920x1080.\n"
+                                                                                                "the default is the last size used. inside it, F11 opens the applications menu.\n"
+                                                                                                "wm <program> - starts another window manager, e.g. wm tile. F10 always leaves.\n"
+                                                                                                "the kernel has no desktop itself: sudo pkg install desktop (or tile).\n"
+                                                                                                "needs a bochs-vbe display (qemu -vga std) or a pc with a linear framebuffer.",
                                                                                                 0, cmd_wm },
 };
 
@@ -2310,10 +2307,16 @@ void login_prompt() {
 // --- Main Kernel Execution ---
 // the biggest stretch of free ram (below 4 gb, past the kernel) from the bootloader's memory map.
 // big, short-lived buffers (web pages) live there instead of in the kernel image.
-uint32_t ram_free_base = 0, ram_free_size = 0, fx_mem = 0, big_mem = 0;
+uint32_t ram_free_base = 0, ram_free_size = 0, rm_mem = 0;
+static uint32_t boot_mod, boot_mod_len;               // a file the bootloader loaded next to us: the desktop's package
 extern char _kernel_bss_end[];
 static void ram_init(uint32_t magic, uint32_t info) {
     uint32_t lo = ((uint32_t)_kernel_bss_end + 0xFFFFF) & ~0xFFFFFu;   // first whole megabyte after us
+    volatile uint32_t* mbi = (volatile uint32_t*)info;
+    if (magic == 0x2BADB002u && (mbi[0] & (1u << 3)) && mbi[5]) {   // modules: the first one
+        volatile uint32_t* mod = (volatile uint32_t*)mbi[6];
+        boot_mod = mod[0]; boot_mod_len = mod[1] - mod[0];
+    }
     if (magic == 0x2BADB002u && (*(volatile uint32_t*)info & (1u << 6))) {   // multiboot flags: memory map present
         uint32_t len = *(volatile uint32_t*)(info + 44), at = *(volatile uint32_t*)(info + 48), end = at + len;
         while (at < end) {
@@ -2337,10 +2340,13 @@ static void ram_init(uint32_t magic, uint32_t info) {
         ram_free_size = ram_free_size > cut ? ram_free_size - cut : 0;
         ram_free_base = prog_end;
     }
-    // the desktop needs three screens of room (24 mb: the 3d effects and the wallpaper): take it off the free block
-    if (ram_free_size >= (64u << 20) + FX_BYTES) { fx_mem = ram_free_base; ram_free_base += FX_BYTES; ram_free_size -= FX_BYTES; }
-    if (ram_free_size >= (128u << 20) + BIG_BYTES) { big_mem = ram_free_base; ram_free_base += BIG_BYTES; ram_free_size -= BIG_BYTES; }
-    // files: a quarter of what is left (at least 16 mb, at most 1 gb); programs and the browser share the rest
+    if (boot_mod_len) {                               // out of the way of everything that follows
+        uint32_t keep = (boot_mod_len + 0xFFFFFu) & ~0xFFFFFu;
+        if (ram_free_size >= keep + (64u << 20)) { memmove((void*)ram_free_base, (void*)boot_mod, boot_mod_len); boot_mod = ram_free_base; ram_free_base += keep; ram_free_size -= keep; }
+        else boot_mod_len = 0;
+    }
+    if (ram_free_size >= (64u << 20) + RM_BYTES) { rm_mem = ram_free_base; ram_free_base += RM_BYTES; ram_free_size -= RM_BYTES; }
+    // files: a quarter of what is left (at least 16 mb, at most 1 gb); programs and the desktop share the rest
     uint32_t hs = (ram_free_size / 4) & ~0xFFFFFu;
     if (hs > (1u << 30)) hs = 1u << 30;
     if (hs < (16u << 20) && ram_free_size >= (64u << 20)) hs = 16u << 20;
@@ -2350,11 +2356,9 @@ static void ram_init(uint32_t magic, uint32_t info) {
 }
 
 void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
-    ram_init(mb_magic, mb_info);                    // before anything can overwrite the bootloader's info
-    if (gfx_use_boot_fb(mb_magic, mb_info)) {
-        fb_console = 1;
-        vga_buffer = con_cells;
-    }
+    fb_console = gfx_use_boot_fb(mb_magic, mb_info);   // first these two, before anything can overwrite the bootloader's info
+    ram_init(mb_magic, mb_info);
+    if (fb_console) vga_buffer = con_cells;
     clear_screen();                 // wipe whatever the bios / bootloader left on screen
     vfs_init();
     users_init();
@@ -2368,15 +2372,18 @@ void kernel_main(uint32_t mb_magic, uint32_t mb_info) {
     install_programs();
 
     print("Kittix booting...\n\n");
-    int gui = wm_login();                // the graphical login, then straight onto the desktop
-    if (!gui) login_prompt();
-    current_dir = user_home(current_user);
-    if (gui) cmd_wm("");
+    if (boot_mod_len) pkg_boot((const char*)boot_mod, boot_mod_len);
+    if (!wm_boot()) {                    // the desktop, if one is installed: it has its own login screen
+        login_prompt();
+        current_dir = user_home(current_user);
+    }
     {
         struct FSNode* motd = vfs_lookup("/etc/motd");
         if (motd && !motd->is_dir && motd->data[0]) { print("\n"); print(motd->data); }
     }
-    print("\nWelcome to Kittix. Type 'help' to get started.\n\n");
+    print("\nWelcome to Kittix. Type 'help' to get started.\n");
+    if (!prog_find("desktop")) print("No desktop is installed: sudo pkg refresh, sudo pkg install desktop, wm\n");
+    print("\n");
     char buffer[256];
 
     while (1) {

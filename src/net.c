@@ -1,6 +1,6 @@
 // net.c - just enough networking to ping: drivers for intel e1000-family and realtek
 // rtl8125 ethernet, arp, ipv4, icmp echo, a dhcp client, dns lookups, and one tcp
-// connection at a time for http_get() (the web browser in wm.c).
+// connection at a time for http_get() (pkg, and the desktop's browser).
 //
 // nothing runs in the background: the card is brought up (and dhcp asked for an address)
 // the first time `ping` runs, and packets are only looked at while a network command is

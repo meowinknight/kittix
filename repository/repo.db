@@ -1,5 +1,5 @@
 KREPO 1
-generated=1797173551
+generated=1797454027
 
 name=catfact
 version=1.1
@@ -28,4 +28,22 @@ file=packages/hello-1.1.kpkg
 size=787
 sha256=5a03f265496568378a4b0016082c29f611293b99e7fab364c20a80ad89a53c61
 
-sig=4dccf479c664ebd9b945797e6797b6248d6e9c4d5b5d0b41d912f4110eb4cc761085b2f28cd7f88826db943423e7d5447b1fa931b1188d5d13b1aa788d83ac42
+name=tile
+version=1.0
+desc=a small tiling window manager: start it from the text shell with wm tile
+arch=i686
+depends=
+file=packages/tile-1.0.kpkg
+size=6098
+sha256=d82ff8a6846b21a44974de59b3ad6e831c32997e44053118be8fcecb82b0c849
+
+name=desktop
+version=1.1.0
+desc=the desktop: windows, files, web browser, editors, photos, games
+arch=i686
+depends=
+file=packages/desktop-1.1.0.kpkg
+size=1121189
+sha256=ea363b7ea34c653f6d89930d2d74645d8e9adfd02b382c5e743e7be2da8bb9cf
+
+sig=262335b31e6501ac5e923ebc9d32b508ccaaeebdde97107a24abe5cec57cfe82ef6c9e775bfdf3cc721bf88931ccaa8eb784b2ee8567b0b6ec4ab0e309163a9b

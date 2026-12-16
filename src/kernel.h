@@ -1,8 +1,7 @@
-// kernel.h - what the window manager (wm.c) needs from the shell (kernel.c).
-// kernel.c owns the filesystem, users, disks, timer and command interpreter;
-// this header just exposes the pieces wm.c reaches into.
+// kernel.h - what kernel.c (files, users, disks, timer, command interpreter) and the drivers share.
 #pragma once
 #include "io.h"
+#include "syscalls.h"
 
 // --- virtual filesystem ---
 
@@ -91,7 +90,6 @@ int  vol_find(const char* name, int* disk, uint32_t* start, uint32_t* blocks, in
 void cmd_lsblk(const char* args);
 
 // --- pictures on fat partitions (fat.c) ---
-struct Pic { char name[64]; int part; uint32_t clus, size; };
 int  pics_find(struct Pic* out, int max);    // .jpg/.jpeg/.png in the top folder and /pictures of every fat partition
 int  pic_read(const struct Pic* p, uint8_t* buf, uint32_t max);   // the whole file: its size, or -1
 int  fat_find(int part, const char* path, struct Pic* f);   // "efi/limine/kittix.bin" on a fat partition
@@ -103,40 +101,39 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.0.9"
+#define KITTIX_VERSION "1.1.0"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command
 void cmd_pkg(const char* args);                 // pkg.c: the package manager
 void cmd_update(const char* args);              // pkg.c: refresh, upgrade packages and kittix
-struct pkg_row { char name[32], inst[32], avail[32], desc[96]; };   // inst / avail: "" = not installed / not in the repository
 int  pkg_rows(struct pkg_row* r, int max);      // installed and available packages, by name
-int  pkg_newer(const char* avail, const char* inst);   // avail is a newer version than inst
 int  sys_newer(const char** version);           // a newer kittix: 0 none known, 1 out, 2 installed and waiting for a restart
-void pkg_run(const char* args, char* out, int max);    // a pkg command, its output into out
+void pkg_boot(const char* t, uint32_t len);     // the package the bootloader brought along
 struct FSNode* ensure_path(const char* path, int check);   // makes missing folders (check: permissions)
 
 // --- networking (net.c) ---
 void cmd_ping(const char* args);
 void cmd_remote(const char* args);
-int  net_serve(void);                // the remote control server's turn (wm's loop): 1 = busy
+int  net_serve(void);                // the remote control server's turn (wmhost.c's loop): 1 = busy
 int  remote_event(int* x, int* y, int* b, int* key);   // next tap (key 0) or key from the phone
-extern int (*remote_frame)(const uint8_t** out, int full);   // wm: the changed parts of the screen
+extern int (*remote_frame)(const uint8_t** out, int full);   // wmhost.c: the changed parts of the screen
 
 // --- memory / time / cpu ---
 extern uint32_t heap_size, heap_offset;     // file memory: sized to the pc's ram at boot (heap_offset = bytes in use)
 void* kmalloc(size_t size);                 // zeroed; 0 = out of memory
 void  kfree(void* p);
 void* memmove(void* dst, const void* src, size_t n);
+extern uint32_t vfs_version;                // goes up with every change to the files
+long long now_ms(void);                     // milliseconds since 1970 (cmos clock once, then the timer)
+void clock_read(int* hour, int* min, int* day, int* month, int* year);
+unsigned long long udiv64(unsigned long long n, unsigned long long d, unsigned long long* r);
 int   vfs_reserve(struct FSNode* n, uint32_t len);   // room for len bytes (+ the 0). 0 = out of memory
 int   vfs_write(struct FSNode* n, const void* d, uint32_t len);   // replaces the contents. 0 = out of memory
 extern volatile uint32_t pit_ticks;
 #define PIT_HZ 100
-extern uint32_t big_mem;                    // 0, or BIG_BYTES of ram: the phone remote's screen copy, then photos
-#define BIG_RM_BYTES (6u << 20)             // remote: last screen sent (rgb565) + one reply
-#define BIG_BYTES (BIG_RM_BYTES + (160u << 20))   // + photos: the file, the decoded picture, thumbnails
-extern uint32_t fx_mem;                     // 0, or room for two full-screen snapshots (wm.c's 3d effects)
-#define FX_BYTES (3u * 1920 * 1080 * 4)  // two snapshots and the wallpaper
+extern uint32_t rm_mem;                     // 0, or RM_BYTES of ram for the phone remote: the last screen sent (rgb565) + one reply
+#define RM_BYTES (6u << 20)
 void get_uptime_hms(uint32_t* h, uint32_t* m, uint32_t* s);
 void cpu_get_brand(char* out);
 
@@ -159,7 +156,6 @@ void usb_init(void);                // xhci: usb keyboards + mice, needs the tim
 void usb_poll(void);
 int  usb_has_mouse(void);
 extern uint32_t ram_free_base, ram_free_size;   // biggest free ram block (kernel.c, from the boot memory map)
-enum { net_url_max = 1024 };                             // every url buffer here: a redirect writes the new address into it
 int  http_get(char* url, char* buf, int max, const char** err);
 extern void (*http_progress)(uint32_t got);   // net.c: called with the bytes so far while http_get downloads
 int  net_fetch_post(char* url, const char* body, char* buf, int max);   // a form post, else like net_fetch_start
@@ -188,9 +184,9 @@ void* memset(void* dst, int c, size_t n);
 int memcmp(const void* a, const void* b, size_t n);
 void sha256(const void* data, uint32_t len, uint8_t out[32]);
 
-// --- window manager entry point (wm.c) + graphics (gfx.c) ---
+// --- the display (gfx.c) and what runs on it (wmhost.c) ---
 void cmd_wm(const char* args);
-int  wm_login(void);                 // the graphical login screen: 1 logged in, 0 no graphics (use login_prompt)
+int  wm_boot(void);                  // the installed desktop, with its login screen. 1 = somebody logged in
 int  user_find(const char* name);
 int  pw_check(int idx, const char* pw);
 void gfx_close(void);              // panic() calls this to get back to the text screen

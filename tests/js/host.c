@@ -1,4 +1,4 @@
-// host test harness for kittix's js engine (tests/README.md): clang -m32 -Isrc tests/js/host.c src/js.c src/js_lib.c -o js_host.exe, then js_host.exe tests/js/engine.js
+// host test harness for kittix's js engine (tests/README.md): clang -m32 -Isrc -Idesktop tests/js/host.c desktop/js.c desktop/js_lib.c -o js_host.exe, then js_host.exe tests/js/engine.js
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

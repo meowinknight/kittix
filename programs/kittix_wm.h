@@ -1,5 +1,5 @@
 // everything a window manager needs, on top of kittix.h. a window manager is a program like any other, started
-// from the text shell with `wm <name>`; started any other way wm_screen() returns -1. programs/tile.c is a small
+// from the text shell with `wm <name>`; started any other way wm_screen() returns -1. repository/src/tile/tile.c is a small
 // complete one.
 //
 // it keeps a picture of the whole screen in its own memory, draws in that, and shows the parts that changed

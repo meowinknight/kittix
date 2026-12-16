@@ -43,7 +43,8 @@ try {
     New-Item -ItemType Directory -Force $dir | Out-Null
     Copy-Item $efi "$dir\BOOTX64.EFI" -Force
     Copy-Item $kernel "$dir\kittix.bin" -Force
-    "timeout: 3`n`n/Kittix`n    protocol: multiboot`n    path: boot():/EFI/limine/kittix.bin`n" |
+    Copy-Item (Join-Path $repo 'desktop.kpkg') "$dir\desktop.kpkg" -Force
+    "timeout: 3`n`n/Kittix`n    protocol: multiboot`n    path: boot():/EFI/limine/kittix.bin`n    module_path: boot():/EFI/limine/desktop.kpkg`n" |
         Set-Content -Encoding ascii "$dir\limine.conf"
 
     # the project's pictures folder, for kittix's photos app. the efi partition is small (often 100 mb):

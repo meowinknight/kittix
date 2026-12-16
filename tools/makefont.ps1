@@ -1,4 +1,4 @@
-# makefont.ps1 - turns the fonts in assets/fonts into src/font_data.h: anti-aliased glyphs
+# makefont.ps1 - turns the fonts in assets/fonts into desktop/font_data.h: anti-aliased glyphs
 # (coverage 0..255) at the sizes kittix uses. run it again only when a font or size changes:
 #   powershell -ExecutionPolicy Bypass -File tools\makefont.ps1
 # uses windows' own System.Drawing, so nothing needs installing.
@@ -68,5 +68,5 @@ Make "w19b" "Lato-Bold.ttf"     19 24 18 $west $true
 Make "w24b" "Lato-Bold.ttf"     24 30 23 $west $true
 Make "w30b" "Lato-Bold.ttf"     30 37 29 $west $true
 Make "wmono" "CascadiaMono.ttf" 14 18 14 $west
-[System.IO.File]::WriteAllText((Join-Path $root "src\font_data.h"), $sb.ToString())
-"wrote src\font_data.h"
+[System.IO.File]::WriteAllText((Join-Path $root "desktop\font_data.h"), $sb.ToString())
+"wrote desktop\font_data.h"

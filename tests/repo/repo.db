@@ -1,5 +1,5 @@
 KREPO 1
-generated=1797439732
+generated=1797454027
 
 name=bigdata
 version=1.0
@@ -34,8 +34,8 @@ desc=kittix test program (crash, isolation and system call checks)
 arch=i686
 depends=
 file=packages/kxtest-1.0.kpkg
-size=5295
-sha256=e0dc19a235e53dc3fe8e933494cf3a2bed73d012bfb5fb2f9521b83059bc295a
+size=10428
+sha256=5c6306e66ac506e9a8e60a8b5f9815584cbb3ef6485b94cf1c94b38994cbce63
 
 name=lsclone
 version=1.0
@@ -127,4 +127,4 @@ file=packages/cut-1.0.kpkg
 size=1500
 sha256=25fada8b109571f358a3fd393f95c0e17fffcf527c9046a1fa350908eb324a6b
 
-sig=a321a6719a81aa89597d8186c567ec5ef17f478f6c9836515184f5aa941ed424f2bdf2b8f36cd359f3bd542e2390469aa6cbada37902a7e5258a8f59e5a93179
+sig=869c1978a5dc9342aa20677b8e1f7fdbf10fc798f0cb61b3fd95b8c075563ba29b03b2c0d9321ae8bffc2480b1c82a54eba9f1f5a1c4b45120ac7cc704205d07

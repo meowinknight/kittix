@@ -57,8 +57,35 @@ int main(int argc, char** argv) {
         NO(SYS_WM_SENDKEY, -1, 'a', 0)
         NO(SYS_WM_POINT, 15, 0, 1)
         NO(SYS_WM_KILL, 0, 0, 0)                      // itself, when it's the window manager
-        NO(21, 0, 0, 0)
+        NO(SYS_WM_LAST + 1, 0, 0, 0)
+        if (!real) for (int n = SYS_WM_MEM; n <= SYS_WM_LAST; n++) NO(n, 0, 0, 0)
         if (real) {                                   // a real window, drawn into the wrong places
+            static char buf[4096]; static struct wm_fetch f = { "http://10.0.2.2/", (char*)0x00100000, 4096, 0, 0 }; static struct Pic pic = { "x.jpg", 0, 2, 4096 };
+            unsigned top = WM_MEM_AT + (unsigned)sys3(SYS_WM_MEM, 0, 0, 0);
+            *(volatile char*)(top - 1) = 1;           // all of it is mine
+            NO(SYS_WM_SHOW, top - 16, 0, 10 | 10 << 16)
+            NO(SYS_WM_MODE, 0, 0, 0)
+            NO(SYS_WM_MODE, 100000, 100000, 1)
+            NO(SYS_WM_LOGIN, 0x00100000, 0x00100000, 0)
+            NO(SYS_WM_INFO, 0x00100000, 0, 0)
+            NO(SYS_WM_INFO, top - 16, 0, 0)
+            NO(SYS_WM_SHELL, "ls", 0x00100000, 100)
+            NO(SYS_WM_SHELL, "ls", buf, 0x7FFFFFFF)
+            NO(SYS_WM_JOB, 0x00100000, 0, 0)
+            NO(SYS_WM_FILES, 0x00100000, 100, 0)
+            NO(SYS_WM_FILES, buf, 0x10000000, 0)
+            NO(SYS_WM_FILEOP, WF_DELETE, "/", 0)
+            NO(SYS_WM_FILEOP, WF_RENAME, "/", "x")
+            NO(SYS_WM_FILEOP, WF_FILE, "/tmp", "a/b")
+            NO(SYS_WM_FILEOP, WF_FILE, "/tmp", "..")
+            NO(SYS_WM_FILEOP, WF_FILE, "/tmp", "a name that is far longer than the 31 letters allowed")
+            NO(SYS_WM_FILEOP, 99, "/tmp", "x")
+            NO(SYS_WM_FETCH, &f, 0, 0)
+            f.buf = buf; f.body = (char*)0x00100000; NO(SYS_WM_FETCH, &f, 0, 0)
+            NO(SYS_WM_FETCHED, buf, 0, 0)             // nothing is loading
+            NO(SYS_WM_PICS, 0x00100000, 8, 0)
+            NO(SYS_WM_PIC, &pic, buf, 4096)           // not one from the list
+            NO(SYS_WM_PKGS, 0x00100000, 8, 0)
             int id = sys3(SYS_WM_RUN, (int)"kxtest gui", 0, 0);
             for (int i = 0; i < 500 && e.type != WM_PAINT; i++) sys3(SYS_WM_EVENT, (int)&e, 20, 0);
             d.win = id; d.px = px; d.w = d.h = 8; d.right = d.bottom = 1 << 30; d.left = d.top = -(1 << 30);
@@ -73,6 +100,25 @@ int main(int argc, char** argv) {
         print(bad ? "FAILED\n" : "all refused, as they should be\n");
     }
     else if (same(m, "flood")) for (int i = 0; i < 3000; i++) { print("line "); print_int(i); print(" of a lot of text\n"); }
+    else if (argc < 2 && sys3(SYS_WM_SCREEN, (int)&argc, (int)&argv, 0) == 0) {   // installed as /usr/bin/desktop: at the login screen nothing is allowed yet
+        static char buf[4096]; int bad = 0;
+        static struct wm_info in; static struct wm_fetch f = { "http://10.0.2.2/", buf, 4096, 0, 0 };
+        sys3(SYS_WM_INFO, (int)&in, 0, 0);
+        NO(SYS_WM_LOGIN, "root", "wrong", 0)
+        NO(SYS_WM_LOGIN, "nobody", "", 0)
+        NO(SYS_WM_RUN, "paint", 0, 0)
+        NO(SYS_WM_SHELL, "ls", buf, 4096)
+        NO(SYS_WM_FILES, buf, 10, 0)
+        NO(SYS_WM_FILEOP, WF_FILE, "/tmp", "x")
+        NO(SYS_WM_FETCH, &f, 0, 0)
+        NO(SYS_WM_PKGS, buf, 1, 0)
+        NO(SYS_READFILE, "/etc/passwd", buf, 4096)
+        NO(SYS_READFILE, "/etc/pkg.conf", buf, 4096)
+        NO(SYS_WRITEFILE, "/tmp/x", buf, 1)
+        NO(SYS_WRITEFILE, "/etc/wm.conf", buf, 1)
+        if (in.logged || in.name[0] || in.home[0]) { bad++; print("it says who is logged in\n"); }
+        print(bad ? "before login: FAILED\n" : "before login: all refused, as they should be\n");
+    }
     else { print("usage: kxtest crash|kread|kwrite|other|badptr|badstr|badsys|badwin|loop|spin [name]|mem|gui|wm|flood\n"); return 1; }
     print("(still alive)\n");
     return 0;

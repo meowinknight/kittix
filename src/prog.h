@@ -26,8 +26,12 @@ extern const struct prog_hooks* prog_gui;             // set while the desktop r
 // for wmhost.c, the kernel's side of a window manager that is a program itself
 extern int prog_wm;                                   // its task, -1 = none
 int  wm_syscall(uint32_t n, uint32_t a, uint32_t b, uint32_t c);   // wmhost.c: the SYS_WM_ calls
-void wm_host(struct FSNode* f, const char* name, const char* args, int w, int h, int speed);   // runs one until it ends
-void* prog_mem(uint32_t va, uint32_t n);              // n bytes at va in the running program's memory, 0 = not all its own
+extern uint32_t prog_req[4];                          // a call of its that waits for the main side: number (0 = none) and arguments
+void prog_wm_start(int t);                            // makes t the window manager, with all free memory at WM_MEM_AT
+void prog_wm_answer(int ret);                         // prog_req is done
+extern uint32_t prog_wm_mem;                          // how much memory it got
+extern int wm_logged;                                 // 0: at the login screen
+void* prog_mem(uint32_t va, uint32_t n);              // n bytes at va in the running program's memory (or the window manager's, in prog_req), 0 = not all its own
 char* prog_str(uint32_t va);                          // the same for a 0-terminated string
 void prog_wait(void);                                 // in a system call: let the others run, nothing to do yet
 int  prog_waiting(int t);                             // its last turn ended in prog_wait

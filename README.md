@@ -9,7 +9,8 @@ files, gets online, compiles its own programs and installs software from its own
 
 - boots on its own: bios or uefi, from the iso or installed to the efi partition (`build.bat`), or
   to a whole disk with its own boot sector (`installtod`, bios only)
-- a graphical desktop: windows, a dock, an applications menu, files, notepad, photos, games
+- a graphical desktop: windows, a dock, an applications menu, files, notepad, photos, games. it is a
+  separate program (the package `desktop`), not part of the kernel: take it away and kittix is a text system
 - programs run apart from the kernel: each in its own paged memory, checked at every system call
 - keeps your files: kittix storage on a partition (`mkkfs`, `sync`), saved with checksums in two copies
 - networking and a web browser: dhcp, dns, tcp, https with certificate checks, html, css and javascript
@@ -70,6 +71,25 @@ loader refuses it.
 Install clang, lld, nasm, qemu, python (plus xorriso + limine for `--iso`), then
 `./build.sh`.
 
+## kernel and desktop are separate
+
+like linux, kittix is a kernel, and a desktop is something you add. `kittix.bin` is the kernel with the text
+shell, drivers, files, network and `pkg`: no windows, fonts, browser or image decoders in it. started by itself
+it asks for a login on the text screen and gives you the shell. the desktop is one program, `/usr/bin/desktop`,
+from the package `desktop` (source in `desktop/`). it runs in user mode like any program and reaches the kernel
+only through system calls, so if it crashes you are back at the text shell.
+
+- the iso and `build.bat` put the desktop's package next to the kernel (`desktop.kpkg`, a multiboot module);
+  the kernel installs it at boot when it is missing or older. without storage that happens at every boot.
+- `sudo pkg remove desktop` gives you the kernel alone; it stays removed until a newer one comes with the iso.
+  `sudo pkg refresh` and `sudo pkg install desktop` bring it back, and `wm` starts it.
+- it updates by itself, like every package: `sudo update`.
+- coming from 1.0.9 or older through `sudo update`, you get only the new kernel: install the desktop once with
+  the two commands above (a text login says so too). `build.bat` and the iso have both.
+- whole-disk installs (`installtod`) have only the kernel: install the desktop the same way.
+- the desktop needs 192 mb of ram (scripts in web pages 384 mb). with less you get the text shell.
+- other desktops can take its place: see window managers below.
+
 ## desktop (`wm`): graphics + mouse
 
 **desktop extras.** drag a window to the left or right screen edge to fill that half, or to the
@@ -101,7 +121,7 @@ the cat, a user name and a password field and a log in button: click a field or 
 move between them, enter or the button logs in, esc clears). logging in opens the desktop. without graphics it asks at the text `login:` prompt instead.
 
 all text is smooth (anti-aliased): lato for the desktop, cascadia mono for terminals. both are under
-the sil open font license (`assets/fonts`); `tools/makefont.ps1` turns them into `src/font_data.h`.
+the sil open font license (`assets/fonts`); `tools/makefont.ps1` turns them into `desktop/font_data.h`.
 
 from the text console, run `wm` (or `wm 1920x1080`, any `WxH` from 640x480 up to 1920x1080 that fits video memory; the last size used is remembered). it switches the display to 32-bit colour and starts a
 a dark, modern xfce-style desktop: a top panel (the kittix cat opens the applications menu,
@@ -109,7 +129,7 @@ then one button per window, a desktop switcher, the clock and the user), a teal 
 with the cat, launcher icons on the left, windows with round corners and soft shadows, and a
 see-through dock at the bottom (show desktop, terminal,
 files, web browser, control center, notepad). leaving it (F10 or applications > logout) puts
-the normal text console back. the cat picture is `assets/cat.jpg`; `src/cat_logo.h` is made from it.
+the normal text console back. the cat picture is `assets/cat.jpg`; `desktop/cat_logo.h` is made from it.
 
 the gui uses a bochs-vbe display when there is one (qemu's default `-vga std`, which
 `build.py` uses, bochs, virtualbox). on real hardware it falls back to the video bios (vesa vbe
@@ -173,11 +193,11 @@ against mozilla's list of trusted authorities (`third_party/certs/cacert.pem`, f
 turns it into `src/ca_roots.c`, so replace that file to update the list). searches go to
 [duckduckgo](https://html.duckduckgo.com/html/)'s version without javascript; clicking a result goes
 straight to the site.
-pages run their **javascript** with kittix's own interpreter (`src/js.c`, `src/js_lib.c`, written from scratch,
+pages run their **javascript** with kittix's own interpreter (`desktop/js.c`, `desktop/js_lib.c`, written from scratch,
 no outside code): scripts can read and change the page (getElementById, querySelector, innerHTML, classList,
 style, createElement, ...), handle clicks, keys and form submits, and use timers and localStorage. numbers are
 fixed point (about 6 digits after the point), scripts see all sizes as 0, there is no canvas, and scripts
-can't fetch from the network. `about:console` shows what scripts logged and their errors. needs 192 mb of ram.
+can't fetch from the network. `about:console` shows what scripts logged and their errors. scripts need 384 mb of ram.
 pages load in the background (the desktop keeps running) and may use all free ram. jpeg images are
 shown, and png; other formats (gif, webp, svg) show their alt text.
 pages are laid out with real fonts, sizes and colours: margins, borders, backgrounds, tables, floats, flex rows,
@@ -277,13 +297,13 @@ Programs are separate executables that run on top of Kittix. Each one is a singl
 
 ### window managers (`wm <name>`)
 
-The desktop doesn't have to be the built-in one: any program can be the window manager. Leave the desktop (F10) and type `wm tile` for the small tiling one that comes with Kittix (F2 or just typing starts a program, F1 or a click picks a window, F3 makes it the big one, F4 closes it, F10 leaves). `wm` alone starts the built-in desktop again, and logging in still opens that one.
+Any program can be the window manager; the desktop is just the one that starts at boot. For a small tiling one, leave the desktop (F10), then `sudo pkg refresh`, `sudo pkg install tile` and `wm tile` (F2 or just typing starts a program, F1 or a click picks a window, F3 makes it the big one, F4 closes it, F10 leaves). `wm` alone starts the desktop again.
 
 - A window manager is an ordinary program: protected like the others, compiled the same way and installable with `pkg`. If it crashes, or hangs and you press F10, you are back at the text shell with the reason on the screen.
-- It uses a few extra system calls (`SYS_WM_...` in `src/syscalls.h`, wrapped by `programs/kittix_wm.h`): the screen, keys and mouse as events, starting and ending programs, and their text and pictures. Programs that aren't the window manager get -1 from all of them.
-- To write one, start from `programs/tile.c` (about 200 lines).
-- It uses the screen size and mouse speed last set in the built-in desktop.
-- Limits: only programs run in it, not the built-in apps (terminal, files, browser, control center), which are still part of the kernel's desktop. `remote` shows only the built-in desktop.
+- It uses extra system calls (`SYS_WM_...` in `src/syscalls.h`): the screen, keys and mouse as events, starting and ending programs, and their text and pictures; a whole desktop also gets more memory, the file list, the shell, downloads, photos and packages. Programs that aren't the window manager get -1 from all of them, and it can do only what the logged-in user may.
+- A package that installs `/usr/bin/desktop` is started at boot, before anyone has logged in: it has to show a login screen (`SYS_WM_LOGIN`). Until somebody logs in, the kernel refuses it files, programs, commands and the network.
+- To write one, start from `repository/src/tile/tile.c` (about 200 lines, with `programs/kittix_wm.h`). `desktop/` is the big example.
+- It uses the screen size and mouse speed last set in the desktop. `remote` shows whichever one runs.
 
 ### packages (`pkg`)
 
@@ -359,7 +379,7 @@ the packages window has kittix as its first row, with an "update" button when a 
 (`sudo pkg upgrade kittix` does the same), and a notice at login tells about new versions. both know what
 the last refresh found: kittix doesn't check by itself, so click "refresh list" now and then.
 
-kittix itself (one file, `kittix.bin`, with the kernel, desktop and `/bin`) comes from the repository's
+kittix itself (one file, `kittix.bin`, with the kernel and `/bin`) comes from the repository's
 `system.db`, signed with the same key as the package list. its checksum is checked, then it is written to
 free space on the efi partition and read back, and only then does `\EFI\limine\kittix.bin` switch to it,
 so a power cut part way leaves the old kittix bootable. this only works for kittix installed next to
@@ -369,7 +389,7 @@ kittix storage, and the packages saved in it, carry over.
 ### supported hardware
 
 - an x86 pc or vm (kittix runs in 32-bit mode), bios or 64-bit uefi (through limine). the 1.0 tests
-  used 768 mb to 2 gb of ram; the browser needs 192 mb
+  used 768 mb to 2 gb of ram; the desktop needs 192 mb, scripts in web pages 384 mb
 - disks: ide/ata and nvme. no usb storage, no sata ahci in ahci mode.
 - network: intel e1000 family and realtek rtl8125 wired cards. no wi-fi.
 - input: ps/2 keyboard and mouse, and usb keyboards and mice through xhci (plugged in at boot)
@@ -383,6 +403,7 @@ kittix storage, and the packages saved in it, carry over.
   javascript, and no `position: absolute`, gif, webp, svg or video. sites that are built by their own
   javascript (google search, for one) don't work, and some sites turn it away with a bot check
 - the desktop waits while pkg downloads (the packages window shows how much has arrived)
+- a command's output in a desktop terminal is cut at 256 kb, and the desktop lists up to 32,000 files
 - packages are 32-bit kittix programs and data only; the system itself is updated by a new iso
 - kittix storage keeps the whole file tree in ram, so it is limited by memory (a quarter of free ram,
   up to 1 gb), and saves rewrite the whole tree

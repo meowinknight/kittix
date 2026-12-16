@@ -43,7 +43,10 @@ static uint8_t kstack[PROG_MAX][KSTACK] __attribute__((aligned(16)));
 static uint32_t main_esp, slice_start;
 static volatile int cur = -1;                         // the task on the cpu, -1 = the main side
 const struct prog_hooks* prog_gui;
-int prog_wm = -1;
+int prog_wm = -1, wm_logged;
+uint32_t prog_req[4], prog_wm_mem;
+static uint32_t wm_phys;                              // where that memory really is
+static int req_ret;
 
 // ---- segments: kernel code/data, user code/data, and the tss (it holds the kernel stack the cpu
 // switches to when a program is interrupted or makes a system call)
@@ -102,23 +105,58 @@ static void paging(int t) {                           // t >= 0: on, with task t
 }
 
 // a program address -> where it is in memory, for the kernel while paging is off
-static uint8_t* P(int t, uint32_t va) { return (uint8_t*)(slot_phys[t] + (va - PROG_BASE)); }
+static uint8_t* P(int t, uint32_t va) { return (uint8_t*)(va >= WM_MEM_AT ? wm_phys + (va - WM_MEM_AT) : slot_phys[t] + (va - PROG_BASE)); }
 static char* U(uint32_t va) { return (char*)P(cur, va); }   // a system call argument, unpaged
-static int ok_range(uint32_t p, uint32_t n) { return p >= PROG_BASE && n <= PROG_SIZE && p - PROG_BASE <= PROG_SIZE - n; }
+static int ok_range(uint32_t p, uint32_t n) {
+    if (p >= WM_MEM_AT) return cur == prog_wm && n <= prog_wm_mem && p - WM_MEM_AT <= prog_wm_mem - n;
+    return p >= PROG_BASE && n <= PROG_SIZE && p - PROG_BASE <= PROG_SIZE - n;
+}
 uint32_t prog_phys(int t, uint32_t va) { return (uint32_t)P(t, va); }
 static int ok_str(uint32_t p) {                       // a 0-terminated string inside the running program's memory
     for (uint32_t i = 0; ok_range(p + i, 1); i++) if (!*(const char*)P(cur, p + i)) return 1;
     return 0;
 }
 
-void* prog_mem(uint32_t va, uint32_t n) { return cur >= 0 && ok_range(va, n) ? P(cur, va) : 0; }
-char* prog_str(uint32_t va) { return cur >= 0 && ok_str(va) ? U(va) : 0; }
+// between turns (cur = -1) these look at the window manager's memory: the main side is doing its prog_req
+void* prog_mem(uint32_t va, uint32_t n) {
+    int was = cur;
+    if (cur < 0) cur = prog_wm;
+    void* p = cur >= 0 && ok_range(va, n) ? P(cur, va) : 0;
+    cur = was;
+    return p;
+}
+char* prog_str(uint32_t va) {
+    int was = cur;
+    if (cur < 0) cur = prog_wm;
+    char* p = cur >= 0 && ok_str(va) ? U(va) : 0;
+    cur = was;
+    return p;
+}
 
+void prog_wm_start(int t) {
+    uint32_t at = (ram_free_base + (4u << 20) - 1) & ~((4u << 20) - 1);   // whole 4 mb pages of plain free ram (see prog_init)
+    uint32_t end = (ram_free_base + ram_free_size) & ~((4u << 20) - 1);
+    wm_phys = at;
+    prog_wm_mem = end > at ? end - at : 0;
+    if (prog_wm_mem > 0xC0000000u) prog_wm_mem = 0xC0000000u;
+    memset((void*)at, 0, prog_wm_mem);                // whatever the last session left there
+    for (uint32_t i = 0; i < prog_wm_mem >> 22; i++) pdir[t][(WM_MEM_AT >> 22) + i] = (at + (i << 22)) | 0x87;
+    prog_req[0] = 0;
+    prog_wm = t;
+}
+void prog_wm_answer(int ret) { req_ret = ret; prog_req[0] = 0; }
 // ---- switching: every switch goes between a task and the main side
 static void to_main(void) {                           // from inside a system call
     ctx_switch(&tasks[cur].esp, main_esp);
     paging(-1);                                       // prog_slice switched it on to come back here
     __asm__ volatile("sti");
+}
+
+// the calls that may take long or need the big stack: the main side does them (wmcalls.c), the window manager waits
+static int wm_ask(uint32_t n, uint32_t a, uint32_t b, uint32_t c) {
+    prog_req[1] = a; prog_req[2] = b; prog_req[3] = c; prog_req[0] = n;
+    while (prog_req[0]) to_main();
+    return req_ret;
 }
 
 void prog_wait(void) { tasks[cur].waiting = 1; to_main(); }
@@ -155,6 +193,8 @@ void prog_syscall(struct regs* r) {
     struct task* k = &tasks[cur];
     uint32_t a = r->ebx, b = r->ecx, c = r->edx;
     int ret = 0, gui = k->gui && prog_gui;
+    // nobody is logged in yet: the login screen gets to read its own settings, nothing else
+    if (cur == prog_wm && !wm_logged && (r->eax == SYS_WRITEFILE || (r->eax == SYS_READFILE && !(ok_str(a) && !strcmp(U(a), "/etc/wm.conf"))))) { r->eax = (uint32_t)-1; paging(cur); return; }
     switch (r->eax) {
         case SYS_EXIT: finish((int)a, 0); break;
         case SYS_WRITE:
@@ -178,9 +218,11 @@ void prog_syscall(struct regs* r) {
         }
         case SYS_WRITEFILE: {                         // (path, data, length) -> 0, -1 = can't
             if (!ok_str(a) || !ok_range(b, c)) { ret = -1; break; }
-            struct FSNode* f = vfs_lookup(U(a));
-            if (!f) { vfs_touch(U(a)); f = vfs_lookup(U(a)); }
-            if (!f || f->is_dir || !vfs_can_write(f)) { ret = -1; break; }
+            int conf = cur == prog_wm && !strcmp(U(a), "/etc/wm.conf");   // any user may change the desktop's settings
+            struct FSNode* f = vfs_lookup(U(a)), *etc = vfs_lookup("/etc");
+            if (!f && conf) { if (etc && etc->is_dir) f = vfs_mk_child(etc, "wm.conf", 0); }
+            else if (!f) { vfs_touch(U(a)); f = vfs_lookup(U(a)); }
+            if (!f || f->is_dir || (!conf && !vfs_can_write(f))) { ret = -1; break; }
             if (!vfs_write(f, U(b), c)) ret = -1;    // out of memory
             break;
         }
@@ -210,7 +252,7 @@ void prog_syscall(struct regs* r) {
             *(int*)U(a) = x; *(int*)U(b) = y;
             break;
         }
-        default: ret = cur == prog_wm ? wm_syscall(r->eax, a, b, c) : -1;
+        default: ret = cur != prog_wm ? -1 : r->eax > SYS_WM_KILL && r->eax <= SYS_WM_LAST && r->eax != SYS_WM_JOB ? wm_ask(r->eax, a, b, c) : wm_syscall(r->eax, a, b, c);
     }
     r->eax = (uint32_t)ret;
     paging(cur);                                      // back into the program
@@ -411,6 +453,7 @@ int prog_start(struct FSNode* f, const char* name, const char* args, int gui, co
     *--sp = 0x23; *--sp = usp; *--sp = 0x202; *--sp = 0x1B; *--sp = ent;   // ss, esp, eflags (if on), cs, eip
     *--sp = (uint32_t)prog_enter_user;
     for (int i = 0; i < 4; i++) *--sp = 0;            // ebp, ebx, esi, edi
+    for (uint32_t i = WM_MEM_AT >> 22; i < 1024; i++) pdir[t][i] = 0;   // a window manager had this slot before
     struct task* k = &tasks[t];
     memset(k, 0, sizeof *k);
     k->esp = (uint32_t)sp;
