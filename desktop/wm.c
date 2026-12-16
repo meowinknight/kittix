@@ -5860,14 +5860,51 @@ static int login(void) {                             // until somebody is logged
 // notifications (top right, gone after 4 s), window snapping (drag to an edge), alt+tab with
 // thumbnails, a calendar under the clock, a right-click menu on the desktop, the scroll wheel.
 
-static struct { char m[64]; uint32_t until; } nt[3];
-enum { nt_w = 320, nt_h = 52 };
-static void notify(const char* msg) {
-    nt[2] = nt[1]; nt[1] = nt[0];
+// nt: shown now, newest first; they stay while the mouse is on them. nt_old: the last ones, listed under the calendar
+struct note { char m[128]; uint32_t until; int opens, hh, mm; };   // opens: the window type a click on it opens, 0 = none
+enum { nt_max = 4, nt_old_max = 6, nt_w = 340, nt_h = 70 };
+static struct note nt[nt_max], nt_old[nt_old_max];
+static void nt_rect(int i, int* x, int* y) { *x = gfx_w - nt_w - 14; *y = taskbar_h + 12 + i * (nt_h + 10); }
+static void nt_inv(void) { inv(gfx_w - nt_w - 40, taskbar_h, nt_w + 40, nt_max * (nt_h + 10) + 30); }
+static int nt_at(int px, int py) {                    // the one under the pointer, -1 = none
+    for (int i = 0, x, y; i < nt_max; i++) { nt_rect(i, &x, &y); if (nt[i].m[0] && in_rect(px, py, x, y, nt_w, nt_h)) return i; }
+    return -1;
+}
+static void nt_close(int i) {                         // the ones below move up
+    for (; i < nt_max - 1; i++) nt[i] = nt[i + 1];
+    nt[nt_max - 1].m[0] = 0;
+    nt_inv();
+}
+static void notify_open(const char* msg, int opens) {
+    for (int i = nt_max - 1; i > 0; i--) nt[i] = nt[i - 1];
+    for (int i = nt_old_max - 1; i > 0; i--) nt_old[i] = nt_old[i - 1];
     int k = 0;
-    while (msg[k] && k < 63) { nt[0].m[k] = msg[k]; k++; }
-    nt[0].m[k] = 0; nt[0].until = pit_ticks + 4 * PIT_HZ;
-    inv(gfx_w - nt_w - 40, taskbar_h, nt_w + 40, 3 * (nt_h + 10) + 30);
+    while (msg[k] && k < (int)sizeof nt[0].m - 1) { nt[0].m[k] = msg[k]; k++; }
+    nt[0].m[k] = 0; nt[0].opens = opens; nt[0].hh = os.hour; nt[0].mm = os.min;
+    nt[0].until = pit_ticks + (opens || k > 40 ? 10 : 5) * PIT_HZ;   // more to read, or to do: longer
+    nt_old[0] = nt[0];
+    nt_inv();
+}
+static void notify(const char* msg) { notify_open(msg, 0); }
+// text in lines of at most w pixels, broken at spaces. says how many lines
+static int nt_text(int x, int y, int w, const char* s, int max, uint32_t col) {
+    int line = 0;
+    while (*s && line < max) {
+        char t[128]; int n = 0, cut = 0;
+        while (s[n] && n < 127) {
+            t[n] = s[n]; t[n + 1] = 0;
+            if (gfx_text_w(t) > w) break;
+            n++;
+            if (!s[n] || s[n] == ' ') cut = n;
+        }
+        if (!cut || line == max - 1) cut = n ? n : 1;
+        t[cut] = 0;
+        gfx_text(x, y + line * 17, t, col, gfx_none);
+        s += cut;
+        while (*s == ' ') s++;
+        line++;
+    }
+    return line;
 }
 
 // -- snapping: drag a window's title to the left / right edge (half the screen) or the top (maximize)
@@ -5970,7 +6007,8 @@ static int mdays(int y, int m) {
     static const int n[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     return m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0) ? 29 : n[m - 1];
 }
-enum { cal_w = 266, cal_h = 262 };
+enum { cal_w = 266, cal_days_h = 262 };
+#define cal_h (cal_days_h + 34 + (nt_old[0].m[0] ? nt_old_max * 38 : 22))   // below the days: the latest notifications
 static int clock_x(void) { char ct[40]; clock_text(ct); return gfx_w - 12 - gfx_text_w(os.name) - 20 - gfx_text_w(ct); }
 static int cal_x(void) { int x = clock_x() - 60; return x + cal_w > gfx_w - 6 ? gfx_w - 6 - cal_w : x; }
 static void cal_draw(void) {
@@ -5991,6 +6029,16 @@ static void cal_draw(void) {
         if (d == today) gfx_rrect16((cx - 2) * 16, (cy - 4) * 16, 28 * 16, 26 * 16, 13 * 16, col_accent, col_accent, 256, 16);
         n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)d);
         gfx_text(cx + (24 - gfx_text_w(t)) / 2, cy + 1, t, d == today ? col_white : col_bar_text, gfx_none);
+    }
+    y += cal_days_h;
+    gfx_hline(x + 14, y, cal_w - 28, 0x444444);
+    gfx_text_font(font_bold, x + 14, y + 8, "notifications", col_white);
+    if (nt_old[0].m[0]) gfx_text(x + cal_w - 14 - gfx_text_w("clear"), y + 8, "clear", col_accent, gfx_none);
+    else gfx_text(x + 14, y + 30, "nothing new", 0x8A8A8A, gfx_none);
+    for (int i = 0; i < nt_old_max && nt_old[i].m[0]; i++) {
+        n = 0; t[0] = 0; sb_num2(t, &n, (uint32_t)nt_old[i].hh); sb_str(t, &n, ":"); sb_num2(t, &n, (uint32_t)nt_old[i].mm);
+        gfx_text(x + 14, y + 32 + i * 38, t, 0x8A8A8A, gfx_none);
+        nt_text(x + 60, y + 32 + i * 38, cal_w - 74, nt_old[i].m, 2, col_bar_text);
     }
 }
 
@@ -6112,6 +6160,10 @@ static int ctx_at(int px, int py) {
     return (py - ctx_y - 5) / ctx_ih;
 }
 static void ctx_hover(void) {
+    static int nt_on = -1;                            // the pointer is over this notification, and its x
+    int at = nt_at(mx, my), x = 0, y = 0;
+    if (at >= 0) { nt_rect(at, &x, &y); at = at * 2 + (mx >= x + nt_w - 30 && my < y + 28); }
+    if (at != nt_on) { nt_on = at; nt_inv(); }
     if (!ctx_on) return;
     int s = ctx_at(mx, my);
     if (s != ctx_sel) { ctx_sel = s; inv(ctx_x, ctx_y, ctx_w, ctx_n * ctx_ih + 10); }
@@ -6153,26 +6205,39 @@ static void extras_draw(void) {
     if (ctx_on) ctx_draw();
     if (cal_on) cal_draw();
     if (pr_on) pr_draw();
-    for (int i = 0; i < 3; i++) {                     // notifications, newest on top
+    for (int i = 0; i < nt_max; i++) {                // notifications, newest on top
         if (!nt[i].m[0]) continue;
-        int x = gfx_w - nt_w - 14, y = taskbar_h + 12 + i * (nt_h + 10);
+        int x, y, on = nt_at(mx, my) == i;
+        nt_rect(i, &x, &y);
         win_shadow_draw(x, y, nt_w, nt_h, 110);
-        gfx_rrect16(x * 16, y * 16, nt_w * 16, nt_h * 16, 10 * 16, 0x333333, 0x2B2B2B, 245, 16);
-        gfx_mask(x + 12, y + 14, 36, 24, cat_mask, cat_w, cat_h, col_accent, 256);
-        gfx_text_font(font_bold, x + 60, y + 8, "kittix", col_white);
-        gfx_clip_push(x + 60, y, nt_w - 70, nt_h);
-        gfx_text(x + 60, y + 27, nt[i].m, col_bar_text, gfx_none);
-        gfx_clip_pop();
+        gfx_rrect16(x * 16, y * 16, nt_w * 16, nt_h * 16, 10 * 16, on ? 0x3D3D3D : 0x333333, on ? 0x353535 : 0x2B2B2B, 250, 16);
+        gfx_mask(x + 12, y + 23, 36, 24, cat_mask, cat_w, cat_h, col_accent, 256);
+        gfx_text_font(font_bold, x + 60, y + 8, nt[i].opens ? "kittix - click to open" : "kittix", col_white);
+        nt_text(x + 60, y + 28, nt_w - 76, nt[i].m, 2, col_bar_text);
+        if (on && mx >= x + nt_w - 30 && my < y + 28) gfx_rrect16((x + nt_w - 28) * 16, (y + 6) * 16, 20 * 16, 20 * 16, 10 * 16, 0x606060, 0x606060, 256, 16);
+        gfx_text(x + nt_w - 22, y + 7, "x", on ? col_white : 0x9A9A9A, gfx_none);
     }
     dnd_draw();
     if (sw_on) sw_draw();
 }
 static void extras_tick(void) {
-    for (int i = 0; i < 3; i++)
-        if (nt[i].m[0] && (int)(pit_ticks - nt[i].until) >= 0) { nt[i].m[0] = 0; inv(gfx_w - nt_w - 40, taskbar_h, nt_w + 40, 3 * (nt_h + 10) + 30); }
+    int on = nt_at(mx, my);
+    for (int i = nt_max - 1; i >= 0; i--) {
+        if (!nt[i].m[0]) continue;
+        if (on >= 0) { if ((int)(pit_ticks + 2 * PIT_HZ - nt[i].until) > 0) nt[i].until = pit_ticks + 2 * PIT_HZ; }   // being read
+        else if ((int)(pit_ticks - nt[i].until) >= 0) nt_close(i);
+    }
 }
 static int extras_press(void) {                       // 1 = the click was used up here
     if (pr_on) { pr_on = 0; inv_all(); return 1; }
+    int hit = nt_at(mx, my);
+    if (hit >= 0) {                                   // a notification: x closes it, the rest of it too, or opens what it is about
+        int x, y, open = nt[hit].opens;
+        nt_rect(hit, &x, &y);
+        nt_close(hit);
+        if (open && !(mx >= x + nt_w - 30 && my < y + 28)) wm_new(open);
+        return 1;
+    }
     if (ctx_on) {
         int i = ctx_at(mx, my);
         ctx_on = 0; inv_all();
@@ -6189,6 +6254,7 @@ static int extras_press(void) {                       // 1 = the click was used 
                 if (cal_m > 12) { cal_m = 1; cal_y++; }
                 inv(x, y, cal_w, cal_h);
             }
+            if (my >= y + cal_days_h && my < y + cal_days_h + 30 && mx > x + cal_w - 70) { memset(nt_old, 0, sizeof nt_old); inv_all(); }
             return 1;
         }
         cal_on = 0; inv_all();
@@ -7486,8 +7552,8 @@ static void desktop(void) {
     if (os.warning[0]) notify(os.warning);
     pkgs_load();                                      // updates known from the last pkg refresh (no network here)
     { int up = 0; for (int i = 0; i < pk_n; i++) up += pk_rows[i].newer;
-      if (up) { char t[64]; int n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)up); sb_str(t, &n, up == 1 ? " package update: applications > packages" : " package updates: applications > packages"); notify(t); } }
-    if (os.newer == 1) { char t[64]; int n = 0; t[0] = 0; sb_str(t, &n, "kittix "); sb_str(t, &n, os.newest); sb_str(t, &n, " is out: open packages"); notify(t); }
+      if (up) { char t[64]; int n = 0; t[0] = 0; sb_num(t, &n, (uint32_t)up); sb_str(t, &n, up == 1 ? " package update" : " package updates"); notify_open(t, win_pkgs); } }
+    if (os.newer == 1) { char t[64]; int n = 0; t[0] = 0; sb_str(t, &n, "kittix "); sb_str(t, &n, os.newest); sb_str(t, &n, " is out"); notify_open(t, win_pkgs); }
     inv_all();
     render();
 

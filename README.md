@@ -263,6 +263,9 @@ until you log out.
 windows open where the last one of their kind was, at the same size (maximized too), also after a restart if there is
 kittix storage.
 
+notifications show at the top right for 5 seconds (10 if a click on them opens something) and stay while the mouse is
+on them; the x closes one. the latest six are listed under the calendar (click the clock).
+
 ### file manager (F12, or the folder launcher)
 
 folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view, hex, find.
