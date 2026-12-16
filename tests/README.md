@@ -127,6 +127,12 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | properties of a text file, a program, a folder, three items and `/` | pass (1.1.6) |
 | `cp` of a folder, `mv` of a folder into itself (refused) | pass (1.1.3) |
 
+### desktop (from 1.1.7)
+
+| what | result |
+|---|---|
+| a file manager moved and resized, a maximized notepad, two terminals: same places after leaving the desktop and starting it again (`/etc/wm.conf`) | pass (1.1.7). not tried across a reboot with kittix storage |
+
 ### clipboard (1.1.1)
 
 | what | result |

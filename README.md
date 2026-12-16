@@ -259,6 +259,9 @@ until you log out.
 | notepad [save] button / ctrl+s | save to the file it was opened from (or `~/note.txt` for a new note) |
 | control center > display | click a resolution button to change the screen size live |
 
+windows open where the last one of their kind was, at the same size (maximized too), also after a restart if there is
+kittix storage.
+
 ### file manager (F12, or the folder launcher)
 
 folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view, hex, find.

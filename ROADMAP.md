@@ -12,7 +12,7 @@ stage 1 happens in the 1.x releases, and finishing it makes 2.0. stage 6 is what
 | 5 | 5.0 -> 6.0 | browser | 10 |
 | 6 | 6.0 and later | general polish | 9 |
 
-a ticked box is done. "today" says what kittix 1.1.6 already has of an item.
+a ticked box is done. "today" says what kittix 1.1.7 already has of an item.
 
 ## 1.0 -> 2.0: everyday desktop comfort
 
@@ -23,7 +23,7 @@ a ticked box is done. "today" says what kittix 1.1.6 already has of an item.
 - [x] file search: 1.1.5
 - [x] better file properties dialog: 1.1.6
 - [ ] desktop icons that can be rearranged
-- [ ] window positions and sizes that are remembered
+- [x] window positions and sizes that are remembered: 1.1.7
 - [ ] configurable keyboard shortcuts
 - [ ] better notifications, with dismiss buttons. today: plain notices
 - [ ] screenshots and screen capture

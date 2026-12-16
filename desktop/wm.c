@@ -241,13 +241,27 @@ static void sb_num(char* b, int* n, uint32_t v) {
 // ---------------------------------------------------------------- /etc/wm.conf
 // "mouse_speed=4\nwidth=1024\nheight=768\n". kittix storage saves it with every other file.
 // the kernel reads the first three itself, to open the screen; the desktop writes them
+// where windows of each type were last: the next one opens there. saved as "window=type x y width height maximized"
+static struct { int x, y, w, h, max; } place[16];
+static const char* cf_num(const char* s, int* v) {    // the next number of a line, 0 if there is none
+    *v = 0;
+    while (*s == ' ') s++;
+    while (*s >= '0' && *s <= '9') { if (*v < 100000) *v = *v * 10 + (*s - '0'); s++; }
+    return s;
+}
 static void wm_conf_load(void) {
-    static char d[1024];
+    static char d[2048];
     int n = sys3(SYS_READFILE, (int)"/etc/wm.conf", (int)d, sizeof d - 1), k = 0;
     d[n > 0 ? n : 0] = 0;
     for (const char* l = d; *l; ) {
         if (!strncmp(l, "mouse_speed=", 12)) { mouse_speed = 0; for (l += 12; *l >= '0' && *l <= '9' && mouse_speed < 100; l++) mouse_speed = mouse_speed * 10 + (*l - '0'); }
         else if (!strncmp(l, "wallpaper=", 10)) for (l += 10; *l && *l != '\n' && k < 63; ) wall_photo[k++] = *l++;
+        else if (!strncmp(l, "window=", 7)) {
+            int t, v[5];
+            l = cf_num(l + 7, &t);
+            for (int i = 0; i < 5; i++) l = cf_num(l, &v[i]);
+            if (t > 0 && t < 16 && v[2] >= win_min_w && v[3] >= win_min_h) { place[t].x = v[0]; place[t].y = v[1]; place[t].w = v[2]; place[t].h = v[3]; place[t].max = v[4] != 0; }
+        }
         while (*l && *l != '\n') l++;
         if (*l) l++;
     }
@@ -257,13 +271,18 @@ static void wm_conf_load(void) {
 
 static void sb_num(char* b, int* n, uint32_t v);
 static void wm_conf_save(void) {
-    char d[256]; int n = 0;
-    d[0] = 0;
-    sb_str(d, &n, "mouse_speed="); sb_num(d, &n, (uint32_t)mouse_speed);
-    sb_str(d, &n, "\nwidth="); sb_num(d, &n, (uint32_t)gfx_w);
-    sb_str(d, &n, "\nheight="); sb_num(d, &n, (uint32_t)gfx_h);
-    sb_str(d, &n, "\n");
-    if (wall_photo[0]) { sb_str(d, &n, "wallpaper="); sb_str(d, &n, wall_photo); sb_str(d, &n, "\n"); }
+    static char d[2048]; int n = 0;                   // each line gets its own sb_ buffer: those stop at 79 characters
+    char t[80]; int k;
+#define cf_line(...) do { k = 0; t[0] = 0; __VA_ARGS__; memcpy(d + n, t, (size_t)k); n += k; d[n++] = '\n'; } while (0)
+    cf_line(sb_str(t, &k, "mouse_speed="); sb_num(t, &k, (uint32_t)mouse_speed));
+    cf_line(sb_str(t, &k, "width="); sb_num(t, &k, (uint32_t)gfx_w));
+    cf_line(sb_str(t, &k, "height="); sb_num(t, &k, (uint32_t)gfx_h));
+    if (wall_photo[0]) cf_line(sb_str(t, &k, "wallpaper="); sb_str(t, &k, wall_photo));
+    for (int i = 1; i < 16; i++) {
+        if (!place[i].w) continue;
+        const int v[6] = { i, place[i].x, place[i].y, place[i].w, place[i].h, place[i].max };
+        cf_line(sb_str(t, &k, "window="); for (int q = 0; q < 6; q++) { if (q) sb_str(t, &k, " "); sb_num(t, &k, (uint32_t)v[q]); });
+    }
     sys3(SYS_WRITEFILE, (int)"/etc/wm.conf", (int)d, n);
     os_speed(mouse_speed);
 }
@@ -1302,7 +1321,13 @@ static int wm_new(int type) {
     else                        { w->w = big ? 620 : 480; w->h = big ? 420 : 332; strcpy(w->title, "notepad"); }
     w->x = 150 + (n * 32) % 160;      // cascade, clear of the desktop icons
     w->y = desk_y + 16 + (n * 28) % 112;
+    if (place[type].w) {                              // where the last one was, unless one is still there
+        w->x = place[type].x; w->y = place[type].y; w->w = place[type].w; w->h = place[type].h;
+        for (int i = 0; i < win_max; i++)
+            if (i != slot && wins[i].used && wins[i].type == type && wins[i].x == w->x && wins[i].y == w->y) { w->x += 32; w->y += 28; i = -1; }
+    }
     wm_clamp(w);
+    if (place[type].w && place[type].max) { w->sx = w->x; w->sy = w->y; w->sw = w->w; w->sh = w->h; w->x = 0; w->y = desk_y; w->w = gfx_w; w->h = desk_h; w->maxed = 1; }
     win_clear(w, type == win_note ? attr(c_black, c_white) : attr(c_gray, c_black));
 
     wm_order[wm_count++] = slot;
@@ -1343,7 +1368,9 @@ static int wm_open_file(struct FSNode* node) {
     return slot;
 }
 
+static void place_note(void);
 static void wm_close(int slot) {
+    place_note();
     if (fx_open == slot) fx_open = -1;
     fx_zoom(slot, 0);                                 // while the window (and its program) still exists
     int t = task_of(slot);                            // closing a program's terminal or window ends it
@@ -5660,6 +5687,17 @@ static void wm_handle_key(int k) {
 }
 
 // ---------------------------------------------------------------- entry point
+// remembers where the window in front is, for the next of its type
+static void place_note(void) {
+    int f = wm_focus();
+    if (f < 0 || drag || wm_mode || wins[f].type == win_app) return;   // a program says itself how big its window is
+    const struct Win* w = &wins[f];
+    int t = w->type, m = w->maxed, x = m ? w->sx : w->x, y = m ? w->sy : w->y, ww = m ? w->sw : w->w, h = m ? w->sh : w->h;
+    if (place[t].x == x && place[t].y == y && place[t].w == ww && place[t].h == h && place[t].max == m) return;
+    place[t].x = x; place[t].y = y; place[t].w = ww; place[t].h = h; place[t].max = m;
+    wm_conf_save();
+}
+
 // twice a second: blink the text cursor, refresh the clock and the control center
 static void tick(void) {
     static int phones;
@@ -5676,6 +5714,7 @@ static void tick(void) {
         if (w->used && (w->type == win_info || w->type == win_files || w->type == win_tasks) && w->desk == wm_cur && !w->minimized) inv_win(w);
     }
     extras_tick();
+    place_note();
 }
 
 // ---------------------------------------------------------------- the login screen
@@ -7388,9 +7427,10 @@ static void desktop(void) {
     my = gfx_h / 2;
     clock_update();
 
+    int known = place[win_info].w;
     wm_new(win_term);
     int cc = wm_new(win_info);
-    if (cc >= 0) { wins[cc].x = 360; wins[cc].y = 200; wm_clamp(&wins[cc]); }   // peeks out from behind the terminal
+    if (cc >= 0 && !known) { wins[cc].x = 360; wins[cc].y = 200; wm_clamp(&wins[cc]); }   // peeks out from behind the terminal
     wm_cycle();                  // focus the terminal (the first window) again
 
     { char hi[48]; int n = 0; hi[0] = 0; sb_str(hi, &n, "welcome, "); sb_str(hi, &n, os.name); notify(hi); }
