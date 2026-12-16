@@ -123,6 +123,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | several files: ctrl + click, shift + click, a box with the mouse, ctrl+a, shift + arrow, delete four at once | pass (1.1.2) |
 | copy and paste three items (a folder too) in the same folder: numbered names; cut a file into a folder that has one with that name; a folder cut into itself is refused; right-click menu; paths pasted into a terminal | pass (1.1.3) |
 | drag and drop: a file onto a folder, onto the folder tree with ctrl (copy), onto a terminal (its path), three items to another file manager | pass (1.1.4) |
+| find: results follow the typing, capitals ignored, open a result, go to its folder, delete a folder together with a file in it, esc | pass (1.1.5) |
 | `cp` of a folder, `mv` of a folder into itself (refused) | pass (1.1.3) |
 
 ### clipboard (1.1.1)

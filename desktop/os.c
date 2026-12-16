@@ -131,7 +131,7 @@ static void sync(void) {
         last[d - 1] = o;
     }
     for (int k = 0; k < buckets; k++) for (struct FSNode* o = bucket[k]; o; o = o->same)
-        if (o->seen != round_no && o->parent) { o->gen ^= 0x80000000u; o->parent = 0; o->first_child = o->next_sibling = 0; data_drop(o); }   // deleted
+        if (o->seen != round_no && o->parent) { o->gen ^= 0x80000000u; o->mark = 0; o->parent = 0; o->first_child = o->next_sibling = 0; data_drop(o); }   // deleted
 }
 static const char* path_of(const struct FSNode* n, char* out, int max) {
     const struct FSNode* up[64];

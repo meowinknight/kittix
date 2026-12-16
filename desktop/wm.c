@@ -104,6 +104,7 @@ struct Win {
     uint32_t sel_gen;
     int scroll;                   // pixels scrolled down in the item pane
     int fview;                    // 0 = icons, 1 = list
+    char find[32];                // not empty: shows what has this in its name, in dir and every folder below it
     int prompt;                   // 0 none, else one of the pm_* modes (typing a name / confirming)
     char pbuf[32];
     int plen;
@@ -857,11 +858,12 @@ enum {
     fm_tool_h = 32, fm_loc_h = 28, fm_status_h = 22, fm_prompt_h = 30,
     fm_tree_w = 176, fm_sb_w = 16,
     fm_cell_w = 96, fm_cell_h = 80, fm_row_h = 20, fm_head_h = 20, fm_tree_row = 18,
-    fm_items_max = 256, fm_tree_max = 96, fm_btns = 8,
-    pm_none = 0, pm_newdir = 1, pm_newfile = 2, pm_rename = 3, pm_delete = 4
+    fm_items_max = 256, fm_tree_max = 96, fm_btns = 9,
+    pm_none = 0, pm_newdir = 1, pm_newfile = 2, pm_rename = 3, pm_delete = 4, pm_find = 5
 };
 
-static const char* const fm_btn_label[fm_btns] = { "up", "home", "new dir", "new file", "rename", "delete", "view", "hex" };
+static const char* const fm_btn_label[fm_btns] = { "up", "home", "new dir", "new file", "rename", "delete", "view", "hex", "find" };
+#define fm_list(w) ((w)->fview || (w)->find[0])     // what was found is always a list
 
 static struct FSNode* fm_items[fm_items_max];   // contents of the folder being drawn / clicked
 static int fm_items_n = 0;
@@ -889,11 +891,26 @@ static void fm_msg(struct Win* w, const char* s) {
     w->msg[i] = '\0';
 }
 
+static int fm_has(const char* name, const char* what) {   // what is in name, capitals or not
+    for (; *name; name++) {
+        int i = 0;
+        while (what[i] && (name[i] | (name[i] >= 'A' && name[i] <= 'Z' ? 32 : 0)) == (what[i] | (what[i] >= 'A' && what[i] <= 'Z' ? 32 : 0))) i++;
+        if (!what[i]) return 1;
+    }
+    return 0;
+}
+static void fm_search(const struct FSNode* dir, const char* what) {
+    for (struct FSNode* c = dir->first_child; c != (void*)0; c = c->next_sibling) {
+        if (fm_items_n < fm_items_max && fm_has(c->name, what)) fm_items[fm_items_n++] = c;
+        fm_search(c, what);
+    }
+}
 // folders first, then files, each in creation order (like `ls`)
-static void fm_collect(struct FSNode* dir) {
+static void fm_collect(const struct Win* w) {
     fm_items_n = 0;
+    if (w->find[0]) { fm_search(w->dir, w->find); return; }
     for (int pass = 0; pass < 2; pass++)
-        for (struct FSNode* c = dir->first_child; c != (void*)0 && fm_items_n < fm_items_max; c = c->next_sibling)
+        for (struct FSNode* c = w->dir->first_child; c != (void*)0 && fm_items_n < fm_items_max; c = c->next_sibling)
             if ((c->is_dir != 0) == (pass == 0)) fm_items[fm_items_n++] = c;
 }
 
@@ -918,13 +935,14 @@ static void fm_path(const struct FSNode* dir, char* out, int max) {
     out[o] = '\0';
 }
 
+static int fm_inside(const struct FSNode* n, const struct FSNode* anc);
 // makes sure the window's folder and selection still exist
 static void fm_validate(struct Win* w) {
     if (w->dir == (void*)0 || w->dir->gen != w->dir_gen) {
         w->dir = root_dir; w->dir_gen = root_dir->gen;
-        w->sel = (void*)0; w->scroll = 0; w->prompt = pm_none;
+        w->sel = (void*)0; w->scroll = 0; w->prompt = pm_none; w->find[0] = '\0';
     }
-    if (w->sel != (void*)0 && (w->sel->gen != w->sel_gen || w->sel->parent != w->dir)) w->sel = (void*)0;
+    if (w->sel != (void*)0 && (w->sel->gen != w->sel_gen || (w->find[0] ? !fm_inside(w->sel, w->dir) : w->sel->parent != w->dir))) w->sel = (void*)0;
 }
 
 // the selected items: FSNode.mark has a bit for every window
@@ -936,6 +954,11 @@ static void fm_unmark(struct FSNode* n, uint32_t bit) {
 static struct FSNode* fm_pick[fm_items_max];
 static int fm_picked(const struct Win* w) {           // fills fm_pick with them, says how many
     int n = 0;
+    if (w->find[0]) {
+        fm_collect(w);
+        for (int i = 0; i < fm_items_n; i++) if (fm_items[i]->mark & fm_bit(w)) fm_pick[n++] = fm_items[i];
+        return n;
+    }
     for (struct FSNode* c = w->dir->first_child; c != (void*)0 && n < fm_items_max; c = c->next_sibling)
         if (c->mark & fm_bit(w)) fm_pick[n++] = c;
     return n;
@@ -944,7 +967,7 @@ static int fm_picked(const struct Win* w) {           // fills fm_pick with them
 static void fm_goto(struct Win* w, struct FSNode* dir) {
     fm_unmark(root_dir, fm_bit(w));
     w->dir = dir; w->dir_gen = dir->gen;
-    w->sel = (void*)0; w->scroll = 0; w->prompt = pm_none; w->msg[0] = '\0';
+    w->sel = (void*)0; w->scroll = 0; w->prompt = pm_none; w->msg[0] = '\0'; w->find[0] = '\0';
 }
 
 static void fm_select(struct Win* w, struct FSNode* n) {   // n alone, 0 = nothing
@@ -985,15 +1008,15 @@ static void fm_layout(struct Win* w, struct fm_geo* g) {
     g->tree_w = g->cw >= 440 ? fm_tree_w : 0;
     g->main_x = g->ox + g->tree_w;
     g->main_w = g->cw - g->tree_w;
-    int head = w->fview ? fm_head_h : 0;
+    int head = fm_list(w) ? fm_head_h : 0;
     g->view_x = g->main_x + 2;
     g->view_y = g->body_y + 2 + head;
     g->view_w = g->main_w - 4 - fm_sb_w;
     g->view_h = g->body_h - 4 - head;
     if (g->view_h < 0) g->view_h = 0;
-    g->cell_w = w->fview ? g->view_w : fm_cell_w;
-    g->row_h = w->fview ? fm_row_h : fm_cell_h;
-    g->cols = w->fview ? 1 : g->view_w / fm_cell_w;
+    g->cell_w = fm_list(w) ? g->view_w : fm_cell_w;
+    g->row_h = fm_list(w) ? fm_row_h : fm_cell_h;
+    g->cols = fm_list(w) ? 1 : g->view_w / fm_cell_w;
     if (g->cols < 1) g->cols = 1;
     int rows = (fm_items_n + g->cols - 1) / g->cols;
     g->content_h = rows * g->row_h;
@@ -1014,6 +1037,7 @@ static void fm_btn_rect(const struct fm_geo* g, int i, int* x, int* y, int* bw) 
 static int fm_btn_enabled(const struct Win* w, int i) {
     if (i == 0) return w->dir != root_dir;
     if (i == 2 || i == 3) return vfs_can_write(w->dir);
+    if (i == 8) return 1;
     if (i == 7) return w->sel != (void*)0 && !w->sel->is_dir;
     if (i == 4 || i == 5) return w->sel != (void*)0 && vfs_can_delete(w->sel) && (i == 5 || fm_picked(w) == 1);
     return 1;
@@ -1025,7 +1049,7 @@ static int fm_item_at(const struct Win* w, const struct fm_geo* g, int px, int p
     int col = (px - g->view_x) / g->cell_w;
     int row = (py - g->view_y + w->scroll) / g->row_h;
     if (col >= g->cols) return -1;
-    if (!w->fview) {                                  // the icon or its name: a box can start between them
+    if (!fm_list(w)) {                                  // the icon or its name: a box can start between them
         int dx = (px - g->view_x) % g->cell_w - g->cell_w / 2, dy = (py - g->view_y + w->scroll) % g->row_h;
         if (dx < 0) dx = -dx;
         if (dy < 4 || dy > 66 || dx > (dy < 44 ? 22 : 44)) return -1;
@@ -1044,7 +1068,7 @@ static void fm_ensure_visible(struct Win* w, const struct fm_geo* g, int idx) {
 
 static void fm_reveal(struct Win* w) {
     fm_validate(w);
-    fm_collect(w->dir);
+    fm_collect(w);
     struct fm_geo g;
     fm_layout(w, &g);
     int idx = fm_sel_index(w);
@@ -1113,14 +1137,14 @@ static void fm_open_item(struct Win* w, struct FSNode* n) {
 static void fm_commit(struct Win* w) {
     if (w->prompt == pm_delete) {
         int n = fm_picked(w), bad = 0;
-        for (int i = 0; i < n; i++) bad += !fm_delete(fm_pick[i]);
+        for (int i = 0; i < n; i++) if (fm_pick[i]->parent) bad += !fm_delete(fm_pick[i]);   // no parent: went with its folder
         fm_msg(w, bad ? "permission denied: not everything was deleted" : "deleted");
         w->prompt = pm_none;
         return;
     }
     if (!fm_name_ok(w->pbuf)) { fm_msg(w, "that name is not valid (no spaces or / | < >)"); return; }
     if (w->prompt == pm_rename) {
-        for (struct FSNode* c = w->dir->first_child; c != (void*)0; c = c->next_sibling)
+        for (struct FSNode* c = w->sel ? w->sel->parent->first_child : (void*)0; c != (void*)0; c = c->next_sibling)
             if (c != w->sel && strcmp(c->name, w->pbuf) == 0) { fm_msg(w, "something with that name already exists"); return; }
         if (w->sel != (void*)0) {
             if (!vfs_can_delete(w->sel)) { fm_msg(w, "permission denied"); w->prompt = pm_none; return; }
@@ -1199,6 +1223,7 @@ static void fm_bring(struct Win* w, struct FSNode* dir, const struct fref* from,
 }
 static void fm_paste(struct Win* w) {
     if (!fclip_n) { fm_msg(w, "no files were copied"); return; }
+    w->find[0] = '\0';
     fm_bring(w, w->dir, fclip, fclip_n, fclip_cut);
     if (fclip_cut) fclip_n = 0;
 }
@@ -1208,8 +1233,8 @@ static void fm_do_button(struct Win* w, int b) {
     switch (b) {
         case 0: if (w->dir != root_dir) fm_goto(w, w->dir->parent); break;
         case 1: fm_goto(w, vfs_lookup(os.home)); break;
-        case 2: w->prompt = pm_newdir; w->plen = 0; w->pbuf[0] = '\0'; break;
-        case 3: w->prompt = pm_newfile; w->plen = 0; w->pbuf[0] = '\0'; break;
+        case 2: w->find[0] = '\0'; w->prompt = pm_newdir; w->plen = 0; w->pbuf[0] = '\0'; break;
+        case 3: w->find[0] = '\0'; w->prompt = pm_newfile; w->plen = 0; w->pbuf[0] = '\0'; break;
         case 4:
             if (fm_picked(w) == 1) {
                 fm_select(w, fm_pick[0]);
@@ -1219,6 +1244,7 @@ static void fm_do_button(struct Win* w, int b) {
             }
             break;
         case 5: if (w->sel != (void*)0) w->prompt = pm_delete; break;
+        case 8: fm_select(w, (void*)0); w->scroll = 0; w->prompt = pm_find; strcpy(w->pbuf, w->find); w->plen = (int)strlen(w->pbuf); break;
         case 6: w->fview = !w->fview; w->scroll = 0; break;
         case 7: if (w->sel != (void*)0) hex_open(w->sel); break;
         default: break;
@@ -1254,6 +1280,7 @@ static int wm_new(int type) {
     fm_unmark(root_dir, fm_bit(w));
     w->scroll = 0;
     w->fview = 0;
+    w->find[0] = '\0';
     w->prompt = 0;
     w->msg[0] = '\0';
     int big = (gfx_w >= 1600);                // roomier windows on a big screen
@@ -1669,7 +1696,7 @@ static void fm_box(const struct Win* w, const struct fm_geo* g, int* x0, int* y0
 
 static void draw_files(struct Win* w) {
     fm_validate(w);
-    fm_collect(w->dir);
+    fm_collect(w);
     struct fm_geo g;
     fm_layout(w, &g);
 
@@ -1677,7 +1704,7 @@ static void draw_files(struct Win* w) {
     int n;
     fm_path(w->dir, path, (int)sizeof path);
     n = 0; b[0] = '\0';
-    sb_str(b, &n, "files: "); sb_str(b, &n, path);
+    sb_str(b, &n, w->find[0] ? "found in " : "files: "); sb_str(b, &n, path);
     b[31] = '\0';
     strcpy(w->title, b);
 
@@ -1731,7 +1758,7 @@ static void draw_files(struct Win* w) {
     // item pane
     gfx_fill(g.main_x, g.body_y, g.main_w, g.body_h, col_white);
     gfx_bevel(g.main_x, g.body_y, g.main_w, g.body_h, col_lo, col_hi);
-    if (w->fview) {
+    if (fm_list(w)) {
         int hx = g.view_x, hy = g.body_y + 2, hw = g.view_w + fm_sb_w;
         gfx_fill(hx, hy, hw, fm_head_h, col_face);
         gfx_bevel(hx, hy, hw, fm_head_h, col_hi, col_lo);
@@ -1748,7 +1775,7 @@ static void draw_files(struct Win* w) {
         if (ry + g.row_h <= g.view_y || ry >= g.view_y + g.view_h) continue;
         int sel = (it->mark & fm_bit(w)) != 0;
         char lab[40];
-        if (!w->fview) {
+        if (!fm_list(w)) {
             draw_icon(it->is_dir ? win_files : win_note, rx + (g.cell_w - 32) / 2, ry + 6, 2);
             fm_label(lab, it->name, 11);
             int tw = gfx_text_w(lab), tx = rx + (g.cell_w - tw) / 2, ty = ry + 46;
@@ -1763,8 +1790,16 @@ static void draw_files(struct Win* w) {
             if (sel) gfx_fill(rx, ry, g.view_w, fm_row_h, col_blue);
             uint32_t tc = sel ? col_white : col_black;
             draw_mini_icon(it->is_dir ? win_files : win_note, rx + 6, ry + 2);
-            fm_label(lab, it->name, (g.view_w - 28 - 160) / 8 > 4 ? (g.view_w - 28 - 160) / 8 : 4);
-            gfx_text(rx + 28, ry + 2, lab, tc, gfx_none);
+            if (w->find[0]) {                         // with the folders it is in, seen from here
+                char full[256];
+                fm_path(it, full, (int)sizeof full);
+                gfx_clip_push(rx + 28, ry, g.view_w - 28 - 156, fm_row_h);
+                gfx_text(rx + 28, ry + 2, full + (w->dir == root_dir ? 1 : (int)strlen(path) + 1), tc, gfx_none);
+                gfx_clip_pop();
+            } else {
+                fm_label(lab, it->name, (g.view_w - 28 - 160) / 8 > 4 ? (g.view_w - 28 - 160) / 8 : 4);
+                gfx_text(rx + 28, ry + 2, lab, tc, gfx_none);
+            }
             if (!it->is_dir) {
                 char sz[16];
                 int sn = 0;
@@ -1781,7 +1816,7 @@ static void draw_files(struct Win* w) {
         gfx_blend(x0, y0, x1 - x0, y1 - y0, col_sel, 70);
         gfx_frame(x0, y0, x1 - x0, y1 - y0, col_sel);
     }
-    if (fm_items_n == 0) gfx_text(g.view_x + 12, g.view_y + 10, "(this folder is empty)", col_text_dim, gfx_none);
+    if (fm_items_n == 0) gfx_text(g.view_x + 12, g.view_y + 10, w->find[0] ? "(nothing here has that in its name)" : "(this folder is empty)", col_text_dim, gfx_none);
     gfx_clip_pop();
 
     // scrollbar
@@ -1811,7 +1846,7 @@ static void draw_files(struct Win* w) {
             gfx_text(g.ox + 10, py + 8, b, 0xA02020, gfx_none);
             gfx_text(g.ox + 10 + gfx_text_w(b) + 16, py + 8, "enter = yes, esc = no", col_text_dim, gfx_none);
         } else {
-            const char* lab = w->prompt == pm_newdir ? "new folder:" : (w->prompt == pm_newfile ? "new file:" : "rename to:");
+            const char* lab = w->prompt == pm_newdir ? "new folder:" : (w->prompt == pm_newfile ? "new file:" : w->prompt == pm_find ? "find:" : "rename to:");
             int lw2 = gfx_text_w(lab);
             gfx_text(g.ox + 10, py + 8, lab, col_black, gfx_none);
             int fx = g.ox + 18 + lw2, fw = 11 * 8 + 12 + 20 * 8;
@@ -1823,7 +1858,7 @@ static void draw_files(struct Win* w) {
                 int tw = gfx_text(fx + 6, py + 8, w->pbuf, col_black, gfx_none);
                 if (((pit_ticks / 50) & 1) == 0) gfx_fill(fx + 6 + tw, py + 8, 2, 16, col_black);
                 gfx_clip_pop();
-                gfx_text(fx + fw + 10, py + 8, "enter = ok, esc = cancel", col_text_dim, gfx_none);
+                gfx_text(fx + fw + 10, py + 8, w->prompt == pm_find ? "esc = back to the folder" : "enter = ok, esc = cancel", col_text_dim, gfx_none);
             }
         }
     }
@@ -5142,7 +5177,7 @@ static void hx_show(struct Win* w, struct FSNode* f);
 static int dnd_on;                                    // the mouse moved far enough: it is a drag, not a click
 static struct FSNode* dnd_dir(struct Win* w) {        // the folder under the mouse in a file manager
     fm_validate(w);
-    fm_collect(w->dir);
+    fm_collect(w);
     struct fm_geo g;
     fm_layout(w, &g);
     if (g.tree_w && in_rect(mx, my, g.ox, g.body_y, g.tree_w - 4, g.body_h)) {
@@ -5202,7 +5237,7 @@ static void dnd_drop(void) {                          // the button was let go
     struct Win *from = &wins[drag_slot], *to; struct FSNode* dir = (void*)0;
     if (!from->used || from->type != win_files) return;
     fm_validate(from);
-    if (!dnd_on) { if (dnd_item->parent == from->dir) fm_select(from, dnd_item); inv_win(from); return; }   // just a click
+    if (!dnd_on) { if (dnd_item->mark & fm_bit(from)) fm_select(from, dnd_item); inv_win(from); return; }   // just a click
     inv_all();
     const char* what = dnd_what(&to, &dir);
     int n = fm_picked(from);
@@ -5226,7 +5261,7 @@ static void dnd_drop(void) {                          // the button was let go
 
 static void files_press(struct Win* w) {
     fm_validate(w);
-    fm_collect(w->dir);
+    fm_collect(w);
     struct fm_geo g;
     fm_layout(w, &g);
 
@@ -5282,7 +5317,7 @@ static void files_press(struct Win* w) {
 // the right button: what it is on becomes the selection, unless it is already part of it. 1 = the menu should open
 static int files_rpress(struct Win* w) {
     fm_validate(w);
-    fm_collect(w->dir);
+    fm_collect(w);
     struct fm_geo g;
     fm_layout(w, &g);
     if (w->prompt || !in_rect(mx, my, g.view_x, g.view_y, g.view_w, g.view_h)) return 0;
@@ -5296,7 +5331,7 @@ static int files_rpress(struct Win* w) {
 // the scrollbar thumb is being dragged, or a box
 static void files_drag(struct Win* w) {
     fm_validate(w);
-    fm_collect(w->dir);
+    fm_collect(w);
     struct fm_geo g;
     fm_layout(w, &g);
     if (drag == 5) {
@@ -5307,7 +5342,7 @@ static void files_drag(struct Win* w) {
         fm_box(w, &g, &x0, &y0, &x1, &y1);
         if (!(mkeys & 48)) fm_select(w, (void*)0);    // ctrl or shift: adds to what is selected
         for (int i = 0; i < fm_items_n; i++) {
-            int rx = g.view_x + (i % g.cols) * g.cell_w, ry = g.view_y + (i / g.cols) * g.row_h - w->scroll, in = w->fview ? 0 : 10;
+            int rx = g.view_x + (i % g.cols) * g.cell_w, ry = g.view_y + (i / g.cols) * g.row_h - w->scroll, in = fm_list(w) ? 0 : 10;
             if (rx + in >= x1 || rx + g.cell_w - in <= x0 || ry + in >= y1 || ry + g.row_h - in <= y0) continue;
             fm_items[i]->mark |= fm_bit(w);
             w->sel = w->anchor = fm_items[i]; w->sel_gen = w->sel->gen;
@@ -5329,19 +5364,21 @@ static void files_drag(struct Win* w) {
 
 static void files_key(struct Win* w, int k) {
     fm_validate(w);
-    fm_collect(w->dir);
+    fm_collect(w);
     struct fm_geo g;
     fm_layout(w, &g);
 
     if (w->prompt) {                                       // typing a name, or confirming a delete
-        if (k == 27) { w->prompt = pm_none; w->msg[0] = '\0'; return; }
+        if (k == 27) { if (w->prompt == pm_find) w->find[0] = '\0'; w->prompt = pm_none; w->msg[0] = '\0'; return; }
+        if (k == '\n' && w->prompt == pm_find) { w->prompt = pm_none; if (fm_items_n) fm_select(w, fm_items[0]); return; }
         if (k == '\n') { fm_commit(w); return; }
         if (w->prompt == pm_delete) return;
-        if (k == '\b') { if (w->plen > 0) w->pbuf[--w->plen] = '\0'; return; }
+        if (k == '\b' && w->plen > 0) w->pbuf[--w->plen] = '\0';
         if (k > 32 && k < 127 && w->plen < 31) {
             w->pbuf[w->plen++] = (char)k;
             w->pbuf[w->plen] = '\0';
         }
+        if (w->prompt == pm_find) { strcpy(w->find, w->pbuf); w->scroll = 0; }   // the list follows every key
         return;
     }
 
@@ -5360,9 +5397,10 @@ static void files_key(struct Win* w, int k) {
         case KEY_HOME:  ni = 0; break;
         case KEY_END:   ni = fm_items_n - 1; break;
         case '\n':      if (idx >= 0 && fm_picked(w) == 1) fm_open_item(w, fm_items[idx]); return;
-        case 27:        fm_select(w, (void*)0); return;
+        case wk_ctrl('f'): fm_do_button(w, 8); return;
+        case 27:        if (w->find[0]) fm_goto(w, w->dir); fm_select(w, (void*)0); return;
         case wk_ctrl('a'): if (fm_items_n) { w->anchor = fm_items[0]; fm_select_to(w, fm_items_n - 1); } return;
-        case '\b':      fm_do_button(w, 0); return;
+        case '\b':      if (w->find[0]) fm_goto(w, w->dir); else fm_do_button(w, 0); return;
         case KEY_DEL:   fm_do_button(w, 5); return;
         case wk_ctrl('c'): case wk_ctrl('x'): fm_copy(w, k == wk_ctrl('x')); return;
         case wk_ctrl('v'): fm_paste(w); return;
@@ -5869,7 +5907,7 @@ static void cal_draw(void) {
 
 // -- the right-click menu on the desktop
 static const char* const ctx_desk[] = { "open terminal", "file manager", "photos", "change wallpaper", "cat wallpaper", "tile windows", "task manager" };
-static const char* const ctx_files[] = { "open", "cut", "copy", "paste", "rename", "delete", "new folder", "new file" };   // in a file manager
+static const char* const ctx_files[] = { "open", "cut", "copy", "paste", "rename", "delete", "new folder", "new file", "go to its folder" };   // in a file manager
 enum { ctx_w = 200, ctx_ih = 26 };
 static const char* const* ctx_lbl = ctx_desk;
 static int ctx_on, ctx_x, ctx_y, ctx_sel = -1, ctx_n, ctx_slot;   // ctx_slot: the file manager it is for, or -1
@@ -5883,6 +5921,7 @@ static int ctx_can(int i) {                           // is choice i possible ri
         case 3: return fclip_n && vfs_can_write(w->dir);
         case 4: return fm_btn_enabled(w, 4);
         case 5: return fm_btn_enabled(w, 5);
+        case 8: return w->find[0] && fm_picked(w) == 1;
         default: return fm_btn_enabled(w, 2);
     }
 }
@@ -5921,6 +5960,7 @@ static void ctx_do(int i) {
         if (i == 0) { if (fm_picked(w) == 1) fm_open_item(w, fm_pick[0]); }
         else if (i == 1 || i == 2) fm_copy(w, i == 1);
         else if (i == 3) fm_paste(w);
+        else if (i == 8) { if (fm_picked(w) == 1) { struct FSNode* f = fm_pick[0]; fm_goto(w, f->parent); fm_select(w, f); fm_reveal(w); } }
         else fm_do_button(w, i == 6 ? 2 : i == 7 ? 3 : i);
         return;
     }

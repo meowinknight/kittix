@@ -261,7 +261,8 @@ until you log out.
 
 ### file manager (F12, or the folder launcher)
 
-folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view, hex.
+folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view, hex, find.
+find (ctrl+f) lists everything with those letters in its name, in this folder and all folders below it, as you type.
 ctrl + click, shift + click, a box drawn around files, ctrl+a or shift + arrows select several; esc selects none.
 ctrl+c, ctrl+x and ctrl+v copy, cut and paste files and whole folders between folders and windows (a name that is
 taken gets a number: `a-2.txt`), and so does the right-click menu; pasted into a text window they are paths.
