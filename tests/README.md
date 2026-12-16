@@ -148,6 +148,12 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | browser: page selected by mouse and ctrl+a, links as text, cut and paste in a form field, address copied | pass |
 | hex viewer and ide path boxes: cut in one, pasted in the other | pass |
 
+### ide (from 1.1.12)
+
+| what | result |
+|---|---|
+| find and replace: one, all (also with a longer text that contains the old one), undone in one step, capitals count, not found | pass (1.1.12) |
+
 ### ide and hex viewer (1.0.7)
 
 | test | result |

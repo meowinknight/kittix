@@ -6868,8 +6868,9 @@ static void hex_key(struct Win* w, int k) {
 enum { ide_bar = 34, ide_outh = 96, ide_foot = 22, ide_gut = 48, ide_max = 1 << 20, ide_undo_n = 1 << 16 };
 static char* ide_t; static int ide_n, ide_cap;        // the text
 static int ide_cur, ide_top, ide_left, ide_want;      // cursor, first line and column shown, the column up / down aim for
-static char ide_path[100], ide_open_path[100], ide_find[64];   // the path box, the file being edited, the find box
-static int ide_focus;                                 // keys go to: 0 the text, 1 the path box, 2 the find box
+static char ide_path[100], ide_open_path[100], ide_find[64], ide_repl[64];   // the path box, the file being edited, the find and replace boxes
+static int ide_focus;                                 // keys go to: 0 the text, 1 the path box, 2 the find box, 3 the replace box
+static int ide_rep;                                   // find and replace is open (ctrl+h): capitals count then
 static int ide_dirty, ide_sure, ide_run, ide_errline; // ide_sure: asked once about losing changes
 static char ide_out[4096], ide_msg[96]; static int ide_on, ide_user = -1;   // ide_user: whose text this is
 static struct { int pos; char c, ins; uint16_t grp; } ide_un[ide_undo_n]; static int ide_un_n; static uint16_t ide_grp;
@@ -7049,17 +7050,47 @@ static void ide_built(struct Win* w, const char* r) {
     for (const char* p = ide_out + pl + 1; *p >= '0' && *p <= '9' && line < 1000000; p++) line = line * 10 + *p - '0';
     if (line) { ide_cur = ide_line_start(line - 1); ide_want = ide_focus = 0; ide_errline = line; ide_see(w); }
 }
+static int ide_match(int p) {                         // is what we look for at p?
+    int k = 0;
+    while (ide_find[k] && p + k < ide_n && (ide_rep ? ide_t[p + k] == ide_find[k] : lc(ide_t[p + k]) == lc(ide_find[k]))) k++;
+    return k && !ide_find[k];
+}
 static void ide_find_next(struct Win* w, int from) {
-    int l = (int)strlen(ide_find);
-    if (!l) return;
+    if (!ide_find[0]) return;
     for (int i = 0; i < ide_n; i++) {
-        int p = (from + i) % ide_n, k = 0;
-        while (k < l && p + k < ide_n && lc(ide_t[p + k]) == lc(ide_find[k])) k++;
-        if (k < l) continue;
+        int p = (from + i) % ide_n;
+        if (!ide_match(p)) continue;
         ide_cur = p; ide_want = p - ide_bol(p); ide_see(w); ide_msg[0] = 0;
         return;
     }
     strcpy(ide_msg, "not found");
+}
+static int ide_replace(int p) {                       // the match at p. 0 = no room
+    int l = (int)strlen(ide_find), r = (int)strlen(ide_repl);
+    if (!ide_room(ide_n - l + r)) { strcpy(ide_msg, "the file is too big"); return 0; }
+    ide_cut(p, p + l); ide_cur = p;                   // ide_cut leaves the cursor there
+    if (r) ide_puts(ide_repl, r);
+    return 1;
+}
+static void ide_replace_all(struct Win* w) {          // one undo step
+    int l = (int)strlen(ide_find), n = 0, back = ide_cur, k = 0;
+    if (!l) return;
+    for (int p = 0; p < ide_n; ) if (ide_match(p)) { n++; p += l; } else p++;
+    int big = n > ide_undo_n / 2 / (l + (int)strlen(ide_repl));   // the undo list would lose the first ones
+    ide_grp++;
+    for (int p = 0; p < ide_n; ) {
+        if (!ide_match(p)) { p++; continue; }
+        if (!ide_replace(p)) break;
+        k++; p = ide_cur;
+    }
+    if (big) ide_un_n = 0;
+    ide_cur = back > ide_n ? ide_n : back;
+    ide_want = ide_cur - ide_bol(ide_cur); ide_see(w);
+    if (k < n) return;                                // it said why
+    int m = 0;
+    ide_msg[0] = 0;
+    if (!n) { strcpy(ide_msg, "not found"); return; }
+    sb_str(ide_msg, &m, "replaced "); sb_num(ide_msg, &m, (uint32_t)n); sb_str(ide_msg, &m, big ? ", too many to undo" : ", ctrl+z takes it back");
 }
 
 static const char* const ide_btns[3] = { "save", "build", "run" };
@@ -7096,7 +7127,8 @@ static void draw_ide(struct Win* w) {
     int y0 = oy + ide_bar + 4, line = 0, col = 0, in = code, from = 0, cl = ide_line_at(ide_cur);   // from: where it began
     char quote = 0;
     uint32_t c = 0;
-    int sa = 0, sb = 0;
+    int sa = 0, sb = 0, hl = 0;
+    uint32_t hc = 0;
     sel_get(w, &sa, &sb);
     gfx_clip_push(ox, oy + ide_bar + 1, cw, rows * 16 + 6);
     for (int i = 0; i <= ide_n && line < ide_top + rows; i++) {
@@ -7108,6 +7140,8 @@ static void draw_ide(struct Win* w) {
             sb_num(num, &k, (uint32_t)line + 1);
             gfx_text_mono(ox + ide_gut - 12 - 8 * k, y, num, line == cl ? 0xC6C6C6 : 0x6A6A6A, gfx_none);
         }
+        if (ide_focus >= 2 && vis && ide_match(i)) { hl = i + (int)strlen(ide_find); hc = i == ide_cur ? 0x9E6A03 : 0x4B3A16; }   // all the matches show
+        if (i < hl && vis && col >= ide_left && col - ide_left < cols) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 8, 16, hc);
         if (i >= sa && i < sb && vis && col >= ide_left) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 8, 16, 0x264F78);
         if (i == ide_cur && vis && !ide_focus && blink && col >= ide_left) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 2, 16, col_white);
         if (i == ide_n) break;
@@ -7134,7 +7168,7 @@ static void draw_ide(struct Win* w) {
     gfx_fill(ox, py, cw, ide_outh, 0x181818);
     gfx_hline(ox, py, cw, 0x333333);
     gfx_clip_push(ox + 8, py, cw - 16, ide_outh);
-    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+o open  ctrl+x/c/v cut, copy, paste", 0x7A7A7A, gfx_none);
+    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+h replace  ctrl+o open  ctrl+x/c/v cut, copy, paste", 0x7A7A7A, gfx_none);
     for (const char* p = ide_out; *p && lines < 5; lines++) {
         int k = 0;
         while (p[k] && p[k] != '\n' && k < 150) { t[k] = p[k]; k++; }
@@ -7145,12 +7179,13 @@ static void draw_ide(struct Win* w) {
     gfx_clip_pop();
     // status line
     int sy = oy + ch - ide_foot;
-    gfx_fill(ox, sy, cw, ide_foot, ide_focus == 2 ? 0x3A3A3A : 0x2B2B2B);
+    gfx_fill(ox, sy, cw, ide_foot, ide_focus >= 2 ? 0x3A3A3A : 0x2B2B2B);
     n = 0; t[0] = 0;
     sb_str(t, &n, "line "); sb_num(t, &n, (uint32_t)cl + 1); sb_str(t, &n, ", column "); sb_num(t, &n, (uint32_t)(ide_cur - ide_bol(ide_cur)) + 1);
     gfx_text(ox + cw - 10 - gfx_text_w(t), sy + 3, t, col_bar_text, gfx_none);
     n = 0; t[0] = 0;
-    if (ide_focus == 2) { sb_str(t, &n, "find: "); sb_str(t, &n, ide_find); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, "(enter: next, esc: done)"); }
+    if (ide_focus == 2) { sb_str(t, &n, "find: "); sb_str(t, &n, ide_find); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, ide_rep ? "(enter: next, tab: replace with)" : "(enter: next, esc: done)"); }
+    if (ide_focus == 3) { sb_str(t, &n, "replace with: "); sb_str(t, &n, ide_repl); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, "(enter: this one, ctrl+h: all)"); }
     sb_str(t, &n, ide_msg);
     gfx_text(ox + 10, sy + 3, t, col_bar_text, gfx_none);
 }
@@ -7179,12 +7214,18 @@ static void ide_key(struct Win* w, int k) {
     if (k == wk_ctrl('b')) { ide_build(w, 0); return; }
     if (k == wk_ctrl('r')) { ide_build(w, 1); return; }
     if (k == wk_ctrl('o')) { ide_focus = 1; ide_path[0] = 0; return; }
-    if (k == wk_ctrl('f')) { ide_focus = 2; ide_find[0] = 0; return; }
+    if (k == wk_ctrl('f')) { ide_focus = 2; ide_rep = 0; ide_find[0] = 0; return; }
+    if (k == wk_ctrl('h')) { if (ide_focus == 3) ide_replace_all(w); else { ide_focus = ide_focus == 2 && ide_find[0] ? 3 : 2; ide_rep = 1; } return; }
     if (k == wk_ctrl('z')) { ide_undo(); ide_want = ide_cur - ide_bol(ide_cur); ide_see(w); return; }
     if (ide_focus) {                                  // typing in the path or the find box
-        char* b = ide_focus == 1 ? ide_path : ide_find;
+        char* b = ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_find;
         int l = (int)strlen(b), max = ide_focus == 1 ? 98 : 62;
         if (k == 27) { if (ide_focus == 1) strcpy(ide_path, ide_open_path); ide_focus = 0; }
+        else if (k == '\t') { if (ide_focus >= 2 && ide_rep) ide_focus ^= 1; }
+        else if (k == '\n' && ide_focus == 3) {        // this one, and on to the next
+            if (ide_match(ide_cur)) { ide_grp++; if (!ide_replace(ide_cur)) return; }
+            ide_find_next(w, ide_cur);
+        }
         else if (k == '\n') { if (ide_focus == 1) ide_enter_path(); else ide_find_next(w, ide_cur + 1); }
         else if (k == '\b') { if (l) b[l - 1] = 0; }
         else if (k >= 32 && k < 127 && l < max) { b[l] = (char)k; b[l + 1] = 0; if (ide_focus == 2) ide_find_next(w, ide_cur); }
@@ -7310,7 +7351,7 @@ static char* clip_box(struct Win* w) {                // the text of the one-lin
         case win_term: case win_hex: return w->line;
         case win_files: return w->prompt && w->prompt != pm_delete ? w->pbuf : 0;
         case win_pkgs: return pk_find;
-        case win_ide: return ide_focus == 1 ? ide_path : ide_find;
+        case win_ide: return ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_find;
         case win_web: return web_finding ? web_find : web_focus == -1 ? web_addr : web_focus >= 0 && web_focus < web_nctls ? web_fval[web_focus] : 0;
         case win_calc: if (c_err) return 0; c_fmt(c_cur, 0, num); return num;
         default: return 0;

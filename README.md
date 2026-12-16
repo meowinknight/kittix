@@ -217,7 +217,7 @@ https:// encrypts it.
 
 applications > ide, or double-click a `.c` or `.h` file: a code editor for c with line numbers, colours,
 auto-indent, undo and find. **run** saves, compiles with `cc` and starts the program in a terminal; if there is
-an error, the cursor goes to its line. keys: ctrl+s save, ctrl+b build, ctrl+r run, ctrl+z undo, ctrl+f find,
+an error, the cursor goes to its line. keys: ctrl+s save, ctrl+b build, ctrl+r run, ctrl+z undo, ctrl+f find, ctrl+h find and replace,
 ctrl+o open (type a path, enter; a new name makes a new file). closing the window keeps the text. one file at
 a time. (in the text console, `viw` is the editor.)
 

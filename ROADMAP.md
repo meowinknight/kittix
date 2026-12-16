@@ -12,7 +12,7 @@ stage 1 happens in the 1.x releases, and finishing it makes 2.0. stage 6 is what
 | 5 | 5.0 -> 6.0 | browser | 10 |
 | 6 | 6.0 and later | general polish | 9 |
 
-a ticked box is done. "today" says what kittix 1.1.11 already has of an item.
+a ticked box is done. "today" says what kittix 1.1.12 already has of an item.
 
 ## 1.0 -> 2.0: everyday desktop comfort
 
@@ -32,7 +32,7 @@ a ticked box is done. "today" says what kittix 1.1.11 already has of an item.
 
 - [x] clipboard in the ide: 1.1.1, with the one from stage 1
 - [ ] several open files, in tabs
-- [ ] find and replace. today: find
+- [x] find and replace: 1.1.12
 - [ ] better compiler diagnostics
 - [ ] code completion
 - [ ] project folders and build configurations
