@@ -167,6 +167,12 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | hex viewer: open by path, by double-click, jump to an offset, bad offset, end of file, click a byte | pass |
 | packages window: scroll to the end, then install clicks the right row | pass |
 
+### mouse acceleration (1.1.20)
+
+| test | result |
+|---|---|
+| control center > display: acceleration on, then 60 counts in steps of 10 (ps/2 mouse in qemu) | 210 pixels instead of 120 |
+
 ### git (1.1.19)
 
 `programs/git.c` was also built on windows against a small stand-in for `kittix.h`, to compare it with the real git.

@@ -3,7 +3,7 @@
 #include "io.h"
 extern int wm_mouse, wm_phone;          // a mouse is there; how often a phone connected
 int  wm_mode(int w, int h);             // 1 = the screen is w x h now
-void wm_pointer(int shape, int speed);  // -1 = keep
+void wm_pointer(int shape, int speed, int ac);  // -1 = keep
 void wm_calls_open(void);
 void wm_calls_close(void);
 void wm_service(void);                  // answers prog_req

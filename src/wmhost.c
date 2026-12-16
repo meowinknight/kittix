@@ -11,7 +11,7 @@
 
 enum { ev_max = 128, ev_keep = 32 };                  // ev_keep: room text leaves free for keys and the rest
 int wm_mouse, wm_phone;
-static int mx, my, btn, shape, speed;                 // the pointer
+static int mx, my, btn, shape, speed, accel;                 // the pointer
 static struct wm_event ev[ev_max];
 static int ev_head, ev_n;
 static struct { int own, w, h, paint, ended, mx, my, mb; const uint32_t* px; } cl[PROG_MAX];   // the programs it started
@@ -200,7 +200,8 @@ int wm_mode(int w, int h) {
     gfx_cursor(mx, my, shape);
     return 1;
 }
-void wm_pointer(int s, int sp) {
+void wm_pointer(int s, int sp, int ac) {
+    if (ac == 1 || ac == 2) accel = ac - 1;
     if (sp >= 1 && sp <= 10) speed = sp;
     if (s >= 0 && s < cur_shapes && s != shape) gfx_cursor(mx, my, shape = s);
 }
@@ -253,7 +254,9 @@ static void host_run(struct FSNode* f, const char* name, const char* args, int w
         }
         struct mouse_evt m;
         while (input_mouse(&m)) {
-            fx += m.dx * speed; fy += m.dy * speed;   // speed is in half pixels per count
+            int far = (m.dx < 0 ? -m.dx : m.dx) + (m.dy < 0 ? -m.dy : m.dy), up = accel && far > 4 ? far - 4 : 0;
+            if (up > 16) up = 16;                     // acceleration: slow moves stay exact, fast ones go up to 3 times as far
+            fx += m.dx * speed * (8 + up) / 8; fy += m.dy * speed * (8 + up) / 8;   // speed is in half pixels per count
             pointer_to(mx + fx / 2, my + fy / 2, m.buttons, m.dz);
             fx %= 2; fy %= 2;
         }
@@ -308,6 +311,7 @@ static void start(struct FSNode* f, const char* name, const char* args, int w, i
     struct FSNode* c = vfs_lookup("/etc/wm.conf");
     const char* d = c && !c->is_dir ? c->data : "";
     speed = conf_get(d, "mouse_speed", 1, 10, 4);
+    accel = conf_get(d, "mouse_accel", 0, 1, 0);
     if (!w) { w = conf_get(d, "width", 640, 4096, 1024); h = conf_get(d, "height", 480, 4096, 768); }
     host_run(f, name, args, w, h);
 }

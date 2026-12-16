@@ -19,7 +19,7 @@ uint32_t os_ticks(void);
 #define pit_ticks os_ticks()                // since the kernel started
 #define PIT_HZ 100
 int  os_login(const char* name, const char* pw);   // 1 = logged in
-void os_speed(int mouse_speed);
+void os_speed(int mouse_speed, int accel);
 int  os_event(struct wm_event* e, int ms);  // 1 = got one, waits up to ms
 long long js_host_now_ms(void);
 

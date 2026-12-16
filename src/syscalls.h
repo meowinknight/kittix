@@ -29,7 +29,7 @@ enum {
     // calls at the end of this list: kernel and desktop are updated separately
     SYS_WM_MEM = 21,     // () -> bytes of extra memory at WM_MEM_AT, zeroed
     SYS_WM_MODE = 22,    // (width, height, 1 = only ask) -> 0, -1 = the display can't
-    SYS_WM_POINTER = 23, // (shape WP_..., speed 1..10)            -1 = as it is
+    SYS_WM_POINTER = 23, // (shape WP_..., speed 1..10, acceleration 1 = off, 2 = on)   -1 (acceleration: 0) = as it is
     SYS_WM_LOGIN = 24,   // (name, password) -> 0, -1 = wrong. until somebody is logged in, files, programs and the network are refused
     SYS_WM_INFO = 25,    // (struct wm_info*)
     SYS_WM_SHELL = 26,   // (command line, out, max)               runs it in the kernel's shell; its text goes to out, 0-terminated

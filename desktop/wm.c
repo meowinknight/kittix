@@ -193,6 +193,7 @@ static int drag_ox, drag_oy, drag_ow, drag_oh, drag_mx, drag_my;
 static uint32_t last_click_tick = 0;
 static int last_click_kind = 0, last_click_id = -1;
 static int sel_icon = -1;         // selected desktop icon
+static int mouse_accel;           // fast moves go further; saved too
 static int mouse_speed = 4;       // pointer moves speed/2 pixels per mouse count (1..10); saved in /etc/wm.conf
 
 // dirty rectangle (what needs repainting)
@@ -290,6 +291,7 @@ static void wm_conf_load(void) {
     int n = sys3(SYS_READFILE, (int)"/etc/wm.conf", (int)d, sizeof d - 1), k = 0;
     d[n > 0 ? n : 0] = 0;
     for (const char* l = d; *l; ) {
+        if (!strncmp(l, "mouse_accel=", 12)) mouse_accel = l[12] == '1';
         if (!strncmp(l, "mouse_speed=", 12)) { mouse_speed = 0; for (l += 12; *l >= '0' && *l <= '9' && mouse_speed < 100; l++) mouse_speed = mouse_speed * 10 + (*l - '0'); }
         else if (!strncmp(l, "wallpaper=", 10)) for (l += 10; *l && *l != '\n' && k < 63; ) wall_photo[k++] = *l++;
         else if (!strncmp(l, "window=", 7)) {
@@ -320,6 +322,7 @@ static void wm_conf_save(void) {
     static char d[2048]; int n = 0;                   // each line gets its own sb_ buffer: those stop at 79 characters
     char t[80]; int k;
 #define cf_line(...) do { k = 0; t[0] = 0; __VA_ARGS__; memcpy(d + n, t, (size_t)k); n += k; d[n++] = '\n'; } while (0)
+    cf_line(sb_str(t, &k, "mouse_accel="); sb_num(t, &k, (uint32_t)mouse_accel));
     cf_line(sb_str(t, &k, "mouse_speed="); sb_num(t, &k, (uint32_t)mouse_speed));
     cf_line(sb_str(t, &k, "width="); sb_num(t, &k, (uint32_t)gfx_w));
     cf_line(sb_str(t, &k, "height="); sb_num(t, &k, (uint32_t)gfx_h));
@@ -334,7 +337,7 @@ static void wm_conf_save(void) {
         cf_line(sb_str(t, &k, "window="); for (int q = 0; q < 6; q++) { if (q) sb_str(t, &k, " "); sb_num(t, &k, (uint32_t)v[q]); });
     }
     sys3(SYS_WRITEFILE, (int)"/etc/wm.conf", (int)d, n);
-    os_speed(mouse_speed);
+    os_speed(mouse_speed, mouse_accel);
 }
 
 static void sb_num2(char* b, int* n, uint32_t v) {
@@ -770,10 +773,10 @@ static void res_btn_pos(const struct Win* w, int i, int* x, int* y) {
     *y = cl_y(w) + 44 + 172 + (i / res_cols) * (res_btn_h + 8);
 }
 
-// display page: the mouse speed "-" (i = 0) and "+" (i = 1) buttons
+// display page: the mouse speed "-" (i = 0) and "+" (i = 1) buttons, and acceleration (i = 2)
 static void spd_btn_pos(const struct Win* w, int i, int* x, int* y) {
     int side = cl_w(w) >= 380 ? cc_side_w : 0;
-    *x = cl_x(w) + side + 14 + 120 + i * 84;
+    *x = cl_x(w) + side + 14 + 120 + (i == 2 ? 120 : i * 84);
     *y = cl_y(w) + 44 + 118;
 }
 
@@ -895,6 +898,9 @@ static void draw_info(struct Win* w) {
             gfx_bevel(bx, by, 24, 20, col_hi, col_dk);
             gfx_text(bx + 8, by + 2, i ? "+" : "-", col_black, gfx_none);
         }
+        { int bx, by; spd_btn_pos(w, 2, &bx, &by);
+          gfx_fill(bx, by, 120, 20, col_face); gfx_bevel(bx, by, 120, 20, col_hi, col_dk);
+          gfx_text(bx + 8, by + 2, mouse_accel ? "acceleration: on" : "acceleration: off", col_black, gfx_none); }
         n = 0; b[0] = '\0'; sb_num(b, &n, (uint32_t)mouse_speed);
         { int bx, by; spd_btn_pos(w, 0, &bx, &by); gfx_text(bx + 42 - gfx_text_w(b) / 2, by + 2, b, col_black, gfx_none); }
         gfx_text(px, ty + 150, "change resolution (click one):", col_black, gfx_none);
@@ -5576,11 +5582,11 @@ static void window_press(int slot) {
                 res_btn_pos(w, i, &bx, &by);
                 if (in_rect(mx, my, bx, by, res_btn_w, res_btn_h)) { wm_set_res(res_modes[i][0], res_modes[i][1]); return; }
             }
-            for (int i = 0; i < 2; i++) {                    // mouse speed - / +
+            for (int i = 0; i < 3; i++) {                    // mouse speed - / +, acceleration
                 int bx, by;
                 spd_btn_pos(w, i, &bx, &by);
-                if (!in_rect(mx, my, bx, by, 24, 20)) continue;
-                mouse_speed += i ? 1 : -1;
+                if (!in_rect(mx, my, bx, by, i == 2 ? 120 : 24, 20)) continue;
+                if (i == 2) mouse_accel ^= 1; else mouse_speed += i ? 1 : -1;
                 if (mouse_speed < 1) mouse_speed = 1;
                 if (mouse_speed > 10) mouse_speed = 10;
                 wm_conf_save();

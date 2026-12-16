@@ -34,7 +34,7 @@ void gfx_present(int x, int y, int w, int h) {
 }
 static int pointer = cur_arrow;
 void gfx_cursor(int shape) { if (shape != pointer) sys3(SYS_WM_POINTER, pointer = shape, -1, 0); }
-void os_speed(int mouse_speed) { sys3(SYS_WM_POINTER, -1, mouse_speed, 0); }
+void os_speed(int mouse_speed, int accel) { sys3(SYS_WM_POINTER, -1, mouse_speed, accel + 1); }
 
 // ---- libc-ish
 int strcmp(const char* a, const char* b) { while (*a && *a == *b) { a++; b++; } return (unsigned char)*a - (unsigned char)*b; }

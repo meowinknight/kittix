@@ -185,7 +185,7 @@ void wm_service(void) {
     switch (n) {
         case SYS_WM_MEM: ret = (int)prog_wm_mem; break;
         case SYS_WM_MODE: ret = (int)a > 0 && (int)b > 0 && (c ? gfx_mode_ok((int)a, (int)b) : wm_mode((int)a, (int)b)) ? 0 : -1; break;
-        case SYS_WM_POINTER: wm_pointer((int)a, (int)b); ret = 0; break;
+        case SYS_WM_POINTER: wm_pointer((int)a, (int)b, (int)c); ret = 0; break;
         case SYS_WM_LOGIN: { const char* u = prog_str(a), *p = prog_str(b); if (u && p && strlen(u) < 32 && strlen(p) < 64) ret = login(u, p); break; }
         case SYS_WM_INFO: { struct wm_info* o = prog_mem(a, sizeof *o); if (o) { info(o); ret = 0; } break; }
         case SYS_WM_SHELL: {
