@@ -49,7 +49,7 @@ enum {
     icon_x = 44, icon_y0 = desk_y + 20, icon_pitch = 100,
     desk_icons = 8,            // on the desktop (the taskbar has no room for the browser and games)
 
-    cc_pages = 5,
+    cc_pages = 6,
     cc_side_w = 160
 };
 
@@ -238,6 +238,38 @@ static void sb_num(char* b, int* n, uint32_t v) {
     b[*n] = '\0';
 }
 
+// ---------------------------------------------------------------- keyboard shortcuts
+// what a key does is chosen in the control center; only the ones that were changed are saved ("key=number code")
+enum { ac_next = -1, ac_close = -2, ac_move = -3, ac_size = -4, ac_max = -5, ac_tile = -6, ac_menu = -7, keys_n = 18 };
+static const struct { const char* name; int does, def; } key_act[keys_n] = {   // does: an ac_, or the type of window to open
+    { "next window", ac_next, wk_f(1) }, { "close window", ac_close, wk_f(4) }, { "move window", ac_move, wk_f(5) },
+    { "resize window", ac_size, wk_f(6) }, { "maximize", ac_max, wk_f(7) }, { "tile windows", ac_tile, wk_f(8) },
+    { "applications", ac_menu, wk_f(11) }, { "terminal", win_term, wk_f(2) }, { "file manager", win_files, wk_f(12) },
+    { "control center", win_info, wk_f(3) }, { "notepad", win_note, wk_f(9) }, { "web browser", win_web, wk_ca('w') },
+    { "ide", win_ide, wk_ca('i') }, { "photos", win_photos, wk_ca('p') }, { "calculator", win_calc, wk_ca('c') },
+    { "task manager", win_tasks, wk_ca('t') }, { "packages", win_pkgs, wk_ca('k') }, { "hex viewer", win_hex, wk_ca('h') },
+};
+static int key_at[keys_n];                            // the key of each, -1 = none
+static int cc_grab = -1;                              // control center: the next key pressed becomes this one's
+static void keys_reset(void) { for (int i = 0; i < keys_n; i++) key_at[i] = key_act[i].def; }
+static int key_can(int k) { return (k >= wk_f(1) && k <= wk_f(12) && k != wk_f(10)) || (k >= wk_ca('a') && k <= wk_ca('z')); }   // f10 is the kernel's
+static void key_set(int i, int k) {                   // and whoever had that key loses it
+    for (int j = 0; j < keys_n; j++) if (j != i && k != -1 && key_at[j] == k) key_at[j] = -1;
+    key_at[i] = k;
+}
+static const char* key_name(int i) {
+    static char t[16];
+    int n = 0, k = key_at[i];
+    t[0] = 0;
+    if (k >= wk_ca('a')) { sb_str(t, &n, "ctrl+alt+"); t[n++] = (char)(k - wk_ca(0)); t[n] = 0; }
+    else if (k > 0) { sb_str(t, &n, "F"); sb_num(t, &n, (uint32_t)(k - wk_f(0))); }
+    return t;
+}
+static const char* key_for(int does) {                // the key that does it, "" = none
+    for (int i = 0; i < keys_n; i++) if (key_act[i].does == does) return key_name(i);
+    return "";
+}
+
 // ---------------------------------------------------------------- /etc/wm.conf
 // "mouse_speed=4\nwidth=1024\nheight=768\n". kittix storage saves it with every other file.
 // the kernel reads the first three itself, to open the screen; the desktop writes them
@@ -252,6 +284,7 @@ static const char* cf_num(const char* s, int* v) {    // the next number of a li
 }
 static void wm_conf_load(void) {
     static char d[2048];
+    keys_reset();
     int n = sys3(SYS_READFILE, (int)"/etc/wm.conf", (int)d, sizeof d - 1), k = 0;
     d[n > 0 ? n : 0] = 0;
     for (const char* l = d; *l; ) {
@@ -262,6 +295,11 @@ static void wm_conf_load(void) {
             l = cf_num(l + 7, &t);
             for (int i = 0; i < 5; i++) l = cf_num(l, &v[i]);
             if (t > 0 && t < 16 && v[2] >= win_min_w && v[3] >= win_min_h) { place[t].x = v[0]; place[t].y = v[1]; place[t].w = v[2]; place[t].h = v[3]; place[t].max = v[4] != 0; }
+        }
+        else if (!strncmp(l, "key=", 4)) {            // 0: no key
+            int i, c;
+            l = cf_num(cf_num(l + 4, &i), &c);
+            if (i < keys_n && (!c || key_can(c))) key_set(i, c ? c : -1);
         }
         else if (!strncmp(l, "icon=", 5)) {
             int i, x, y;
@@ -284,6 +322,8 @@ static void wm_conf_save(void) {
     cf_line(sb_str(t, &k, "width="); sb_num(t, &k, (uint32_t)gfx_w));
     cf_line(sb_str(t, &k, "height="); sb_num(t, &k, (uint32_t)gfx_h));
     if (wall_photo[0]) cf_line(sb_str(t, &k, "wallpaper="); sb_str(t, &k, wall_photo));
+    for (int i = 0; i < keys_n; i++)
+        if (key_at[i] != key_act[i].def) cf_line(sb_str(t, &k, "key="); sb_num(t, &k, (uint32_t)i); sb_str(t, &k, " "); sb_num(t, &k, key_at[i] > 0 ? (uint32_t)key_at[i] : 0));
     for (int i = 0; i < desk_icons; i++)
         if (icon_at[i].y) cf_line(sb_str(t, &k, "icon="); sb_num(t, &k, (uint32_t)i); sb_str(t, &k, " "); sb_num(t, &k, (uint32_t)icon_at[i].x); sb_str(t, &k, " "); sb_num(t, &k, (uint32_t)icon_at[i].y));
     for (int i = 1; i < 16; i++) {
@@ -714,7 +754,7 @@ static void note_button_rect(const struct Win* w, int* x, int* y) {
 }
 
 // ---------------------------------------------------------------- control center
-static const char* const cc_names[cc_pages] = { "information", "disks", "windows", "display", "about" };
+static const char* const cc_names[cc_pages] = { "information", "disks", "windows", "display", "shortcuts", "about" };
 
 // resolutions offered on the display page (the card must have enough video memory for them)
 static const int res_modes[][2] = { { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 1024 }, { 1600, 900 }, { 1920, 1080 } };
@@ -753,6 +793,11 @@ static void draw_logo(int x, int y) {
     gfx_text(x + 16, y + 70, "desktop environment", col_white, gfx_none);
 }
 
+// shortcuts page: two columns; number keys_n is the "defaults" button
+static void key_rect(const struct Win* w, int i, int* x, int* y, int* kw) {
+    int left = cl_x(w) + (cl_w(w) >= 380 ? cc_side_w : 0) + 14, half = (cl_x(w) + cl_w(w) - left - 8) / 2;
+    *x = left + (i < keys_n ? i / 9 * half : 0); *y = cl_y(w) + 44 + (i < keys_n ? i % 9 * 25 : 9 * 25 + 4); *kw = i < keys_n ? half - 8 : 90;
+}
 static void draw_info(struct Win* w) {
     int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w), ch = cl_h(w);
     int side = cw >= 380 ? cc_side_w : 0;
@@ -866,6 +911,23 @@ static void draw_info(struct Win* w) {
             gfx_text(bx + (res_btn_w - gfx_text_w(lab)) / 2, by + 4, lab,
                      cur ? col_white : (ok ? col_black : 0x9A9EA2), gfx_none);
         }
+    } else if (w->page == 4) {
+        int x, y, kw;
+        for (int i = 0; i < keys_n; i++) {
+            key_rect(w, i, &x, &y, &kw);
+            const char* k = cc_grab == i ? "press a key" : key_name(i);
+            gfx_fill(x, y, kw, 22, cc_grab == i ? col_blue : col_white);
+            gfx_bevel(x, y, kw, 22, col_lo, col_hi);
+            gfx_clip_push(x, y, kw, 22);
+            gfx_text(x + 6, y + 3, key_act[i].name, cc_grab == i ? col_white : col_black, gfx_none);
+            gfx_text(x + kw - 6 - gfx_text_w(k[0] ? k : "-"), y + 3, k[0] ? k : "-", cc_grab == i ? col_white : col_text_dim, gfx_none);
+            gfx_clip_pop();
+        }
+        key_rect(w, keys_n, &x, &y, &kw);
+        gfx_fill(x, y, kw, 22, col_face);
+        gfx_bevel(x, y, kw, 22, col_hi, col_dk);
+        gfx_text(x + (kw - gfx_text_w("defaults")) / 2, y + 3, "defaults", col_black, gfx_none);
+        gfx_text(x + kw + 10, y + 3, cc_grab >= 0 ? "F1 to F12, ctrl+alt+letter, del: none" : "click one to change its key", col_text_dim, gfx_none);
     } else {
         draw_logo(px, ty - 6);
         gfx_text(px, ty + 100, "kittix window manager", col_black, gfx_none);
@@ -2063,10 +2125,10 @@ static void draw_taskbar(int fi) {
 
 struct kitem { const char* label; const char* key; };
 static const struct kitem k_items[] = {
-    { "terminal", "F2" }, { "file manager", "F12" }, { "control center", "F3" }, { "notepad", "F9" }, { "web browser", "" }, { "snake", "" }, { "mines", "" }, { "photos", "" },
+    { "terminal", "" }, { "file manager", "" }, { "control center", "" }, { "notepad", "" }, { "web browser", "" }, { "snake", "" }, { "mines", "" }, { "photos", "" },
     { "calculator", "" }, { "task manager", "" }, { "packages", "" }, { "hex viewer", "" }, { "ide", "" },
     { (const char*)0, "" },
-    { "next window", "F1" }, { "tile windows", "F8" },
+    { "next window", "" }, { "tile windows", "" },
     { (const char*)0, "" },
     { "logout", "F10" },
 };
@@ -2096,7 +2158,14 @@ static void menu_apps_load(void) {
 }
 static int menu_n(void) { return k_items_n + ma_n; }
 static const char* menu_label(int i) { return i < k_apps_at ? k_items[i].label : i < k_apps_at + ma_n ? ma_name[i - k_apps_at] : k_items[i - ma_n].label; }
-static const char* menu_key(int i) { return i < k_apps_at ? k_items[i].key : i < k_apps_at + ma_n ? "" : k_items[i - ma_n].key; }
+static const char* menu_key(int i) {
+    if (i < desk_icons) return key_for(launcher_type[i]);
+    if (i < k_apps_at) return key_for(more_type[i - desk_icons]);
+    if (i >= k_apps_at + ma_n && k_items[i - ma_n].label) {
+        if (!strcmp(k_items[i - ma_n].label, "next window")) return key_for(ac_next);
+        if (!strcmp(k_items[i - ma_n].label, "tile windows")) return key_for(ac_tile);
+    }
+    return i < k_apps_at ? k_items[i].key : i < k_apps_at + ma_n ? "" : k_items[i - ma_n].key; }
 enum { menu_w = 240, menu_item_h = 26, menu_sep_h = 9, menu_pad = 5, menu_x = 2 };
 #define menu_top (taskbar_h + 2)
 
@@ -5488,6 +5557,14 @@ static void window_press(int slot) {
                 if (in_rect(mx, my, cl_x(w) + 4, cl_y(w) + 8 + i * 28, side - 10, 24)) { w->page = i; inv_win(w); }
             }
         }
+        cc_grab = -1;
+        if (w->page == 4) for (int i = 0; i <= keys_n; i++) {
+            int x, y, kw;
+            key_rect(w, i, &x, &y, &kw);
+            if (!in_rect(mx, my, x, y, kw, 22)) continue;
+            if (i < keys_n) cc_grab = i; else { keys_reset(); wm_conf_save(); }
+            inv_win(w);
+        }
         if (w->page == 3) {                                  // display page: resolution buttons
             for (int i = 0; i < res_n; i++) {
                 int bx, by;
@@ -5700,11 +5777,21 @@ static void wm_handle_key(int k) {
     if (k >= wk_print && k <= wk_print + 2) { shot_key(k - wk_print); return; }
     if (shot_area && k == 27) { shot_area = drag = 0; inv_all(); return; }
     if (drag == 6 && k == 27) { drag = 0; inv_all(); return; }
+    if (cc_grab >= 0) {                               // a new key for a shortcut
+        int i = cc_grab;
+        if (f >= 0 && wins[f].type == win_info) {
+            if (k == 27) cc_grab = -1;
+            else if (k == KEY_DEL || k == '\b' || key_can(k)) { key_set(i, key_can(k) ? k : -1); cc_grab = -1; wm_conf_save(); }
+            inv_win(&wins[f]);
+            return;
+        }
+        cc_grab = -1;
+    }
     if (extras_key(k)) return;                        // alt+tab, esc on a popup
     if (wm_menu) { wm_menu_key(k); return; }
 
     if (wm_mode != 0) {                               // keyboard move / resize
-        if (k == '\n' || k == 27 || k == wk_f(5) || k == wk_f(6)) { wm_mode = 0; return; }
+        if (k == '\n' || k == 27 || key_can(k)) { wm_mode = 0; return; }
         if (f < 0) { wm_mode = 0; return; }
         struct Win* w = &wins[f];
         int dx = ((k == KEY_RIGHT) - (k == KEY_LEFT)) * 8;
@@ -5723,20 +5810,20 @@ static void wm_handle_key(int k) {
     if (k >= wk_cf(1) && k <= wk_cf(win_desks)) { desk_switch(k - wk_cf(1)); return; }
     if (k >= wk_sf(1) && k <= wk_sf(win_desks)) { if (f >= 0) wins[f].desk = k - wk_sf(1); return; }
 
-    switch (k) {
-        case wk_f(1): wm_cycle(); return;
-        case wk_f(2): wm_new(win_term); return;
-        case wk_f(3): wm_new(win_info); return;
-        case wk_f(9): wm_new(win_note); return;
-        case wk_f(12): wm_new(win_files); return;
-        case wk_f(4): if (f >= 0) wm_close(f); return;
-        case wk_f(5): if (f >= 0) wm_mode = 1; return;
-        case wk_f(6): if (f >= 0) wm_mode = 2; return;
-        case wk_f(7): if (f >= 0) wm_toggle_max(&wins[f]); return;
-        case wk_f(8): wm_tile(); return;
-        case wk_f(11): wm_menu = 1; wm_menu_sel = 0; menu_apps_load(); return;
-        default: break;
+    for (int i = 0; i < keys_n; i++) {
+        if (key_at[i] != k) continue;
+        int does = key_act[i].does;
+        if (does > 0) wm_new(does);
+        else if (does == ac_next) wm_cycle();
+        else if (does == ac_tile) wm_tile();
+        else if (does == ac_menu) { wm_menu = 1; wm_menu_sel = 0; menu_apps_load(); }
+        else if (f < 0) return;
+        else if (does == ac_close) wm_close(f);
+        else if (does == ac_max) wm_toggle_max(&wins[f]);
+        else wm_mode = does == ac_move ? 1 : 2;
+        return;
     }
+    if (key_can(k)) return;                           // a shortcut nobody has: not for what is in the window
 
     if (f < 0 || clip_key(&wins[f], k)) return;
     int t = task_of(f);

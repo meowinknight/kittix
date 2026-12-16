@@ -159,6 +159,7 @@ int input_key(void) {
         }
         if (mk == 0x57) return wk_f(11);
         if (mk == 0x58) return wk_f(12);
+        if (ctrl && alt && kbd_map[mk] >= 'a' && kbd_map[mk] <= 'z') return wk_ca(kbd_map[mk]);
         if (ctrl && mk == 0x1F) return wk_ctrl_s;
         if (mk == 0x3A) { caps_lock = !caps_lock; continue; }
         if (ctrl && kbd_map[mk] >= 'a' && kbd_map[mk] <= 'z') return wk_ctrl(kbd_map[mk]);

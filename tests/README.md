@@ -135,6 +135,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | desktop icons: dragged, dropped on another one (lands beside it), kept after restarting the desktop, lined up again | pass (1.1.8) |
 | notifications: closed with the x, staying under the mouse, click opens packages, the list under the calendar and its clear | pass (1.1.9) |
 | screenshots: screen, window, box; opened from the notification and the file manager, listed in photos, used as wallpaper. the png writer was also run on the host and read back with python's zlib, checksums included | pass (1.1.10). print screen on a usb keyboard not tried |
+| shortcuts: ctrl+alt+c, terminal moved to ctrl+alt+x and F2 given to the ide, one cleared, the keys shown in the applications menu, kept after restarting the desktop, defaults | pass (1.1.11) |
 
 ### clipboard (1.1.1)
 

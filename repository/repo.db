@@ -1,5 +1,5 @@
 KREPO 1
-generated=1797456515
+generated=1797456693
 
 name=catfact
 version=1.1
@@ -38,12 +38,12 @@ size=6098
 sha256=d82ff8a6846b21a44974de59b3ad6e831c32997e44053118be8fcecb82b0c849
 
 name=desktop
-version=1.1.10
+version=1.1.11
 desc=the desktop: windows, files, web browser, editors, photos, games
 arch=i686
 depends=
-file=packages/desktop-1.1.10.kpkg
-size=1167182
-sha256=35d83d9dede5eef945e7ec58ed2b78b0089e41cd16c95b6a9a526c8ec658e87f
+file=packages/desktop-1.1.11.kpkg
+size=1170238
+sha256=08aa34cf99a920405995ad8d75e96bdaa82a03615981ca0e9812429ad52b18d4
 
-sig=cef4ac63096853737c22059d28a9216a4dbcf54d31d3ebefb4c674677afb9017056f802a70b8dd48e110a17815ccd8777703852bdcccd32b32c1019c8c20f2bc
+sig=d465843dbb216ec629877262359718cc7311b12fb6615710bc491cb6aec7bcf0d9397bf47e59d0c45d02eda739f2b09d6de666d2a650e5536530146d09f7eee3

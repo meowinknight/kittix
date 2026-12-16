@@ -281,7 +281,10 @@ double-click opens a folder, a `.c` file in the ide, a file that isn't text in t
 delete = delete (asks to confirm). deleting something other windows are using is safe: they fall back to `/` or
 show "(file was deleted)".
 
-### keyboard (still works)
+### keyboard
+
+the keys for windows and programs can be changed in control center > shortcuts (F1 to F12 except F10, or ctrl+alt and a
+letter). these are the ones it starts with:
 
 | key | action |
 |-----|--------|
@@ -294,6 +297,7 @@ show "(file was deleted)".
 | F7  | maximize / restore |
 | F8  | tile all windows on this desktop |
 | F11 | applications menu (up/down, enter, esc) |
+| Ctrl+Alt+W / I / P / C / T / K / H | web browser / ide / photos / calculator / task manager / packages / hex viewer |
 | Ctrl+F1..F4 | switch to desktop one..four |
 | Shift+F1..F4 | send the focused window to desktop one..four |
 | Print Screen | a screenshot, saved as `~/screenshot-1.png`; with Alt the window in front, with Shift a box drawn with the mouse |
