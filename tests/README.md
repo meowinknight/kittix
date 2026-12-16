@@ -153,6 +153,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | what | result |
 |---|---|
 | find and replace: one, all (also with a longer text that contains the old one), undone in one step, capitals count, not found | pass (1.1.12) |
+| tabs: three files, switching keeps text, cursor and undo, opening one that is open goes to its tab, closing with unsaved changes asks, a binary file is refused, the last tab closes the window, build in a second tab | pass (1.1.13) |
 
 ### ide and hex viewer (1.0.7)
 

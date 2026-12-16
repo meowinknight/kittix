@@ -6862,10 +6862,10 @@ static void hex_key(struct Win* w, int k) {
 
 // ---------------------------------------------------------------- ide
 // write c, build it with cc (programs/cc.c) and run it: line numbers, colours, undo, find, and a build
-// error puts the cursor on its line. one window; its text stays when the window closes, so nothing
+// error puts the cursor on its line. one window, a tab for each file; their text stays when the window closes, so nothing
 // unsaved is lost until another user opens it, or kittix stops. cc runs as a task (prog.c) whose output comes to ide_out.
-// shortcut: one file at a time, until it gets tabs. a tab in a file, or pasted, becomes 4 spaces.
-enum { ide_bar = 34, ide_outh = 96, ide_foot = 22, ide_gut = 48, ide_max = 1 << 20, ide_undo_n = 1 << 16 };
+// a tab in a file, or pasted, becomes 4 spaces.
+enum { ide_top_h = 34, ide_bar = 60, ide_outh = 96, ide_foot = 22, ide_gut = 48, ide_max = 1 << 20, ide_undo_n = 1 << 16 };
 static char* ide_t; static int ide_n, ide_cap;        // the text
 static int ide_cur, ide_top, ide_left, ide_want;      // cursor, first line and column shown, the column up / down aim for
 static char ide_path[100], ide_open_path[100], ide_find[64], ide_repl[64];   // the path box, the file being edited, the find and replace boxes
@@ -6874,6 +6874,46 @@ static int ide_rep;                                   // find and replace is ope
 static int ide_dirty, ide_sure, ide_run, ide_errline; // ide_sure: asked once about losing changes
 static char ide_out[4096], ide_msg[96]; static int ide_on, ide_user = -1;   // ide_user: whose text this is
 static struct { int pos; char c, ins; uint16_t grp; } ide_un[ide_undo_n]; static int ide_un_n; static uint16_t ide_grp;
+
+// the tabs. the one being edited lives in the variables above; the others wait here (ide_go swaps them)
+enum { ide_tabs_max = 8 };
+static struct { char* t; void* un; int n, cap, cur, top, left, want, dirty, errline, un_n; uint16_t grp; char path[100]; } ide_doc[ide_tabs_max];
+static int ide_tab, ide_tabs = 1;
+static void ide_stash(void) {
+    __typeof__(ide_doc[0])* d = &ide_doc[ide_tab];
+    d->t = ide_t; d->n = ide_n; d->cap = ide_cap; d->cur = ide_cur; d->top = ide_top; d->left = ide_left; d->want = ide_want;
+    d->dirty = ide_dirty; d->errline = ide_errline; d->grp = ide_grp;
+    strcpy(d->path, ide_open_path);
+    d->un = ide_un_n ? kmalloc((size_t)ide_un_n * sizeof *ide_un) : (void*)0;
+    d->un_n = d->un ? ide_un_n : 0;                   // out of memory: that file can't be undone any more
+    if (d->un) memcpy(d->un, ide_un, (size_t)ide_un_n * sizeof *ide_un);
+    ide_t = (void*)0; ide_n = ide_cap = ide_un_n = ide_cur = ide_top = ide_left = ide_want = ide_dirty = ide_errline = ide_focus = ide_sure = ide_on = 0;
+    ide_out[0] = ide_open_path[0] = ide_path[0] = 0;
+    if (sel_slot >= 0 && wins[sel_slot].type == win_ide) sel_slot = -1;
+}
+static void ide_fetch(int i) {
+    __typeof__(ide_doc[0])* d = &ide_doc[i];
+    ide_tab = i;
+    ide_t = d->t; ide_n = d->n; ide_cap = d->cap; ide_cur = d->cur; ide_top = d->top; ide_left = d->left; ide_want = d->want;
+    ide_dirty = d->dirty; ide_errline = d->errline; ide_grp = d->grp; ide_un_n = d->un_n;
+    strcpy(ide_open_path, d->path); strcpy(ide_path, d->path);
+    if (d->un) { memcpy(ide_un, d->un, (size_t)d->un_n * sizeof *ide_un); kfree(d->un); }
+    d->t = (void*)0; d->un = (void*)0;
+}
+static const char* ide_tab_path(int i) { return i == ide_tab ? ide_open_path : ide_doc[i].path; }
+static int ide_busy(void) {                           // a build tells about the file in front: no switching until it is done
+    for (int i = 0; i < win_max; i++) if (wins[i].used && wins[i].type == win_ide && task_of(i) >= 0) { strcpy(ide_msg, "wait for the build"); return 1; }
+    return 0;
+}
+static void ide_go(int i) { if (i != ide_tab && i < ide_tabs && !ide_busy()) { ide_stash(); ide_fetch(i); } }
+static void ide_drop(void) {                          // closes the tab in front, saved or not
+    kfree(ide_t); ide_t = (void*)0; ide_un_n = 0;
+    ide_stash();
+    for (int i = ide_tab; i < ide_tabs - 1; i++) ide_doc[i] = ide_doc[i + 1];
+    memset(&ide_doc[--ide_tabs], 0, sizeof ide_doc[0]);
+    if (ide_tabs) ide_fetch(ide_tab < ide_tabs ? ide_tab : ide_tabs - 1);
+    else { ide_tabs = 1; ide_tab = 0; }
+}
 
 static int ide_room(int n) {                          // room for n characters. 0 = too big or out of memory
     if (n < ide_cap) return 1;
@@ -6971,20 +7011,42 @@ static void ide_load(struct FSNode* f) {              // f: the file, or 0 for a
 }
 static int ide_ask(void) {                            // 1 = there are changes to lose, and we only just said so
     if (!ide_dirty || ide_sure) return 0;
-    ide_sure = 1; strcpy(ide_msg, "unsaved changes! ctrl+s saves them; do that again to throw them away");
+    ide_sure = 1; strcpy(ide_msg, "unsaved changes! ctrl+s saves them; close again to throw them away");
     return 1;
 }
+static void ide_show(const char* path, struct FSNode* f) {   // in the tab it has, or a new one. f: 0 = a file that isn't there yet
+    char p[100], said[96];
+    strcpy(p, path);
+    for (int i = 0; i < ide_tabs; i++) if (!strcmp(ide_tab_path(i), p)) { ide_focus = 0; ide_go(i); return; }
+    if (ide_busy()) return;
+    if (ide_tabs == ide_tabs_max) { strcpy(ide_msg, "8 files are open: close one first (ctrl+w)"); return; }
+    ide_stash();
+    ide_tab = ide_tabs++;
+    strcpy(ide_path, p);
+    ide_load(f);
+    if (ide_open_path[0]) return;
+    strcpy(said, ide_msg);                            // it could not be opened
+    ide_drop();
+    strcpy(ide_msg, said);
+}
 static void ide_open(struct FSNode* f) {              // from the file manager
+    char p[256];
     int s = wm_new(win_ide);
     if (s < 0) return;
-    char p[100];
     fm_path(f, p, sizeof p);
-    if (strcmp(p, ide_open_path) && !ide_ask()) { ide_sure = 0; ide_load(f); }
+    if (strlen(p) > 98) strcpy(ide_msg, "that path is too long"); else ide_show(p, f);
     inv_win(&wins[s]);
+}
+static void ide_close_tab(struct Win* w) {
+    if (ide_busy() || ide_ask()) return;
+    int last = ide_tabs == 1;
+    ide_drop();
+    if (last) wm_close((int)(w - wins));
 }
 static void ide_init(void) {                          // the window opened
     ide_focus = 0;
     if (ide_open_path[0] && ide_user == os.user) return;   // still has its text from last time
+    if (ide_open_path[0]) for (int n = ide_tabs; n > 0; n--) ide_drop();   // somebody else's
     ide_user = os.user; ide_dirty = ide_sure = 0;
     static const char hello[] = "// type here. ctrl+r builds and runs it.\nint main() {\n    print(\"hello from kittix!\\n\");\n    return 0;\n}\n";
     struct FSNode* f = vfs_lookup("~/main.c");
@@ -6997,9 +7059,11 @@ static void ide_enter_path(void) {
     if (!ide_path[0]) { strcpy(ide_path, ide_open_path); ide_focus = 0; return; }
     struct FSNode* f = vfs_lookup(ide_path);
     if (f && f->is_dir) { strcpy(ide_msg, "that is a folder"); return; }
-    if (ide_ask()) return;
-    ide_sure = 0;
-    ide_load(f);
+    char p[256];
+    if (f) fm_path(f, p, (int)sizeof p); else strcpy(p, ide_path);
+    if (strlen(p) > 98) { strcpy(ide_msg, "that path is too long"); return; }
+    strcpy(ide_path, ide_open_path);                  // of the tab we leave
+    ide_show(p, f);
 }
 static int ide_save(void) {
     struct FSNode* f = vfs_lookup(ide_open_path);
@@ -7107,6 +7171,7 @@ static uint32_t ide_word_col(const char* s, int n) {
         "open_window", "present", "mouse", "RGB", "strlen", "strcmp", "atoi", "readline", "fill_rect", "write", "exit", 0 };
     return s[0] >= '0' && s[0] <= '9' ? 0xB5CEA8 : ide_in(kw, s, n) ? 0x569CD6 : ide_in(lib, s, n) ? 0xDCDCAA : 0xD4D4D4;
 }
+static void ide_tab_rect(const struct Win* w, int i, int* x, int* tw) { *tw = (cl_w(w) - 20) / ide_tabs; if (*tw > 150) *tw = 150; *x = cl_x(w) + 10 + i * *tw; }
 static void draw_ide(struct Win* w) {
     int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w), ch = cl_h(w), rows = ide_rows(w), cols = ide_cols(w);
     int focused = wm_focus() == (int)(w - wins), blink = focused && ((pit_ticks / 50) & 1) == 0;
@@ -7115,12 +7180,28 @@ static void draw_ide(struct Win* w) {
     // the path box and the buttons
     ide_btn(w, 0, &bx, &by);
     gfx_rrect16((ox + 10) * 16, by * 16, (bx - ox - 18) * 16, 24 * 16, 12 * 16, 0x2A2A2A, ide_focus == 1 ? 0x666666 : 0x3A3A3A, 256, 16);
-    gfx_clip_push(ox + 20, oy, bx - ox - 38, ide_bar);
+    gfx_clip_push(ox + 20, oy, bx - ox - 38, ide_top_h);
     t[0] = 0; sb_str(t, &n, ide_path); if (ide_dirty && ide_focus != 1) sb_str(t, &n, "  (not saved)");
     gfx_text(ox + 22, oy + 9, t, col_white, gfx_none);
     if (ide_focus == 1 && blink) gfx_fill(ox + 23 + gfx_text_w(ide_path), oy + 10, 2, 15, col_white);
     gfx_clip_pop();
     for (int i = 0; i < 3; i++) { ide_btn(w, i, &bx, &by); pk_button(bx, by, 66, ide_btns[i], i == 2 ? 0x2E8B3C : 0x3A3A3A); }
+    for (int i = 0; i < ide_tabs; i++) {              // the tabs: file name, a dot when not saved, x
+        int tx, tw;
+        const char *p = ide_tab_path(i), *name = p;
+        for (const char* q = p; *q; q++) if (*q == '/') name = q + 1;
+        ide_tab_rect(w, i, &tx, &tw);
+        gfx_fill(tx, oy + ide_top_h, tw - 2, ide_bar - ide_top_h, i == ide_tab ? 0x333333 : 0x262626);
+        if (i == ide_tab) gfx_fill(tx, oy + ide_top_h, tw - 2, 2, col_accent);
+        gfx_clip_push(tx + 4, oy + ide_top_h, tw - 24, ide_bar - ide_top_h);
+        n = 0; t[0] = 0;
+        if (i == ide_tab ? ide_dirty : ide_doc[i].dirty) sb_str(t, &n, "* ");
+        sb_str(t, &n, name);
+        gfx_text(tx + 8, oy + ide_top_h + 6, t, i == ide_tab ? col_white : 0x9A9A9A, gfx_none);
+        gfx_clip_pop();
+        gfx_text(tx + tw - 16, oy + ide_top_h + 5, "x", 0x9A9A9A, gfx_none);
+    }
+    n = 0;
     gfx_hline(ox, oy + ide_bar, cw, 0x333333);
     // the text, coloured from its very start: a /* comment can begin far above the screen
     enum { code, line_c, block_c, hash, str };        // what we are in; str: a "..." or '...' that ends with quote
@@ -7168,7 +7249,7 @@ static void draw_ide(struct Win* w) {
     gfx_fill(ox, py, cw, ide_outh, 0x181818);
     gfx_hline(ox, py, cw, 0x333333);
     gfx_clip_push(ox + 8, py, cw - 16, ide_outh);
-    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+h replace  ctrl+o open  ctrl+x/c/v cut, copy, paste", 0x7A7A7A, gfx_none);
+    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+h replace  ctrl+o open  ctrl+w close  ctrl+tab next file", 0x7A7A7A, gfx_none);
     for (const char* p = ide_out; *p && lines < 5; lines++) {
         int k = 0;
         while (p[k] && p[k] != '\n' && k < 150) { t[k] = p[k]; k++; }
@@ -7200,6 +7281,19 @@ static void ide_press(struct Win* w) {
     }
     ide_btn(w, 0, &bx, &by);
     if (in_rect(mx, my, cl_x(w) + 10, by, bx - cl_x(w) - 18, 24)) { ide_focus = 1; ide_msg[0] = 0; return; }
+    if (my >= cl_y(w) + ide_top_h && my < cl_y(w) + ide_bar) {
+        for (int i = 0; i < ide_tabs; i++) {
+            int tx, tw;
+            ide_tab_rect(w, i, &tx, &tw);
+            if (mx < tx || mx >= tx + tw - 2) continue;
+            int x = mx >= tx + tw - 22;
+            if (i != ide_tab) ide_sure = 0;
+            ide_go(i);
+            if (x && i == ide_tab) ide_close_tab(w);
+            return;
+        }
+        return;
+    }
     int r = my - cl_y(w) - ide_bar - 4;
     if (r < 0 || r / 16 >= ide_rows(w)) return;
     ide_focus = 0;
@@ -7207,12 +7301,14 @@ static void ide_press(struct Win* w) {
     strcpy(ide_path, ide_open_path);
 }
 static void ide_key(struct Win* w, int k) {
-    if (k != '\n' || ide_focus != 1) ide_sure = 0;    // enter in the path box: the answer to "unsaved changes"
+    if (k != wk_ctrl('w')) ide_sure = 0;              // ctrl+w again: the answer to "unsaved changes"
     ide_msg[0] = 0;
     inv_win(w);
     if (k == wk_ctrl_s) { ide_save(); return; }
     if (k == wk_ctrl('b')) { ide_build(w, 0); return; }
     if (k == wk_ctrl('r')) { ide_build(w, 1); return; }
+    if (k == wk_ctrl('w')) { ide_close_tab(w); return; }
+    if (k == wk_ctrl_tab) { ide_go((ide_tab + 1) % ide_tabs); return; }
     if (k == wk_ctrl('o')) { ide_focus = 1; ide_path[0] = 0; return; }
     if (k == wk_ctrl('f')) { ide_focus = 2; ide_rep = 0; ide_find[0] = 0; return; }
     if (k == wk_ctrl('h')) { if (ide_focus == 3) ide_replace_all(w); else { ide_focus = ide_focus == 2 && ide_find[0] ? 3 : 2; ide_rep = 1; } return; }
