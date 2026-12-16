@@ -65,6 +65,10 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | 11 mb allocation | pass |
 | endless loop plus two busy programs | all run; task manager "end" stopped the loop |
 | gui program: closing its window ends it | pass |
+| window manager calls (`kxtest wm`) from a normal program, in the desktop and in the text shell | all refused |
+| the same calls from a real window manager (`wm kxtest wm`) with bad pointers, sizes, places and program numbers | all refused, a good one draws the right pixels |
+| a window manager that crashes (`wm crash`), ends at once (`wm paint`) or hangs (`wm kxtest loop`, then f10) | back at the text shell with the reason, the built-in desktop starts afterwards |
+| `wm tile`: text, picture, crashing, endless and 3000-line programs side by side, keys, clicks, drawing in paint, 1024x768 and 1920x1080 | pass, no text lost |
 
 ### storage
 

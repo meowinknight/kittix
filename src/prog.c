@@ -28,6 +28,7 @@ extern char _kernel_bss_end[];                        // linker.ld
 
 struct task {
     int state;                                        // 0 free, 1 running, 2 ended (until prog_result)
+    int waiting;                                      // ended its turn with nothing to do (prog_wait)
     int gui;                                          // started from the desktop: output through prog_gui
     uint32_t esp;                                     // saved kernel stack pointer while switched out
     int exit_code, crashed;                           // crashed: cpu exception + 1
@@ -42,6 +43,7 @@ static uint8_t kstack[PROG_MAX][KSTACK] __attribute__((aligned(16)));
 static uint32_t main_esp, slice_start;
 static volatile int cur = -1;                         // the task on the cpu, -1 = the main side
 const struct prog_hooks* prog_gui;
+int prog_wm = -1;
 
 // ---- segments: kernel code/data, user code/data, and the tss (it holds the kernel stack the cpu
 // switches to when a program is interrupted or makes a system call)
@@ -109,12 +111,18 @@ static int ok_str(uint32_t p) {                       // a 0-terminated string i
     return 0;
 }
 
+void* prog_mem(uint32_t va, uint32_t n) { return cur >= 0 && ok_range(va, n) ? P(cur, va) : 0; }
+char* prog_str(uint32_t va) { return cur >= 0 && ok_str(va) ? U(va) : 0; }
+
 // ---- switching: every switch goes between a task and the main side
 static void to_main(void) {                           // from inside a system call
     ctx_switch(&tasks[cur].esp, main_esp);
     paging(-1);                                       // prog_slice switched it on to come back here
     __asm__ volatile("sti");
 }
+
+void prog_wait(void) { tasks[cur].waiting = 1; to_main(); }
+int  prog_waiting(int t) { return tasks[t].waiting; }
 
 // the timer interrupt calls this with the interrupted code's cs (boot.s): a program in its own code
 // (ring 3) that has had its slice goes back to the main side. never inside a system call.
@@ -151,13 +159,13 @@ void prog_syscall(struct regs* r) {
         case SYS_EXIT: finish((int)a, 0); break;
         case SYS_WRITE:
             if (!ok_range(a, b)) { ret = -1; break; }
-            if (gui) prog_gui->out(cur, U(a), (int)b);
+            if (gui) for (uint32_t i = 0; (i += (uint32_t)prog_gui->out(cur, U(a + i), (int)(b - i))) < b; ) to_main();
             else for (uint32_t i = 0; i < b; i++) print_char(U(a)[i]);
             ret = (int)b;
             break;
-        case SYS_GETKEY: while ((ret = key_get(k)) < 0) to_main(); break;
+        case SYS_GETKEY: while ((ret = key_get(k)) < 0) prog_wait(); break;
         case SYS_POLLKEY: ret = key_get(k); if (ret < 0) to_main(); break;   // nothing yet: let others run
-        case SYS_SLEEP: { uint32_t until = pit_ticks + (a * PIT_HZ + 999) / 1000; while ((int)(pit_ticks - until) < 0) to_main(); break; }
+        case SYS_SLEEP: { uint32_t until = pit_ticks + (a * PIT_HZ + 999) / 1000; while ((int)(pit_ticks - until) < 0) prog_wait(); break; }
         case SYS_TICKS: ret = (int)(pit_ticks * (1000 / PIT_HZ)); break;
         case SYS_READFILE: {                          // (path, buffer, max) -> bytes, -1 = no such file
             struct FSNode* f = ok_str(a) ? vfs_lookup(U(a)) : 0;
@@ -202,7 +210,7 @@ void prog_syscall(struct regs* r) {
             *(int*)U(a) = x; *(int*)U(b) = y;
             break;
         }
-        default: ret = -1;
+        default: ret = cur == prog_wm ? wm_syscall(r->eax, a, b, c) : -1;
     }
     r->eax = (uint32_t)ret;
     paging(cur);                                      // back into the program
@@ -416,6 +424,7 @@ int prog_slice(int t) {
     if (tasks[t].state != 1) return 0;
     __asm__ volatile("cli");                          // no pre-emption half-way through the switch
     cur = t;
+    tasks[t].waiting = 0;
     slice_start = pit_ticks;
     tss[1] = (uint32_t)&kstack[t][KSTACK];            // esp0: where the cpu puts its state on an interrupt
     // only the timer may interrupt a program: the ps/2 keyboard and mouse interrupts stay masked. their

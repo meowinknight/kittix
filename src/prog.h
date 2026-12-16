@@ -16,10 +16,18 @@ uint32_t prog_phys(int t, uint32_t va);               // a program address, as t
 void prog_run_here(struct FSNode* f, const char* name, const char* args);   // text shell: run to the end
 // the desktop's side of a program started from it (gui = 1); called with the task's number
 struct prog_hooks {
-    void (*out)(int t, const char* s, int n);
+    int  (*out)(int t, const char* s, int n);         // how many it took: the rest is offered again later
     void (*clear)(int t);
     int  (*win_open)(int t, int w, int h, const char* title);
     void (*win_show)(int t, const uint32_t* px);      // px: already a physical address
     int  (*win_mouse)(int t, int* x, int* y);
 };
 extern const struct prog_hooks* prog_gui;             // set while the desktop runs
+// for wmhost.c, the kernel's side of a window manager that is a program itself
+extern int prog_wm;                                   // its task, -1 = none
+int  wm_syscall(uint32_t n, uint32_t a, uint32_t b, uint32_t c);   // wmhost.c: the SYS_WM_ calls
+void wm_host(struct FSNode* f, const char* name, const char* args, int w, int h, int speed);   // runs one until it ends
+void* prog_mem(uint32_t va, uint32_t n);              // n bytes at va in the running program's memory, 0 = not all its own
+char* prog_str(uint32_t va);                          // the same for a 0-terminated string
+void prog_wait(void);                                 // in a system call: let the others run, nothing to do yet
+int  prog_waiting(int t);                             // its last turn ended in prog_wait

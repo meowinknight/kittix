@@ -463,7 +463,7 @@ static int task_of(int slot) {                        // the task a window belon
     for (int t = 0; t < PROG_MAX; t++) if (prog_state(t) && (t_term[t] == slot || t_app[t] == slot)) return t;
     return -1;
 }
-static void wm_prog_out(int t, const char* s, int n) { struct Win* w = &wins[t_term[t]]; if (w->type == win_ide) ide_put(s, n); else for (int i = 0; i < n; i++) term_putc(w, s[i]); inv_win(w); }
+static int wm_prog_out(int t, const char* s, int n) { struct Win* w = &wins[t_term[t]]; if (w->type == win_ide) ide_put(s, n); else for (int i = 0; i < n; i++) term_putc(w, s[i]); inv_win(w); return n; }
 static void wm_prog_clear(int t) { struct Win* w = &wins[t_term[t]]; win_clear(w, 0x07); w->cx = w->cy = 0; inv_win(w); }
 static int wm_app_open(int t, int w, int h, const char* title) {
     if (t_app[t] >= 0) return 0;                      // already has one: keep it
@@ -6889,8 +6889,14 @@ void cmd_wm(const char* args) {
     }
     wm_conf_load();
     int rw = pref_w, rh = pref_h;
+    char name[64]; int n = 0;                         // another window manager: a program
+    while (args[n] && args[n] != ' ' && n < 63) { name[n] = args[n]; n++; }
+    name[n] = 0;
+    struct FSNode* f = n ? prog_find(name) : 0;
+    if (f) { wm_host(f, name, args + n, rw, rh, mouse_speed); return; }
     if (args[0] != '\0' && !parse_res(args, &rw, &rh)) {
         print("usage: wm [WIDTHxHEIGHT]    e.g. wm 1920x1080 (default: the last size used, 1024x768 at first)\n");
+        print("       wm <program>         another window manager, e.g. wm tile\n");
         return;
     }
     if (!gfx_open(rw, rh)) {

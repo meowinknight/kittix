@@ -275,6 +275,16 @@ Programs are separate executables that run on top of Kittix. Each one is a singl
 - To write a new program, add `programs/name.c` with `#include "kittix.h"` and a `main`, then rebuild.
 - Limits: up to 16 programs at once (as many as half the free RAM holds), 16 MB of memory per program. files grow as big as file memory allows (a quarter of the free RAM, up to 1 GB). system programs live in `/bin` (replaced at every boot); installed software goes in `/usr/bin`, which boot never touches.
 
+### window managers (`wm <name>`)
+
+The desktop doesn't have to be the built-in one: any program can be the window manager. Leave the desktop (F10) and type `wm tile` for the small tiling one that comes with Kittix (F2 or just typing starts a program, F1 or a click picks a window, F3 makes it the big one, F4 closes it, F10 leaves). `wm` alone starts the built-in desktop again, and logging in still opens that one.
+
+- A window manager is an ordinary program: protected like the others, compiled the same way and installable with `pkg`. If it crashes, or hangs and you press F10, you are back at the text shell with the reason on the screen.
+- It uses a few extra system calls (`SYS_WM_...` in `src/syscalls.h`, wrapped by `programs/kittix_wm.h`): the screen, keys and mouse as events, starting and ending programs, and their text and pictures. Programs that aren't the window manager get -1 from all of them.
+- To write one, start from `programs/tile.c` (about 200 lines).
+- It uses the screen size and mouse speed last set in the built-in desktop.
+- Limits: only programs run in it, not the built-in apps (terminal, files, browser, control center), which are still part of the kernel's desktop. `remote` shows only the built-in desktop.
+
 ### packages (`pkg`)
 
 software you add lives in packages: `.kpkg` files that `pkg` downloads from the kittix repository (or

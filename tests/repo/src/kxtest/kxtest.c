@@ -41,7 +41,39 @@ int main(int argc, char** argv) {
         open_window(320, 200, "kxtest gui");
         for (int f = 0;; f++) { fill_rect(px, 320, 200, 0, 0, 320, 200, 0x202020); fill_rect(px, 320, 200, f % 280, 80, 40, 40, 0x62A0EA); present(px); sleep_ms(30); }
     }
-    else { print("usage: kxtest crash|kread|kwrite|other|badptr|badstr|badsys|badwin|loop|spin [name]|mem|gui\n"); return 1; }
+    else if (same(m, "wm")) {                         // as a normal program: every call refused. as `wm kxtest wm`: bad values refused
+        static struct wm_event e; static struct wm_draw d; static unsigned px[64]; int a, b, bad = 0;
+        int real = sys3(SYS_WM_SCREEN, (int)&a, (int)&b, 0) == 0;
+        #define NO(n, x, y, z) if (sys3(n, (int)(x), (int)(y), (int)(z)) != -1) { bad++; print("call "); print_int(n); print(" was not refused\n"); }
+        NO(SYS_WM_SCREEN, 0x00100000, &b, 0)
+        NO(SYS_WM_SHOW, 0x04FFFF00, 0, 10 | 10 << 16)
+        NO(SYS_WM_SHOW, 0x00100000, 0, 10 | 10 << 16)
+        NO(SYS_WM_EVENT, 0x00100000, 0, 0)
+        NO(SYS_WM_EVENT, 0x04FFFFF0, 0, 0)
+        NO(SYS_WM_RUN, 0x00100000, 0, 0)
+        NO(SYS_WM_RUN, "nosuchprogram", 0, 0)
+        NO(SYS_WM_DRAW, 0x00100000, 0, 0)
+        NO(SYS_WM_SENDKEY, 999, 'a', 0)
+        NO(SYS_WM_SENDKEY, -1, 'a', 0)
+        NO(SYS_WM_POINT, 15, 0, 1)
+        NO(SYS_WM_KILL, 0, 0, 0)                      // itself, when it's the window manager
+        NO(21, 0, 0, 0)
+        if (real) {                                   // a real window, drawn into the wrong places
+            int id = sys3(SYS_WM_RUN, (int)"kxtest gui", 0, 0);
+            for (int i = 0; i < 500 && e.type != WM_PAINT; i++) sys3(SYS_WM_EVENT, (int)&e, 20, 0);
+            d.win = id; d.px = px; d.w = d.h = 8; d.right = d.bottom = 1 << 30; d.left = d.top = -(1 << 30);
+            if (e.type != WM_PAINT || sys3(SYS_WM_DRAW, (int)&d, 0, 0)) { bad++; print("a good draw failed\n"); }
+            for (int i = 0; i < 64; i++) if (px[i] != 0x202020) { bad++; print("drawn wrong\n"); break; }
+            d.px = (unsigned*)0x00100000; NO(SYS_WM_DRAW, &d, 0, 0)
+            d.px = px; d.w = d.h = 0x8000; NO(SYS_WM_DRAW, &d, 0, 0)
+            d.w = d.h = 8; d.x = -2000000000; NO(SYS_WM_DRAW, &d, 0, 0)
+            d.x = 0; d.win = -1; NO(SYS_WM_DRAW, &d, 0, 0)
+        }
+        print(real ? "window manager calls: " : "window manager calls from a normal program: ");
+        print(bad ? "FAILED\n" : "all refused, as they should be\n");
+    }
+    else if (same(m, "flood")) for (int i = 0; i < 3000; i++) { print("line "); print_int(i); print(" of a lot of text\n"); }
+    else { print("usage: kxtest crash|kread|kwrite|other|badptr|badstr|badsys|badwin|loop|spin [name]|mem|gui|wm|flood\n"); return 1; }
     print("(still alive)\n");
     return 0;
 }

@@ -2151,6 +2151,7 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                                                 "keys: F1 next window, F2 terminal, F3 control center, F9 notepad, F12 file manager,\n"
                                                                                                 "F4 close, F5 move, F6 resize, F7 maximize, F8 tile, F11 applications menu,\n"
                                                                                                 "Ctrl+F1-F4 switch desktop, Shift+F1-F4 send window to desktop, F10 quit.\n"
+                                                                                                "wm <program>: use that program as the window manager instead, e.g. wm tile.\n"
                                                                                                 "needs a bochs-vbe display (qemu -vga std, the default).",
                                                                                                 0, cmd_wm },
 };
