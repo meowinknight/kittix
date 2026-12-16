@@ -36,7 +36,7 @@ enum {
     win_min_w = 240, win_min_h = 140,
     note_bar_h = 24,           // notepad status bar
 
-    win_term = 1, win_info = 2, win_note = 3, win_files = 4, win_web = 5, win_snake = 6, win_mines = 7, win_app = 8, win_photos = 9, win_calc = 10, win_tasks = 11, win_pkgs = 12,
+    win_term = 1, win_info = 2, win_note = 3, win_files = 4, win_web = 5, win_snake = 6, win_mines = 7, win_app = 8, win_photos = 9, win_calc = 10, win_tasks = 11, win_pkgs = 12, win_hex = 13, win_ide = 14,
 
     // title bar buttons (right side): close, maximize, minimize
     btn_w = 18, btn_h = 16,
@@ -129,6 +129,17 @@ static void draw_pkgs(struct Win* w);   // package manager, further down
 static void pkgs_press(struct Win* w);
 static void pkgs_load(void);
 static void pkgs_key(struct Win* w, int k);
+static void draw_hex(struct Win* w);    // hex viewer and ide, further down
+static void hex_press(struct Win* w);
+static void hex_key(struct Win* w, int k);
+static void hex_open(struct FSNode* f);
+static void draw_ide(struct Win* w);
+static void ide_init(void);
+static void ide_press(struct Win* w);
+static void ide_key(struct Win* w, int k);
+static void ide_open(struct FSNode* f);
+static void ide_put(const char* s, int n);
+static void ide_built(struct Win* w, const char* r);
 static void notify(const char* msg);    // desktop extras (snapping, alt+tab, calendar, right-click menu), further down
 static void extras_draw(void);
 static int  extras_press(void);
@@ -452,7 +463,7 @@ static int task_of(int slot) {                        // the task a window belon
     for (int t = 0; t < PROG_MAX; t++) if (prog_state(t) && (t_term[t] == slot || t_app[t] == slot)) return t;
     return -1;
 }
-static void wm_prog_out(int t, const char* s, int n) { struct Win* w = &wins[t_term[t]]; for (int i = 0; i < n; i++) term_putc(w, s[i]); inv_win(w); }
+static void wm_prog_out(int t, const char* s, int n) { struct Win* w = &wins[t_term[t]]; if (w->type == win_ide) ide_put(s, n); else for (int i = 0; i < n; i++) term_putc(w, s[i]); inv_win(w); }
 static void wm_prog_clear(int t) { struct Win* w = &wins[t_term[t]]; win_clear(w, 0x07); w->cx = w->cy = 0; inv_win(w); }
 static int wm_app_open(int t, int w, int h, const char* title) {
     if (t_app[t] >= 0) return 0;                      // already has one: keep it
@@ -505,6 +516,17 @@ static int term_try_prog(struct Win* w, const char* line) {
 }
 
 static void term_prompt(struct Win* w);
+// runs "name args" in a new terminal: its slot, -1 = too many windows
+static int term_launch(const char* e) {
+    int s = wm_new(win_term);
+    if (s < 0) return -1;
+    for (const char* c = e; *c; c++) term_putc(&wins[s], *c);
+    term_putc(&wins[s], '\n');
+    int r = term_try_prog(&wins[s], e);
+    if (r == 0) for (const char* c = "not installed any more\n"; *c; c++) term_putc(&wins[s], *c);
+    if (r != 1) term_prompt(&wins[s]);
+    return s;
+}
 // the main loop calls this every round: each program gets a turn; ended ones are cleaned up
 static int wm_prog_poll(void) {
     int any = 0;
@@ -514,6 +536,7 @@ static int wm_prog_poll(void) {
         struct Win* w = &wins[t_term[t]];
         char buf[160];
         const char* r = prog_result(t, buf);
+        if (w->type == win_ide) { t_term[t] = -1; ide_built(w, r); inv_win(w); continue; }   // cc, building
         g_hook_win = w; print_hook = wm_hook;
         if (r) { print(r); print("\n"); }
         print_hook = (void*)0;
@@ -848,11 +871,11 @@ enum {
     fm_tool_h = 32, fm_loc_h = 28, fm_status_h = 22, fm_prompt_h = 30,
     fm_tree_w = 176, fm_sb_w = 16,
     fm_cell_w = 96, fm_cell_h = 80, fm_row_h = 20, fm_head_h = 20, fm_tree_row = 18,
-    fm_items_max = 256, fm_tree_max = 96, fm_btns = 7,
+    fm_items_max = 256, fm_tree_max = 96, fm_btns = 8,
     pm_none = 0, pm_newdir = 1, pm_newfile = 2, pm_rename = 3, pm_delete = 4
 };
 
-static const char* const fm_btn_label[fm_btns] = { "up", "home", "new dir", "new file", "rename", "delete", "view" };
+static const char* const fm_btn_label[fm_btns] = { "up", "home", "new dir", "new file", "rename", "delete", "view", "hex" };
 
 static struct FSNode* fm_items[fm_items_max];   // contents of the folder being drawn / clicked
 static int fm_items_n = 0;
@@ -972,6 +995,7 @@ static void fm_btn_rect(const struct fm_geo* g, int i, int* x, int* y, int* bw) 
 static int fm_btn_enabled(const struct Win* w, int i) {
     if (i == 0) return w->dir != root_dir;
     if (i == 2 || i == 3) return vfs_can_write(w->dir);
+    if (i == 7) return w->sel != (void*)0 && !w->sel->is_dir;
     if (i == 4 || i == 5) return w->sel != (void*)0 && vfs_can_delete(w->sel);
     return 1;
 }
@@ -1055,7 +1079,10 @@ static int fm_name_ok(const char* s) {
 }
 
 static void fm_open_item(struct Win* w, struct FSNode* n) {
+    int l = (int)strlen(n->name);
     if (n->is_dir) fm_goto(w, n);
+    else if (n->size > strlen(n->data)) hex_open(n);  // a 0 byte inside: not text, and notepad would cut it there
+    else if (l > 2 && (!strcmp(n->name + l - 2, ".c") || !strcmp(n->name + l - 2, ".h"))) ide_open(n);
     else wm_open_file(n);
 }
 
@@ -1101,13 +1128,14 @@ static void fm_do_button(struct Win* w, int b) {
             break;
         case 5: if (w->sel != (void*)0) w->prompt = pm_delete; break;
         case 6: w->fview = !w->fview; w->scroll = 0; break;
+        case 7: if (w->sel != (void*)0) hex_open(w->sel); break;
         default: break;
     }
 }
 
 // ---------------------------------------------------------------- window management
 static int wm_new(int type) {
-    if (type == win_web || type == win_snake || type == win_mines || type == win_photos || type == win_calc || type == win_tasks || type == win_pkgs)   // one of each: bring it here instead
+    if (type == win_web || type == win_snake || type == win_mines || type == win_photos || type == win_calc || type == win_tasks || type == win_pkgs || type == win_ide)   // one of each: bring it here instead
         for (int i = 0; i < win_max; i++)
             if (wins[i].used && wins[i].type == type) { wins[i].desk = wm_cur; wins[i].minimized = 0; wm_raise(i); inv_all(); return i; }
     int slot = -1;
@@ -1147,6 +1175,8 @@ static int wm_new(int type) {
     else if (type == win_calc)   { w->w = 300; w->h = 430; strcpy(w->title, "calculator"); }
     else if (type == win_tasks)  { w->w = big ? 640 : 580; w->h = big ? 520 : 440; strcpy(w->title, "task manager"); }
     else if (type == win_pkgs)   { w->w = big ? 680 : 600; w->h = big ? 520 : 440; strcpy(w->title, "packages"); pkgs_load(); }
+    else if (type == win_hex)    { w->w = 650; w->h = big ? 620 : 480; strcpy(w->title, "hex viewer"); }
+    else if (type == win_ide)    { w->w = big ? 1000 : 760; w->h = big ? 760 : 600; strcpy(w->title, "ide"); }
     else if (type == win_mines) { w->w = mn_cell * mn_n + 2 * win_border + 24; w->h = mn_cell * mn_n + 22 + 2 * win_border + title_h + 24; strcpy(w->title, "mines"); }
     else                        { w->w = big ? 620 : 480; w->h = big ? 420 : 332; strcpy(w->title, "notepad"); }
     w->x = 150 + (n * 32) % 160;      // cascade, clear of the desktop icons
@@ -1171,6 +1201,8 @@ static int wm_new(int type) {
         mn_reset();
     } else if (type == win_photos) {
         photos_open();
+    } else if (type == win_ide) {
+        ide_init();
     } else if (type == win_note) {
         struct FSNode* f = find_node("~/note.txt");
         if (f != (void*)0 && !f->is_dir) {
@@ -1341,6 +1373,15 @@ static void icon_draw(int type, int x, int y, int size) {
         R(12, 34, 72, 52, 6, 0xCDAB8F, 0x986A44);
         R(6, 20, 84, 20, 4, 0xE5C9A8, 0x986A44);
         L(48, 22, 48, 52, 8, 0xF6F5F4);
+    } else if (type == win_hex) {                     // hex viewer: rows of bytes on a dark page
+        R(10, 6, 76, 84, 10, 0x5E5C64, 0x3D3846);
+        for (int r_ = 0; r_ < 4; r_++) for (int c_ = 0; c_ < 3; c_++)
+            R(20 + c_ * 20, 18 + r_ * 17, 15, 9, 3, (r_ + c_) % 3 ? 0x99C1F1 : 0xFFA348, (r_ + c_) % 3 ? 0x62A0EA : 0xE66100);
+    } else if (type == win_ide) {                     // ide: </> on blue
+        R(6, 10, 84, 76, 14, 0x3584E4, 0x1A5FB4);
+        L(32, 34, 18, 48, 7, 0xFFFFFF); L(18, 48, 32, 62, 7, 0xFFFFFF);
+        L(64, 34, 78, 48, 7, 0xFFFFFF); L(78, 48, 64, 62, 7, 0xFFFFFF);
+        L(54, 28, 42, 68, 6, 0xF8E45C);
     } else if (type == win_photos) {                  // a photo card: sky, sun, hills
         R(6, 12, 84, 72, 10, 0xFFFFFF, 0xDEDDDA);
         gfx_clip_push(X(13) >> 4, Y(19) >> 4, (U(70) >> 4) + 1, (U(50) >> 4) + 1);
@@ -1763,6 +1804,8 @@ static void draw_win(struct Win* w, int focused) {
     else if (w->type == win_calc) draw_calc(w);
     else if (w->type == win_tasks) draw_tasks(w);
     else if (w->type == win_pkgs) draw_pkgs(w);
+    else if (w->type == win_hex) draw_hex(w);
+    else if (w->type == win_ide) draw_ide(w);
     else if (w->type == win_app) draw_app(w);
     else draw_cells(w, focused);
     gfx_clip_pop();
@@ -1829,15 +1872,16 @@ static void draw_taskbar(int fi) {
 struct kitem { const char* label; const char* key; };
 static const struct kitem k_items[] = {
     { "terminal", "F2" }, { "file manager", "F12" }, { "control center", "F3" }, { "notepad", "F9" }, { "web browser", "" }, { "snake", "" }, { "mines", "" }, { "photos", "" },
-    { "calculator", "" }, { "task manager", "" }, { "packages", "" },
+    { "calculator", "" }, { "task manager", "" }, { "packages", "" }, { "hex viewer", "" }, { "ide", "" },
     { (const char*)0, "" },
     { "next window", "F1" }, { "tile windows", "F8" },
     { (const char*)0, "" },
     { "logout", "F10" },
 };
 #define k_items_n ((int)(sizeof(k_items) / sizeof(k_items[0])))
-// installed apps: /usr/share/applications/*.desktop (Name= and Exec=), listed after "packages"
-enum { k_apps_at = desk_icons + 3, ma_max = 16 };
+// installed apps: /usr/share/applications/*.desktop (Name= and Exec=), listed after "ide"
+enum { k_apps_at = desk_icons + 5, ma_max = 16 };
+static const int more_type[k_apps_at - desk_icons] = { win_calc, win_tasks, win_pkgs, win_hex, win_ide };   // k_items after the desktop's
 static char ma_name[ma_max][32], ma_exec[ma_max][64];
 static int ma_n;
 static void menu_apps_load(void) {
@@ -1895,7 +1939,7 @@ static void draw_menu(void) {
         if (!menu_label(i)) { gfx_hline(menu_x + 8, iy + 4, menu_w - 16, 0x444444); continue; }
         int on = (i == wm_menu_sel);
         if (on) gfx_fill(menu_x + 3, iy, menu_w - 6, menu_item_h, col_accent);
-        if (i < k_apps_at + ma_n) draw_mini_icon(i < desk_icons ? launcher_type[i] : i == desk_icons ? win_calc : i == desk_icons + 1 ? win_tasks : i == desk_icons + 2 ? win_pkgs : win_term, menu_x + 10, iy + 5);
+        if (i < k_apps_at + ma_n) draw_mini_icon(i < desk_icons ? launcher_type[i] : i < k_apps_at ? more_type[i - desk_icons] : win_term, menu_x + 10, iy + 5);
         gfx_text(menu_x + 34, iy + 5, menu_label(i), on ? col_white : col_bar_text, gfx_none);
         int kw = gfx_text_w(menu_key(i));
         gfx_text(menu_x + menu_w - 12 - kw, iy + 5, menu_key(i), on ? col_white : col_bar_dim, gfx_none);
@@ -2138,7 +2182,7 @@ static struct web_link* web_links; static int web_links_max;
 static char* web_hrefs;  static int web_hrefs_cap;
 static int web_tlen, web_nlinks, web_hlen;
 static int web_nlines, web_lines_cols = -1;           // -1: rebuild the line index
-static int web_loading = 0;                           // fetching in the background: 1 a page, 2 an image, 3 a script
+static int web_loading = 0;                           // fetching in the background: 1 a page, 2 an image, 3 a script, 4 a stylesheet
 // images: a '\1' line in web_text, loaded one by one after the page, decoded into web_pool
 // shortcut: jpeg and png only; gif, webp and svg show their alt text
 enum { web_imgs_max = 512 };
@@ -2154,8 +2198,9 @@ static char web_addr[256];                            // the address bar
 static int web_alen, web_sel;                         // web_sel: the bar is selected, typing replaces it
 static char web_status[96];
 static int web_scroll;                                // first text line shown
-static char web_hist[16][256];
-static int web_hn;
+static char web_hist[16][256], web_fwd[16][256];      // pages behind and ahead of this one
+static int web_hn, web_fn;
+static int web_finding, web_find_at, web_find_len; static char web_find[64];   // ctrl+f: the words, and the match shown
 static int web_row_off[160], web_row_len[160], web_row_x[160], web_row_cw[160], web_rows;   // what draw_web put on each row (for clicks)
 
 // styling: one byte of flags per text character, plus colour spans. comes from tags (h1-h6, b, i,
@@ -2164,7 +2209,7 @@ static int web_row_off[160], web_row_len[160], web_row_x[160], web_row_cw[160], 
 enum { s_bold = 1, s_big = 2, s_center = 4, s_ital = 8 };
 static uint8_t* web_sty;                              // web_text_max bytes, parallel to web_text
 static struct web_link* web_colr; static int web_colr_max, web_ncolr;   // [a, b) drawn in colour h
-static struct { char tag[8]; uint8_t flags; uint32_t rgb; } web_stk[48];   // open styling tags (rgb 0: none)
+static struct { char tag[12]; uint8_t flags; uint32_t rgb; } web_stk[48];  // open styling tags. flags: s_* to turn on, and << 4 to turn off (rgb 0: none)
 static int web_nstk;
 static uint8_t web_cur_sty;
 static uint32_t web_cur_rgb;                          // 0: default black
@@ -2233,10 +2278,12 @@ static void web_raw(char c) {
 static int lc(int c);
 static int web_attr(const char* a, int n, const char* name, char* out, int max);
 static int web_is(const char* t, const char* const* list);
+static int web_num(const char* s);
+static void web_resolve(const char* href, char* out);
 
 static void web_restyle(void) {
     web_cur_sty = 0; web_cur_rgb = 0;
-    for (int i = 0; i < web_nstk; i++) { web_cur_sty |= web_stk[i].flags; if (web_stk[i].rgb) web_cur_rgb = web_stk[i].rgb; }
+    for (int i = 0; i < web_nstk; i++) { web_cur_sty = (uint8_t)((web_cur_sty & ~(web_stk[i].flags >> 4)) | (web_stk[i].flags & 15)); if (web_stk[i].rgb) web_cur_rgb = web_stk[i].rgb; }
 }
 
 // "#rgb", "#rrggbb" or a basic colour name -> 0xRRGGBB; 0 = unknown, or too light to read on white
@@ -2255,6 +2302,13 @@ static uint32_t web_color(const char* v) {
         if (n == 3) c = (uint32_t)(d[0] * 17) << 16 | (uint32_t)(d[1] * 17) << 8 | (uint32_t)(d[2] * 17);
         else if (n == 6) c = (uint32_t)(d[0] << 20 | d[1] << 16 | d[2] << 12 | d[3] << 8 | d[4] << 4 | d[5]);
         else return 0;
+    } else if (lc(v[0]) == 'r' && lc(v[1]) == 'g' && lc(v[2]) == 'b') {   // rgb(1, 2, 3) or rgba(1, 2, 3, .5)
+        for (int i = 0; i < 3; i++) {
+            while (*v && *v != ';' && (*v < '0' || *v > '9')) v++;
+            int d = web_num(v);
+            c = c << 8 | (uint32_t)(d > 255 ? 255 : d);
+            while (*v >= '0' && *v <= '9') v++;
+        }
     } else {
         for (int i = 0; i < (int)(sizeof names / sizeof names[0]); i++) {
             int k = 0;
@@ -2266,38 +2320,115 @@ static uint32_t web_color(const char* v) {
     return c ? c : 0x000001;                          // pure black still counts as a colour (overrides a parent)
 }
 
-// stylesheets: rules from the page's <style> blocks whose selectors are a tag, .class, #id, a mix of
-// those (p.note, div#top) or * , in comma lists. later rules win, inline style="" wins over all.
-// shortcut: no combinators (a b, a > b), pseudo-classes, [attr], @media or linked .css files: those rules
-// are skipped, and specificity is source order. upgrade when common sites need them.
-enum { web_css_max = 256 };
-static struct { char tag[16], cls[32], id[32]; short a, b; } web_css[web_css_max];   // declarations: web_css_txt[a, b)
-static char web_css_txt[16384];
-static int web_ncss, web_css_len;
+// stylesheets: rules from the page's linked .css files, then its <style> blocks. a selector is up to four
+// parts, each a tag, .classes, #id or a mix (p.note), joined by a space (inside) or > (directly inside).
+// the most specific rule wins, then the later one, and style="" wins over all. only the properties the
+// page can show are kept. @media blocks count when they are for a screen about 900 px wide.
+// shortcut: rules with + ~ [attr] or a pseudo-class are skipped, !important lifts its whole rule, and "a b"
+// tries only the nearest a; go further if sites need it.
+enum { web_css_max = 3000, web_css_txt_max = 160 * 1024, web_anc_max = 128, web_sheets_max = 8 };
+struct web_css_part { int tag, cls, id, child; };     // strings in web_css_txt (0 = any); child: > before the part to its right
+static struct { struct web_css_part p[4]; int n, spec, a, b; } web_css[web_css_max];   // p[0]: the element. declarations: [a, b)
+static char web_css_txt[web_css_txt_max];             // [0] is the empty string
+static int web_ncss, web_css_len = 1, web_css_n0, web_css_len0 = 1;   // n0, len0: how much of it is from linked files
+static struct { char tag[16], cls[256], id[48]; } web_anc[web_anc_max];   // the open elements around the tag being rendered
+static int web_nanc;
+static char web_sheets[web_sheets_max][256];          // linked stylesheets, loaded one by one after the page (web_poll)
+static int web_nsheets, web_sheet_next;
 
-static int web_css_sel(const char* p, int n, int* tagn, char* tag, char* cls, char* id) {   // one simple selector
-    *tagn = 0; tag[0] = cls[0] = id[0] = 0;
-    int i = 0, k;
+static int web_css_str(const char* p, int n) {        // keeps a string: its place, 0 = no room
+    if (web_css_len + n + 1 > web_css_txt_max) return 0;
+    int at = web_css_len;
+    memcpy(web_css_txt + at, p, (uint32_t)n); web_css_txt[at + n] = 0;
+    web_css_len += n + 1;
+    return at;
+}
+static int web_css_one(const char* p, int n, struct web_css_part* o, int* spec) {   // one part, lower case. 0 = can't
+    int i = 0;
+    o->tag = o->cls = o->id = 0;
     if (i < n && p[i] == '*') i++;
-    for (k = 0; i < n && k < 15 && ((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9')); ) tag[k++] = p[i++];
-    tag[k] = 0; *tagn = k;
+    while (i < n && ((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9'))) i++;
+    if (i > 15) return 0;
+    if (i && p[0] != '*') { if (!(o->tag = web_css_str(p, i))) return 0; *spec += 1; }
+    char cls[96]; int cn = 0;
     while (i < n) {
-        char c = p[i++], *o = c == '.' ? cls : c == '#' ? id : 0;
-        if (!o || o[0]) return 0;                     // a combinator, pseudo-class, [attr] or a second class
-        for (k = 0; i < n && k < 31 && p[i] != '.' && p[i] != '#'; ) {
-            char d = p[i++];
-            if (!((d >= 'a' && d <= 'z') || (d >= '0' && d <= '9') || d == '-' || d == '_')) return 0;
-            o[k++] = d;
-        }
-        o[k] = 0;
-        if (!k) return 0;
+        char kind = p[i++];
+        int a = i;
+        while (i < n && ((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9') || p[i] == '-' || p[i] == '_')) i++;
+        if (i == a || (kind != '.' && kind != '#')) return 0;   // a pseudo-class, [attr], \escape...
+        if (kind == '#') { if (o->id || !(o->id = web_css_str(p + a, i - a))) return 0; *spec += 100; continue; }
+        if (cn + i - a + 2 > (int)sizeof cls) return 0;
+        if (cn) cls[cn++] = ' ';
+        memcpy(cls + cn, p + a, (uint32_t)(i - a)); cn += i - a;
+        *spec += 10;
+    }
+    return !cn || (o->cls = web_css_str(cls, cn)) != 0;
+}
+static int web_css_ws(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
+static void web_css_sel(const char* s, int n, int a, int b, int spec) {   // adds the rule "s { [a, b) }"
+    char low[160];
+    int from[4], to[4], child[4], k = 0, gt = 0;
+    while (n && web_css_ws(*s)) { s++; n--; }
+    if (!n || n >= (int)sizeof low || web_ncss >= web_css_max) return;
+    for (int i = 0; i < n; i++) low[i] = (char)lc(s[i]);
+    for (int i = 0; i < n; ) {
+        if (web_css_ws(low[i])) { i++; continue; }
+        if (low[i] == '>') { gt = 1; i++; continue; }
+        if (k == 4) return;
+        from[k] = i;
+        while (i < n && !web_css_ws(low[i]) && low[i] != '>') i++;
+        to[k] = i; child[k++] = gt; gt = 0;
+    }
+    if (!k) return;
+    int keep = web_css_len;
+    for (int i = 0; i < k; i++) {                     // right to left: the element first
+        int j = k - 1 - i;
+        struct web_css_part* o = &web_css[web_ncss].p[i];
+        if (!web_css_one(low + from[j], to[j] - from[j], o, &spec)) { web_css_len = keep; return; }
+        o->child = i ? child[j + 1] : 0;
+    }
+    web_css[web_ncss].n = k; web_css[web_ncss].spec = spec; web_css[web_ncss].a = a; web_css[web_ncss++].b = b;
+}
+// the declarations of one rule that the page can show, as "name:value;" in web_css_txt. 0 = none
+static int web_css_decls(const char* s, int n, int* a, int* b, int* imp) {
+    static const char* const known[] = { "color", "text-align", "font-weight", "font-style", "display", "visibility", 0 };
+    *a = web_css_len; *imp = 0;
+    for (int i = 0; i < n; i++) {
+        while (i < n && web_css_ws(s[i])) i++;
+        char nm[16], v[48]; int k = 0, l = 0;
+        while (i < n && s[i] != ':' && s[i] != ';') { if (k < 15 && !web_css_ws(s[i])) nm[k++] = (char)lc(s[i]); i++; }
+        nm[k] = 0;
+        if (i >= n || s[i] == ';') continue;
+        i++;
+        while (i < n && web_css_ws(s[i])) i++;
+        while (i < n && s[i] != ';') { if (s[i] == '!') *imp = 1; if (!*imp && l < 47) v[l++] = web_css_ws(s[i]) ? ' ' : (char)lc(s[i]); i++; }
+        if (!web_is(nm, known) || web_css_len + k + l + 3 > web_css_txt_max) continue;
+        memcpy(web_css_txt + web_css_len, nm, (uint32_t)k); web_css_len += k; web_css_txt[web_css_len++] = ':';
+        memcpy(web_css_txt + web_css_len, v, (uint32_t)l); web_css_len += l; web_css_txt[web_css_len++] = ';';
+    }
+    *b = web_css_len;
+    return *b > *a;
+}
+static int web_css_media(const char* s, int n) {      // does "@media ..." count here?
+    static const char* const no[] = { "print", "speech", "max-", "not ", "prefers", "hover", "pointer", "height", "orientation", "resolution", "<", ">", 0 };
+    char t[160]; int k = 0;
+    if (n < 6 || n >= (int)sizeof t) return 0;
+    for (int i = 0; i < n; i++) t[k++] = (char)lc(s[i]);
+    t[k] = 0;
+    if (memcmp(t, "@media", 6)) return 0;
+    for (int i = 0; no[i]; i++) if (web_has(t, no[i])) return 0;
+    for (int i = 0; i + 9 < k; i++) if (!memcmp(t + i, "min-width", 9)) {
+        for (i += 9; t[i] == ' ' || t[i] == ':'; ) i++;
+        int v = web_num(t + i);
+        while ((t[i] >= '0' && t[i] <= '9') || t[i] == '.') i++;
+        if ((t[i] == 'p' ? v : v * 16) > 900) return 0;   // px, else em / rem
     }
     return 1;
 }
-static void web_css_block(const char* s, int n) {    // the text of one <style> element
+static void web_css_block(const char* s, int n) {    // the text of one stylesheet
     int i = 0;
     while (i < n) {
-        while (i < n && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t' || s[i] == '}')) i++;
+        while (i < n && (web_css_ws(s[i]) || s[i] == '}')) i++;
         if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {   // a comment
             for (i += 2; i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'); i++) {}
             i += 2;
@@ -2305,35 +2436,25 @@ static void web_css_block(const char* s, int n) {    // the text of one <style> 
         }
         if (i + 1 < n && s[i] == '<' && s[i + 1] == '!') { i += 4; continue; }   // <!-- around old stylesheets
         if (i + 2 < n && s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '>') { i += 3; continue; }
-        int sa = i, depth = 0;
+        int sa = i, depth = 1;
         while (i < n && s[i] != '{' && s[i] != ';') i++;
         if (i >= n) return;
         int se = i;
         if (s[i] == ';') { i++; continue; }           // @import ...;
         int da = ++i;
-        for (depth = 1; i < n && depth; i++) { if (s[i] == '{') depth++; else if (s[i] == '}') depth--; }
-        int de = i - 1;
-        if (s[sa] == '@') continue;                   // @media, @font-face, @keyframes: skipped
-        if (de - da + 2 > (int)sizeof web_css_txt - web_css_len) return;
-        int ta = web_css_len;
-        for (int k = da; k < de; k++) { char c = (char)lc(s[k]); web_css_txt[web_css_len++] = c == '\n' || c == '\r' || c == '\t' ? ' ' : c; }
-        web_css_txt[web_css_len++] = ';';
-        for (int a = sa; a < se && web_ncss < web_css_max; ) {   // each selector of a comma list
-            int b = a; while (b < se && s[b] != ',') b++;
-            int x = a, y = b;
-            while (x < y && (s[x] == ' ' || s[x] == '\n' || s[x] == '\r' || s[x] == '\t')) x++;
-            while (y > x && (s[y - 1] == ' ' || s[y - 1] == '\n' || s[y - 1] == '\r' || s[y - 1] == '\t')) y--;
-            char low[80]; int ln = 0, tn;
-            for (int k = x; k < y && ln < 79; k++) low[ln++] = (char)lc(s[k]);
-            if (ln && web_css_sel(low, ln, &tn, web_css[web_ncss].tag, web_css[web_ncss].cls, web_css[web_ncss].id)) {
-                web_css[web_ncss].a = (short)ta; web_css[web_ncss].b = (short)web_css_len; web_ncss++;
-            }
-            a = b + 1;
+        for (; i < n && depth; i++) { if (s[i] == '{') depth++; else if (s[i] == '}') depth--; }
+        int de = depth ? n : i - 1, a, b, imp, keep = web_css_len;
+        if (s[sa] == '@') { if (web_css_media(s + sa, se - sa)) web_css_block(s + da, de - da); continue; }   // other @rules: skipped
+        if (!web_css_decls(s + da, de - da, &a, &b, &imp)) { web_css_len = keep; continue; }
+        for (int x = sa; x < se; ) {                  // each selector of a comma list
+            int y = x; while (y < se && s[y] != ',') y++;
+            web_css_sel(s + x, y - x, a, b, imp ? 1000 : 0);
+            x = y + 1;
         }
     }
 }
 static void web_css_load(const char* s, int n) {      // every <style> block of the page, in order
-    web_ncss = web_css_len = 0;
+    web_ncss = web_css_n0; web_css_len = web_css_len0;
     for (int i = 0; i + 7 < n; i++) {
         if (s[i] != '<' || lc(s[i + 1]) != 's' || lc(s[i + 2]) != 't' || lc(s[i + 3]) != 'y' || lc(s[i + 4]) != 'l' || lc(s[i + 5]) != 'e') continue;
         if (s[i + 6] != '>' && s[i + 6] != ' ' && s[i + 6] != '\n' && s[i + 6] != '\t') continue;
@@ -2346,8 +2467,31 @@ static void web_css_load(const char* s, int n) {      // every <style> block of 
         i = b;
     }
 }
-static int web_has_word(const char* list, const char* w) {   // w is one of the space-separated words of list
-    int wl = (int)strlen(w);
+static void web_css_reset(void) { web_css_n0 = 0; web_css_len0 = 1; web_nsheets = web_sheet_next = 0; }   // a new page
+static void web_css_linked(char* s, int n) {          // a linked stylesheet arrived: its rules go before the page's own
+    int k = 0;
+    for (int i = 0; i < n; i++) {                     // without its comments
+        if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') { for (i += 2; i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'); i++) {} i++; continue; }
+        s[k++] = s[i];
+    }
+    web_ncss = web_css_n0; web_css_len = web_css_len0;
+    web_css_block(s, k);
+    web_css_n0 = web_ncss; web_css_len0 = web_css_len;
+}
+static void web_css_link(const char* a, int an) {     // a <link> tag: remember it if it is a stylesheet for screens
+    char v[256], to[256];
+    if (!web_attr(a, an, "rel", v, sizeof v)) return;
+    for (int i = 0; v[i]; i++) v[i] = (char)lc(v[i]);
+    if (!web_has(v, "stylesheet") || web_has(v, "alternate")) return;
+    if (web_attr(a, an, "media", v, sizeof v)) { for (int i = 0; v[i]; i++) v[i] = (char)lc(v[i]); if (web_has(v, "print") || web_has(v, "max-") || web_has(v, "prefers")) return; }
+    if (web_nsheets == web_sheets_max || !web_attr(a, an, "href", v, sizeof v)) return;
+    web_resolve(v, to);
+    if (!to[0]) return;
+    for (int i = 0; i < web_nsheets; i++) if (!strcmp(web_sheets[i], to)) return;   // known: the page is only being drawn again
+    strcpy(web_sheets[web_nsheets++], to);
+}
+
+static int web_has_word(const char* list, const char* w, int wl) {   // w is one of the space-separated words of list
     for (const char* p = list; *p; ) {
         while (*p == ' ') p++;
         const char* e = p; while (*e && *e != ' ') e++;
@@ -2356,32 +2500,66 @@ static int web_has_word(const char* list, const char* w) {   // w is one of the 
     }
     return 0;
 }
-// the declarations that apply to this tag: matching stylesheet rules in order, then style="". 0 if none
+static int web_css_fits(const struct web_css_part* r, const char* tag, const char* cls, const char* id) {
+    if (r->tag && strcmp(web_css_txt + r->tag, tag)) return 0;
+    if (r->id && strcmp(web_css_txt + r->id, id)) return 0;
+    for (const char* w = web_css_txt + r->cls; *w; ) {   // every class it names
+        int l = 0; while (w[l] && w[l] != ' ') l++;
+        if (!web_has_word(cls, w, l)) return 0;
+        w += l; if (*w) w++;
+    }
+    return 1;
+}
+static void web_low_attr(const char* a, int an, const char* name, char* out, int max) {
+    if (!web_attr(a, an, name, out, max)) out[0] = 0;
+    for (int i = 0; out[i]; i++) out[i] = web_css_ws(out[i]) ? ' ' : (char)lc(out[i]);
+}
+// the open elements, for "a b" and "a > b" rules: called after a tag's own style was looked up
+static void web_anc_tag(const char* t, int close, const char* a, int an) {
+    if (close) { for (int i = web_nanc - 1; i >= 0; i--) if (!strcmp(web_anc[i].tag, t)) { web_nanc = i; break; } return; }
+    if (web_is(t, web_void_tags) || web_is(t, (const char* const[]){ "textarea", "button", "select", "option", 0 })) return;
+    if (web_nanc && !strcmp(web_anc[web_nanc - 1].tag, t) && web_is(t, (const char* const[]){ "p", "li", "td", "th", "tr", "dt", "dd", 0 })) web_nanc--;   // the last one was never closed
+    if (web_nanc == web_anc_max) return;
+    strcpy(web_anc[web_nanc].tag, t);
+    web_low_attr(a, an, "class", web_anc[web_nanc].cls, sizeof web_anc[0].cls);
+    web_low_attr(a, an, "id", web_anc[web_nanc].id, sizeof web_anc[0].id);
+    web_nanc++;
+}
+// the declarations that apply to this tag: matching stylesheet rules, weakest first, then style="". 0 if none
 static int web_style_of(const char* t, const char* a, int an, char* out, int max) {
-    char cls[160], id[64];
-    if (!web_attr(a, an, "class", cls, sizeof cls)) cls[0] = 0;
-    if (!web_attr(a, an, "id", id, sizeof id)) id[0] = 0;
-    for (int i = 0; cls[i]; i++) cls[i] = (char)lc(cls[i]);
-    for (int i = 0; id[i]; i++) id[i] = (char)lc(id[i]);
-    int n = 0;
+    static char cls[256], id[48];
+    int hit[48], nh = 0, n = 0;
+    web_low_attr(a, an, "class", cls, sizeof cls);
+    web_low_attr(a, an, "id", id, sizeof id);
+    for (int r = 0; r < web_ncss && nh < 48; r++) {
+        if (!web_css_fits(&web_css[r].p[0], t, cls, id)) continue;
+        int up = web_nanc, k = 1;
+        for (; k < web_css[r].n; k++) {
+            const struct web_css_part* q = &web_css[r].p[k];
+            do up--; while (up >= 0 && !q->child && !web_css_fits(q, web_anc[up].tag, web_anc[up].cls, web_anc[up].id));
+            if (up < 0 || (q->child && !web_css_fits(q, web_anc[up].tag, web_anc[up].cls, web_anc[up].id))) break;
+        }
+        if (k < web_css[r].n) continue;
+        int j = nh++;
+        for (; j > 0 && web_css[hit[j - 1]].spec > web_css[r].spec; j--) hit[j] = hit[j - 1];
+        hit[j] = r;
+    }
     out[0] = 0;
-    for (int r = 0; r < web_ncss; r++) {
-        if (web_css[r].tag[0] && strcmp(web_css[r].tag, t)) continue;
-        if (web_css[r].cls[0] && !web_has_word(cls, web_css[r].cls)) continue;
-        if (web_css[r].id[0] && strcmp(web_css[r].id, id)) continue;
-        int l = web_css[r].b - web_css[r].a;
+    for (int j = 0; j < nh; j++) {
+        int l = web_css[hit[j]].b - web_css[hit[j]].a;
         if (n + l + 1 >= max) break;
-        memcpy(out + n, web_css_txt + web_css[r].a, (uint32_t)l); n += l;
+        memcpy(out + n, web_css_txt + web_css[hit[j]].a, (uint32_t)l); n += l;
     }
     out[n] = 0;
     if (n + 2 < max && web_attr(a, an, "style", out + n, max - n - 1)) { n += (int)strlen(out + n); out[n++] = ';'; out[n] = 0; }
     return n > 0;
 }
 
+static void web_flag_set(uint8_t* f, int s, int on) { *f = (uint8_t)((*f & ~(s | s << 4)) | (on ? s : s << 4)); }
 // what a tag's attributes ask for: align=center, color=, style="..." and stylesheet rules
 static void web_tag_style(const char* t, const char* a, int an, uint8_t* flags, uint32_t* rgb) {
-    char v[512];
-    int block = web_is(t, (const char* const[]){ "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "center", "table", 0 });
+    static char v[2048];
+    int block = web_is(t, (const char* const[]){ "p", "div", "section", "article", "main", "header", "footer", "ul", "ol", "li", "td", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "center", "table", 0 });
     if (block && web_attr(a, an, "align", v, sizeof v) && lc(v[0]) == 'c') *flags |= s_center;
     if (web_attr(a, an, "color", v, sizeof v)) *rgb = web_color(v);
     if (!web_style_of(t, a, an, v, sizeof v)) return;
@@ -2392,31 +2570,33 @@ static void web_tag_style(const char* t, const char* a, int an, uint8_t* flags, 
             const char* c = r + 5; while (*c == ' ') c++;
             if (*c == ':') *rgb = web_color(c + 1);
         }
-        if (block && !memcmp(r, "text-align", 10)) { const char* c = r + 10; while (*c == ' ' || *c == ':') c++; if (!memcmp(c, "center", 6)) *flags |= s_center; }
-        if (!memcmp(r, "font-weight", 11)) { const char* c = r + 11; while (*c == ' ' || *c == ':') c++; if (!memcmp(c, "bold", 4) || (*c >= '6' && *c <= '9')) *flags |= s_bold; }
-        if (!memcmp(r, "font-style", 10)) { const char* c = r + 10; while (*c == ' ' || *c == ':') c++; if (!memcmp(c, "italic", 6)) *flags |= s_ital; }
+        if (block && !memcmp(r, "text-align", 10)) { const char* c = r + 10; while (*c == ' ' || *c == ':') c++; if (memcmp(c, "inherit", 7)) web_flag_set(flags, s_center, !memcmp(c, "center", 6)); }
+        if (!memcmp(r, "font-weight", 11)) { const char* c = r + 11; while (*c == ' ' || *c == ':') c++; if (memcmp(c, "inherit", 7)) web_flag_set(flags, s_bold, !memcmp(c, "bold", 4) || (*c >= '6' && *c <= '9')); }
+        if (!memcmp(r, "font-style", 10)) { const char* c = r + 10; while (*c == ' ' || *c == ':') c++; if (memcmp(c, "inherit", 7)) web_flag_set(flags, s_ital, !memcmp(c, "italic", 6)); }
     }
 }
 
 // opening / closing tags that style what's inside them
 static void web_style_tag(const char* t, int close, const char* a, int an) {
     static const char* const styled[] = { "b", "strong", "i", "em", "cite", "h1", "h2", "h3", "h4", "h5", "h6", "th",
-                                          "center", "font", "p", "div", "span", "td", "table", "blockquote", 0 };
+                                          "center", "font", "p", "div", "span", "td", "table", "blockquote",
+                                          "section", "article", "main", "header", "footer", "aside", "nav", "label", "small", "code", "ul", "ol", "li", 0 };
     if (web_is(t, (const char* const[]){ "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "table", "tr", "ul", "ol", 0 }))
         while (web_nstk && !strcmp(web_stk[web_nstk - 1].tag, "p")) web_nstk--;   // a block ends an unclosed <p>
     if (!web_is(t, styled)) { web_restyle(); return; }
+    if (!close && web_nstk && !strcmp(t, "li") && !strcmp(web_stk[web_nstk - 1].tag, "li")) web_nstk--;   // and <li> an unclosed <li>
     if (close) {
         for (int i = web_nstk - 1; i >= 0; i--) if (!strcmp(web_stk[i].tag, t)) { web_nstk = i; break; }
     } else if (web_nstk < 48) {
         uint8_t f = 0; uint32_t rgb = 0;
-        if (!strcmp(t, "b") || !strcmp(t, "strong") || !strcmp(t, "th") || (t[0] == 'h' && t[1] >= '3')) f |= s_bold;
+        if (!strcmp(t, "b") || !strcmp(t, "strong") || !strcmp(t, "th") || (t[0] == 'h' && t[1] >= '3' && t[1] <= '6')) f |= s_bold;
         if (!strcmp(t, "h1")) f |= s_big | s_bold;
         if (!strcmp(t, "h2")) f |= s_big;
         if (!strcmp(t, "i") || !strcmp(t, "em") || !strcmp(t, "cite")) f |= s_ital;
         if (!strcmp(t, "center")) f |= s_center;
         web_tag_style(t, a, an, &f, &rgb);
         int k = 0;
-        while (t[k] && k < 7) { web_stk[web_nstk].tag[k] = t[k]; k++; }
+        while (t[k] && k < 11) { web_stk[web_nstk].tag[k] = t[k]; k++; }
         web_stk[web_nstk].tag[k] = 0;
         web_stk[web_nstk].flags = f; web_stk[web_nstk++].rgb = rgb;
     }
@@ -2540,8 +2720,9 @@ static void web_el_close(const char* t) {
 }
 // hidden by its attributes or the stylesheet: hidden, display: none or visibility: hidden (the last one wins)
 static int web_hidden(const char* t, const char* a, int an) {
-    char v[512];
+    static char v[2048];
     if (web_flag(a, an, "hidden")) return 1;
+    if (!strcmp(t, "body") || !strcmp(t, "html")) return 0;   // hidden until scripts finish: show it anyway
     if (!web_style_of(t, a, an, v, sizeof v)) return 0;
     int k = 0;
     for (int i = 0; v[i]; i++) if (v[i] != ' ') v[k++] = (char)lc(v[i]);
@@ -2747,6 +2928,8 @@ static void web_html(const char* s, int n) {
     web_cur_sty = 0; web_cur_rgb = 0;
     if (!web_again) web_pool_used = 0;                // a script's change keeps the images already loaded
     web_title[0] = 0;
+    if (!web_again) web_css_reset();
+    web_nanc = 0;
     web_css_load(s, n);
     int pre = 0, open_link = -1, plain = 1;
     for (int i = 0; i < n && i < 2048; i++) if (s[i] == '<') { plain = 0; break; }   // no tags at all: plain text
@@ -2806,6 +2989,8 @@ static void web_html(const char* s, int n) {
             if (web_is(t, blank_tags)) web_nl(1);
             else if (web_is(t, line_tags)) web_nl(0);
             web_style_tag(t, close, s + as, an);
+            web_anc_tag(t, close, s + as, an);
+            if (!close && !strcmp(t, "link")) web_css_link(s + as, an);
             if (web_js_on) { if (close) web_el_close(t); else web_el_open(t, s + as, an); }
             if (web_is(t, (const char* const[]){ "form", "input", "textarea", "button", "select", 0 })) { i = web_form_tag(t, close, s, n, as, an, i); web_el_void(); continue; }
             if (!strcmp(t, "pre")) pre = !close;
@@ -2947,9 +3132,11 @@ static const char web_start[] =
     "<li><a href=\"http://example.com/\">example.com</a>"
     "<li><a href=\"http://neverssl.com/\">neverssl.com</a></ul>"
     "<p>keys: up / down / page up / page down / home / end scroll, esc undoes typing in the bar. "
-    "click a blue link to follow it, click the scroll bar to page.</p>";
+    "click a blue link to follow it, click the scroll bar to page.</p>"
+    "<p>buttons: &lt; back, &gt; forward, r reload, h this page, * bookmark. ctrl+f finds words in the page, ctrl+l goes to the bar, ctrl+r reloads, ctrl+d bookmarks.</p>";
 
 static void web_show_start(void);
+static void web_rerender(void);
 static void web_title_set(struct Win* w);
 static void web_init(struct Win* w) {
     if (!web_page) {                                  // first time: split the free ram between the buffers
@@ -2973,13 +3160,74 @@ static void web_init(struct Win* w) {
     web_title_set(w);
 }
 
+// bookmarks: ~/bookmarks.txt, a line each: the address, a space, the title
+static const char web_bm_file[] = "~/bookmarks.txt";
+static int web_bm_line(const char* t, const char* url) {   // where url's line starts in t, -1 = it has none
+    int l = (int)strlen(url);
+    for (int i = 0; t[i]; ) {
+        if (!strncmp(t + i, url, (size_t)l) && (t[i + l] == ' ' || t[i + l] == '\n' || !t[i + l])) return i;
+        while (t[i] && t[i] != '\n') i++;
+        if (t[i]) i++;
+    }
+    return -1;
+}
+static int web_bm_has(void) { struct FSNode* f = web_cur[0] ? vfs_lookup(web_bm_file) : 0; return f && !f->is_dir && web_bm_line(f->data, web_cur) >= 0; }
+static void web_bm_toggle(void) {
+    if (memcmp(web_cur, "http", 4)) { strcpy(web_status, "only web pages can be bookmarked"); return; }
+    struct FSNode* f = vfs_lookup(web_bm_file);
+    if (!f) { vfs_touch(web_bm_file); f = vfs_lookup(web_bm_file); }
+    if (!f || f->is_dir || !vfs_can_write(f)) { strcpy(web_status, "can't write ~/bookmarks.txt"); return; }
+    int n = (int)strlen(f->data), at = web_bm_line(f->data, web_cur);
+    char* t = (char*)kmalloc((size_t)n + 400);
+    if (!t) { strcpy(web_status, "out of memory"); return; }
+    memcpy(t, f->data, (uint32_t)n);
+    if (at >= 0) {
+        int e = at; while (e < n && t[e] != '\n') e++;
+        if (e < n) e++;
+        memmove(t + at, t + e, (uint32_t)(n - e)); n -= e - at;
+    } else {
+        if (n && t[n - 1] != '\n') t[n++] = '\n';
+        for (const char* c = web_cur; *c; c++) t[n++] = *c;
+        t[n++] = ' ';
+        for (const char* c = web_title[0] ? web_title : web_cur; *c; c++) t[n++] = *c;
+        t[n++] = '\n';
+    }
+    strcpy(web_status, !vfs_write(f, t, (uint32_t)n) ? "out of memory" : at >= 0 ? "bookmark removed" : "bookmarked: the h button shows your bookmarks");
+    f->size = 0;
+    kfree(t);
+}
+
 static void web_show_start(void) {
     web_js_on = 0;
-    web_html(web_start, (int)sizeof web_start - 1);
+    int n = (int)sizeof web_start - 1;
+    memcpy(web_page, web_start, (uint32_t)n);
+    struct FSNode* f = vfs_lookup(web_bm_file);
+    if (f && !f->is_dir && f->data[0]) {
+        #define PUT(str) do { const char* s_ = str; while (*s_) web_page[n++] = *s_++; } while (0)
+        PUT("<h3>bookmarks</h3><ul>");
+        for (const char* p = f->data; *p && n < 200000; ) {   // the address goes in twice when there is no title
+            const char* e = p; while (*e && *e != ' ' && *e != '\n') e++;
+            const char* a = p, *b = e, *end = e; while (*end && *end != '\n') end++;
+            for (int part = 0; part < 2; part++) {
+                PUT(part ? "\">" : "<li><a href=\"");
+                if (part && *e == ' ' && end > e + 1) { a = e + 1; b = end; }
+                for (const char* c = a; c < b && c - a < 300; c++) { if (*c == '<') PUT("&lt;"); else if (*c == '&') PUT("&amp;"); else if (*c == '"') PUT("&quot;"); else web_page[n++] = *c; }
+            }
+            PUT("</a>");
+            p = *end ? end + 1 : end;
+        }
+        PUT("</ul>");
+        #undef PUT
+    }
+    web_html(web_page, n);
     web_cur[0] = 0; web_set_addr(""); web_scroll = 0;
     strcpy(web_status, "ready");
 }
 
+static void web_push(char st[16][256], int* n, const char* u) {   // full: forgets the oldest
+    if (*n == 16) { for (int i = 1; i < 16; i++) strcpy(st[i - 1], st[i]); (*n)--; }
+    strcpy(st[(*n)++], u);
+}
 static void web_go(struct Win* w, const char* url, int push) {
     char* u = web_fetch_url;
     int n = 0;
@@ -2988,22 +3236,38 @@ static void web_go(struct Win* w, const char* url, int push) {
     u[n] = 0;
     if (!u[0]) return;
     if (!strcmp(u, "about:console") && wj) {
-        if (push && web_cur[0] && web_hn < 16) strcpy(web_hist[web_hn++], web_cur);
+        if (push && web_cur[0]) { web_push(web_hist, &web_hn, web_cur); web_fn = 0; }
         web_show_console(); web_title_set(w); inv_all(); return;
     }
     if (push && web_cur[0]) {
-        if (web_hn == 16) { for (int i = 1; i < 16; i++) strcpy(web_hist[i - 1], web_hist[i]); web_hn--; }
-        strcpy(web_hist[web_hn++], web_cur);
+        web_push(web_hist, &web_hn, web_cur);
     }
+    if (push) web_fn = 0;
+    web_find_len = 0;
     web_set_addr(u);
     n = 0; web_status[0] = '\0';
     sb_str(web_status, &n, "loading "); sb_str(web_status, &n, u);
     inv_win(w);
-    web_img_next = web_nimgs;                         // stop loading this page's images
+    web_img_next = web_nimgs; web_sheet_next = web_nsheets;   // stop loading this page's images and stylesheets
     if (web_loading) { strcpy(web_pending, u); return; }   // an image is mid-download: start when it's done
     web_loading = web_body_on ? net_fetch_post(u, web_body, web_page, web_page_cap) : net_fetch_start(u, web_page, web_page_cap);
     web_body_on = 0;
     web_last_got = 0; web_last_shown = pit_ticks;
+}
+
+// the bar's buttons: 0 back, 1 forward, 2 reload, 3 the start page, 4 bookmark this page or not
+static void web_button(struct Win* w, int b) {
+    inv_win(w);
+    if (b == 4) { web_bm_toggle(); return; }
+    if (web_loading == 1) { strcpy(web_status, "still loading the last page..."); return; }
+    if (b == 0 && web_hn) { if (web_cur[0]) web_push(web_fwd, &web_fn, web_cur); web_go(w, web_hist[--web_hn], 0); }
+    else if (b == 1 && web_fn) { if (web_cur[0]) web_push(web_hist, &web_hn, web_cur); web_go(w, web_fwd[--web_fn], 0); }
+    else if (b == 2 && web_cur[0]) web_go(w, web_cur, 0);
+    else if (b == 3) {
+        if (web_cur[0]) { web_push(web_hist, &web_hn, web_cur); web_fn = 0; }
+        web_pending[0] = 0; web_find_len = 0;
+        web_show_start(); web_title_set(w); inv_all();
+    }
 }
 
 // an image arrived in web_page: decode it into the pool
@@ -3029,6 +3293,7 @@ static void web_done(struct Win* w, int len, const char* err) {
     web_set_addr(u);
     web_sel = 1;                                      // typing replaces the address: the bar is the only text field
     web_js_on = 0;                                    // the last page's scripts stop
+    web_css_reset();
     if (len < 0) {
         static char msg[200];
         strcpy(msg, "<title>error</title><h2>could not load the page</h2><p>"); web_cat(msg, err); web_cat(msg, "</p>");
@@ -3061,6 +3326,11 @@ static void web_poll(void) {
             web_last_got = 0; web_last_shown = pit_ticks;
             return;
         }
+        if (w && web_js_on && web_sheet_next < web_nsheets) {   // stylesheets first. js off: the page's html isn't kept, so it can't be drawn again
+            strcpy(web_img_url, web_sheets[web_sheet_next++]);   // a copy: a redirect changes it
+            if (net_fetch_start(web_img_url, web_page, web_page_cap)) web_loading = 4;
+            return;
+        }
         while (web_img_next < web_nimgs && web_imgs[web_img_next].state) web_img_next++;   // loaded before a script's change
         if (!w || web_img_next >= web_nimgs) return;
         web_resolve(web_hrefs + web_imgs[web_img_next].src, web_img_url);
@@ -3082,6 +3352,13 @@ static void web_poll(void) {
     int kind = web_loading;
     web_loading = 0;
     if (kind == 1) { web_done(w, len, err); return; }
+    if (kind == 4) {
+        if (!web_js_on || web_pending[0] || len <= 0 || err[0]) return;
+        web_css_linked(web_page, len);
+        web_rerender();
+        if (w) inv_win(w);
+        return;
+    }
     if (kind == 3) {                                  // a page's <script src>
         if (!web_js_on) return;
         JsVal r;
@@ -3153,10 +3430,11 @@ static void web_clamp(const struct Win* w) {
     if (web_scroll < 0) web_scroll = 0;
 }
 
-static void web_btn(int x, int y, const char* label) {
+enum { web_ax = 146 };                                // where the address starts, after five buttons
+static void web_btn(int x, int y, const char* label, uint32_t c) {
     gfx_fill(x, y, 24, 22, col_face);
     gfx_bevel(x, y, 24, 22, col_hi, col_dk);
-    gfx_text(x + 8, y + 3, label, col_black, gfx_none);
+    gfx_text(x + (24 - gfx_text_w(label)) / 2, y + 3, label, c, gfx_none);
 }
 
 static void web_draw_ctl(int c, int x, int y, int wpx) {
@@ -3190,11 +3468,15 @@ static void web_draw_ctl(int c, int x, int y, int wpx) {
 
 static void draw_web(struct Win* w) {
     int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w), ch = cl_h(w);
-    // address bar: back, reload, the address
+    // the bar: back, forward, reload, start page, bookmark, the address
     gfx_fill(ox, oy, cw, web_bar_h, col_face);
-    web_btn(ox + 4, oy + 4, "<");
-    web_btn(ox + 32, oy + 4, "r");
-    int ax = ox + 62, aw = cw - 62 - 6;
+    int starred = web_bm_has();
+    web_btn(ox + 4, oy + 4, "<", web_hn ? col_black : col_lo);
+    web_btn(ox + 32, oy + 4, ">", web_fn ? col_black : col_lo);
+    web_btn(ox + 60, oy + 4, "r", col_black);
+    web_btn(ox + 88, oy + 4, "h", col_black);
+    web_btn(ox + 116, oy + 4, "*", starred ? 0xE06000 : col_black);
+    int ax = ox + web_ax, aw = cw - web_ax - 6;
     gfx_fill(ax, oy + 4, aw, 22, col_white);
     gfx_bevel(ax, oy + 4, aw, 22, col_lo, col_hi);
     int fit = (aw - 12) / 8, from = web_alen > fit ? web_alen - fit : 0;
@@ -3269,6 +3551,7 @@ static void draw_web(struct Win* w) {
             uint32_t fg = in_link ? col_link : (ci < web_ncolr && web_colr[ci].a <= o) ? (uint32_t)web_colr[ci].h : col_black;
             int gx = ox + 8 + xoff + k * cw8, st = web_sty[o];
             char ch2[2] = { web_text[o], 0 };
+            if (o >= web_find_at && o < web_find_at + web_find_len) gfx_fill(gx, gy, cw8, 16 * big, 0xFFD34D);   // ctrl+f's match
             for (int b = 0; b <= ((st & s_bold) ? 1 : 0); b++) {   // bold: drawn twice, a pixel apart
                 if (st & s_ital) {                    // italic: the top half leans right
                     gfx_clip_push(0, gy, gfx_w, 8 * big);
@@ -3298,7 +3581,12 @@ static void draw_web(struct Win* w) {
     gfx_fill(ox, sy, cw, web_status_h, col_face);
     gfx_hline(ox, sy, cw, col_lo);
     gfx_clip_push(ox + 4, sy, cw - 8, web_status_h);
-    gfx_text(ox + 6, sy + 2, web_status, col_text_dim, gfx_none);
+    if (web_finding) {
+        char t[160]; int n = 0; t[0] = 0;
+        sb_str(t, &n, "find: "); sb_str(t, &n, web_find); sb_str(t, &n, "_    ");
+        sb_str(t, &n, web_find[0] && !web_find_len ? "not found" : "(enter: next, esc: done)");
+        gfx_text(ox + 6, sy + 2, t, col_black, gfx_none);
+    } else gfx_text(ox + 6, sy + 2, web_status, col_text_dim, gfx_none);
     gfx_clip_pop();
 }
 
@@ -4602,7 +4890,7 @@ static void web_js_run(void) {
         web_nscr--;
         memmove(&wj->scr[0], &wj->scr[1], (uint32_t)web_nscr * sizeof wj->scr[0]);
         if (src >= 0) {
-            char url[256];
+            char* url = web_img_url;                  // not a local: the fetch reads it after we return
             web_resolve(web_hrefs + src, url);
             if (url[0] && net_fetch_start(url, web_page, web_page_cap)) {
                 web_loading = 3;
@@ -4691,9 +4979,8 @@ static int web_typable(int k) { int t = web_ctls[k].type; return t == f_text || 
 static void web_press(struct Win* w) {
     int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w), ch = cl_h(w);
     int rows = web_view_rows(w);
-    if (in_rect(mx, my, ox + 4, oy + 4, 24, 22)) { if (web_hn) web_go(w, web_hist[--web_hn], 0); return; }
-    if (in_rect(mx, my, ox + 32, oy + 4, 24, 22)) { if (web_cur[0]) web_go(w, web_cur, 0); return; }
-    if (in_rect(mx, my, ox + 62, oy + 4, cw - 68, 22)) { web_sel = 1; web_focus = -1; inv_win(w); return; }
+    for (int b = 0; b < 5; b++) if (in_rect(mx, my, ox + 4 + 28 * b, oy + 4, 24, 22)) { web_button(w, b); return; }
+    if (in_rect(mx, my, ox + web_ax, oy + 4, cw - web_ax - 6, 22)) { web_sel = 1; web_focus = -1; web_finding = 0; inv_win(w); return; }
     int py = oy + web_bar_h, ph = ch - web_bar_h - web_status_h;
     if (in_rect(mx, my, ox + cw - web_sb_w, py, web_sb_w, ph)) {   // scroll bar: above / below the middle pages
         web_page_by(w, my < py + ph / 2 ? -(rows - 2) : rows - 2);
@@ -4747,8 +5034,39 @@ static void web_press(struct Win* w) {
     if (web_js_on) web_fire("click", tgt, 0);
 }
 
+static void web_find_from(struct Win* w, int from) {  // the next match at or after from, around the end; scrolls to it
+    int l = (int)strlen(web_find);
+    web_find_len = 0;
+    if (!l || !web_tlen) return;
+    for (int i = 0; i < web_tlen; i++) {
+        int p = (from + i) % web_tlen, k = 0, line = 0;
+        while (k < l && p + k < web_tlen && lc(web_text[p + k]) == lc(web_find[k])) k++;
+        if (k < l) continue;
+        web_find_at = p; web_find_len = l;
+        web_layout(w);
+        while (line + 1 < web_nlines && web_lines[line + 1] <= p) line++;
+        int rows = web_view_rows(w);
+        if (line < web_scroll || line >= web_scroll + rows) web_scroll = line - rows / 3;
+        web_clamp(w);
+        return;
+    }
+}
+
 static void web_key(struct Win* w, int k) {
     int rows = web_view_rows(w);
+    if (k == wk_ctrl('f')) { web_finding = 1; web_find[0] = 0; web_find_len = 0; return; }
+    if (k == wk_ctrl('l')) { web_sel = 1; web_focus = -1; web_finding = 0; return; }
+    if (k == wk_ctrl('r')) { web_button(w, 2); return; }
+    if (k == wk_ctrl('d')) { web_button(w, 4); return; }
+    if (web_finding && (k == '\n' || k == 27 || k == '\b' || (k >= 32 && k < 127))) {
+        int l = (int)strlen(web_find);
+        if (k == 27) { web_finding = web_find_len = 0; return; }
+        if (k == '\n') { web_find_from(w, web_find_at + 1); return; }
+        if (k == '\b') { if (l) web_find[l - 1] = 0; }
+        else if (l < 62) { web_find[l] = (char)k; web_find[l + 1] = 0; }
+        web_find_from(w, web_find_len ? web_find_at : web_scroll < web_nlines ? web_lines[web_scroll] : 0);   // from what is on screen
+        return;
+    }
     if (web_js_on && web_focus != -1 && web_fire("keydown", web_focus >= 0 ? web_ctls[web_focus].src : -1, k)) return;   // scripts see the key first
     if (web_focus >= web_nctls) web_focus = -2;       // a script's change took the field away
     if (k == '\t') {                                  // tab: next text field (after the last: the address bar)
@@ -4996,14 +5314,7 @@ static void games_poll(void) {
 // ---------------------------------------------------------------- mouse: actions
 static void wm_menu_action(int i) {
     if (i >= k_apps_at && i < k_apps_at + ma_n) {     // an installed app: run it in a new terminal
-        const char* e = ma_exec[i - k_apps_at];
-        int s = wm_new(win_term);
-        if (s < 0) return;
-        for (const char* c = e; *c; c++) term_putc(&wins[s], *c);
-        term_putc(&wins[s], '\n');
-        int r = term_try_prog(&wins[s], e);
-        if (r == 0) { for (const char* c = "not installed any more\n"; *c; c++) term_putc(&wins[s], *c); }
-        if (r != 1) term_prompt(&wins[s]);
+        term_launch(ma_exec[i - k_apps_at]);
         inv_all();
         return;
     }
@@ -5020,9 +5331,11 @@ static void wm_menu_action(int i) {
         case 8: wm_new(win_calc); break;
         case 9: wm_new(win_tasks); break;
         case 10: wm_new(win_pkgs); break;
-        case 12: wm_cycle(); break;
-        case 13: wm_tile(); break;
-        case 15: wm_quit = 1; break;
+        case 11: wm_new(win_hex); break;
+        case 12: wm_new(win_ide); break;
+        case 14: wm_cycle(); break;
+        case 15: wm_tile(); break;
+        case 17: wm_quit = 1; break;
         default: break;
     }
     inv_all();
@@ -5249,6 +5562,10 @@ static void window_press(int slot) {
         tasks_press(w);
     } else if (w->type == win_pkgs) {
         pkgs_press(w);
+    } else if (w->type == win_hex) {
+        hex_press(w);
+    } else if (w->type == win_ide) {
+        ide_press(w);
     } else if (w->type == win_note) {
         int sx, sy;
         note_button_rect(w, &sx, &sy);
@@ -5429,6 +5746,8 @@ static void wm_handle_key(int k) {
     else if (wins[f].type == win_photos) { photos_key(&wins[f], k); inv_win(&wins[f]); }
     else if (wins[f].type == win_calc) { calc_key(k); inv_win(&wins[f]); }
     else if (wins[f].type == win_pkgs) pkgs_key(&wins[f], k);
+    else if (wins[f].type == win_hex) hex_key(&wins[f], k);
+    else if (wins[f].type == win_ide) ide_key(&wins[f], k);
 }
 
 // ---------------------------------------------------------------- entry point
@@ -6008,9 +6327,11 @@ static void pk_button(int x, int y, int bw, const char* t, uint32_t c) {
     gfx_rrect16(x * 16, y * 16, bw * 16, 24 * 16, 12 * 16, c, c, 256, 16);
     gfx_text(x + (bw - gfx_text_w(t)) / 2, y + 4, t, col_white, gfx_none);
 }
-// y of row i, or -1 when it doesn't fit. shortcut: no scrolling, fine for ~8 packages; add a scroll bar when the repository outgrows the window
+static int pk_top;                                    // the first package shown: the wheel and up / down scroll
+// y of row i, or -1 when it doesn't show
 static int pk_row_y(struct Win* w, int i) {
-    int y = cl_y(w) + pk_bar + 8 + (i + 1) * pk_row_h; // the first row is kittix itself
+    if (i >= 0) { i -= pk_top; if (i < 0) return -1; }
+    int y = cl_y(w) + pk_bar + 8 + (i + 1) * pk_row_h; // the first row is kittix itself, always there
     return y + pk_row_h > cl_y(w) + cl_h(w) - pk_foot ? -1 : y;
 }
 static void draw_pkgs(struct Win* w) {
@@ -6034,7 +6355,12 @@ static void draw_pkgs(struct Win* w) {
         if (st == 1) pk_button(ox + cw - 92, y + 6, 80, "update", col_accent);
         }
     }
-    for (int i = 0; i < pk_nshow; i++) {
+    int fit = (ch - pk_foot - pk_bar - 8) / pk_row_h - 1, area = fit * pk_row_h;
+    if (pk_top > pk_nshow - fit) pk_top = pk_nshow - fit;
+    if (pk_top < 0) pk_top = 0;
+    if (fit > 0 && pk_nshow > fit)                    // how far down we are
+        gfx_rrect16((ox + cw - 7) * 16, (oy + pk_bar + 8 + pk_row_h + area * pk_top / pk_nshow) * 16, 4 * 16, area * fit / pk_nshow * 16, 2 * 16, 0x6A6A6A, 0x6A6A6A, 256, 16);
+    for (int i = pk_top; i < pk_nshow; i++) {
         int y = pk_row_y(w, i);
         if (y < 0) break;
         struct pkg_row* r = &pk_rows[pk_show[i]];
@@ -6090,7 +6416,7 @@ static void pkgs_press(struct Win* w) {
     if (in_rect(mx, my, ox + 130, oy + 10, 110, 24)) { pkgs_do(w, "upgrade"); return; }
     const char* nv;
     if (in_rect(mx, my, ox + cw - 92, pk_row_y(w, -1) + 6, 80, 24) && sys_newer(&nv) == 1) { pkgs_do(w, "upgrade kittix"); return; }
-    for (int i = 0; i < pk_nshow; i++) {
+    for (int i = pk_top; i < pk_nshow; i++) {
         int y = pk_row_y(w, i);
         if (y < 0) break;
         struct pkg_row* r = &pk_rows[pk_show[i]];
@@ -6104,12 +6430,471 @@ static void pkgs_press(struct Win* w) {
 }
 static void pkgs_key(struct Win* w, int k) {           // typing goes to the search box
     int n = (int)strlen(pk_find);
+    if (k == KEY_UP || k == KEY_DOWN) { pk_top += k == KEY_DOWN ? 1 : -1; inv_win(w); return; }
+    pk_top = 0;
     if (k == '\b' && n) pk_find[n - 1] = 0;
     else if (k == 27) pk_find[0] = 0;
     else if (k >= 32 && k < 127 && n < 30) { pk_find[n] = (char)k; pk_find[n + 1] = 0; }
     else return;
     pkgs_load();
     inv_win(w);
+}
+
+// ---------------------------------------------------------------- hex viewer
+// any file as bytes: offset, 16 bytes in hex, the same 16 as text. read-only, and straight from the file,
+// so it is always current. the box at the top opens a path (/... or ~/...) or jumps to a hex offset.
+enum { hx_bar = 34, hx_foot = 26 };
+static char hx_msg[64];
+static uint32_t hx_size(const struct Win* w) {       // 0 also when there is no file (any more)
+    if (!note_has_file(w)) return 0;
+    return w->fnode->size ? w->fnode->size : (uint32_t)strlen(w->fnode->data);
+}
+static int hx_rows(const struct Win* w) { int r = (cl_h(w) - hx_bar - hx_foot - 24) / 16; return r < 1 ? 1 : r; }
+static void hx_move(struct Win* w, int to) {          // w->cx: the selected byte, w->scroll: the first row shown
+    int n = (int)hx_size(w), rows = hx_rows(w);
+    if (to > n - 1) to = n - 1;
+    if (to < 0) to = 0;
+    w->cx = to;
+    if (to / 16 < w->scroll) w->scroll = to / 16;
+    if (to / 16 >= w->scroll + rows) w->scroll = to / 16 - rows + 1;
+}
+static void hx_show(struct Win* w, struct FSNode* f) {
+    int n = 0; char t[64]; t[0] = 0;
+    w->fnode = f; w->fnode_gen = f->gen; w->cx = w->scroll = 0;
+    sb_str(t, &n, "hex - "); sb_str(t, &n, f->name); t[31] = 0;
+    strcpy(w->title, t);
+    hx_msg[0] = 0;
+}
+static void hex_open(struct FSNode* f) { int s = wm_new(win_hex); if (s >= 0) hx_show(&wins[s], f); }
+static void hx_hex(char* b, int* n, uint32_t v, int digits) { while (digits--) b[(*n)++] = "0123456789abcdef"[v >> (4 * digits) & 15]; b[*n] = 0; }
+static void draw_hex(struct Win* w) {
+    int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w), ch = cl_h(w);
+    gfx_fill(ox, oy, cw, ch, 0x1E1E1E);
+    gfx_rrect16((ox + 10) * 16, (oy + 5) * 16, (cw - 20) * 16, 24 * 16, 12 * 16, 0x2A2A2A, 0x444444, 256, 16);
+    gfx_text(ox + 24, oy + 9, w->len ? w->line : "type a path to open, or a hex offset to jump to, then press enter", w->len ? col_white : 0x8A8A8A, gfx_none);
+    if (w->len) gfx_fill(ox + 25 + gfx_text_w(w->line), oy + 10, 2, 15, col_white);
+    gfx_hline(ox, oy + hx_bar, cw, 0x333333);
+    int n = (int)hx_size(w), rows = hx_rows(w), y0 = oy + hx_bar + 24;
+    if (w->cx >= n) hx_move(w, w->cx);                // the file shrank
+    gfx_text_mono(ox + 96, oy + hx_bar + 5, "0  1  2  3  4  5  6  7   8  9  a  b  c  d  e  f", 0x6A6A6A, gfx_none);
+    const uint8_t* d = n ? (const uint8_t*)w->fnode->data : 0;
+    for (int r = 0; r < rows && (w->scroll + r) * 16 < n; r++) {
+        int at = (w->scroll + r) * 16, y = y0 + r * 16, k = 0;
+        char t[12];
+        hx_hex(t, &k, (uint32_t)at, 8);
+        gfx_text_mono(ox + 10, y, t, 0x6A9955, gfx_none);
+        for (int i = 0; i < 16 && at + i < n; i++) {
+            uint8_t b = d[at + i];
+            int x = ox + 88 + i * 24 + (i >= 8 ? 8 : 0), tx = ox + 492 + i * 8, on = at + i == w->cx;
+            uint32_t c = on ? col_white : !b ? 0x5A5A5A : b >= 32 && b < 127 ? 0xE8E8E8 : 0xCE9178;
+            if (on) { gfx_fill(x - 2, y, 20, 16, col_accent); gfx_fill(tx, y, 8, 16, col_accent); }
+            k = 0; hx_hex(t, &k, b, 2);
+            gfx_text_mono(x, y, t, c, gfx_none);
+            gfx_glyph(tx, y, b >= 32 && b < 127 ? (char)b : '.', c, gfx_none);
+        }
+    }
+    gfx_fill(ox, oy + ch - hx_foot, cw, hx_foot, 0x2B2B2B);
+    char s[160]; int k = 0; s[0] = 0;
+    if (hx_msg[0]) sb_str(s, &k, hx_msg);
+    else if (w->fnode && !note_has_file(w)) sb_str(s, &k, "the file was deleted");
+    else if (!n) sb_str(s, &k, w->fnode ? "empty file" : "no file open");
+    else {                                            // the selected byte, alone and with the ones after it (little-endian)
+        uint32_t v = 0;
+        for (int i = 3; i >= 0; i--) v = v << 8 | (w->cx + i < n ? d[w->cx + i] : 0);
+        sb_str(s, &k, "offset "); hx_hex(s, &k, (uint32_t)w->cx, 8);
+        sb_str(s, &k, " of "); hx_hex(s, &k, (uint32_t)n, 8);
+        sb_str(s, &k, "    byte "); sb_num(s, &k, v & 255);
+        if (w->cx + 1 < n) { sb_str(s, &k, "    16-bit "); sb_num(s, &k, v & 65535); }
+        if (w->cx + 3 < n) { sb_str(s, &k, "    32-bit "); sb_num(s, &k, v); }
+    }
+    gfx_text(ox + 10, oy + ch - hx_foot + 5, s, col_bar_text, gfx_none);
+}
+static void hex_press(struct Win* w) {
+    int r = my - cl_y(w) - hx_bar - 24, x = mx - cl_x(w), c = -1;
+    if (r < 0 || r / 16 >= hx_rows(w)) return;
+    if (x >= 492 && x < 620) c = (x - 492) / 8;
+    else if (x >= 86 && x < 86 + 8 * 24) c = (x - 86) / 24;
+    else if (x >= 94 + 8 * 24 && x < 94 + 16 * 24) c = (x - 94) / 24;
+    int to = (w->scroll + r / 16) * 16 + c;
+    if (c >= 0 && to < (int)hx_size(w)) { w->cx = to; hx_msg[0] = 0; inv_win(w); }
+}
+static void hex_key(struct Win* w, int k) {
+    int page = hx_rows(w) * 16;
+    hx_msg[0] = 0;
+    if (k == KEY_LEFT) hx_move(w, w->cx - 1);
+    else if (k == KEY_RIGHT) hx_move(w, w->cx + 1);
+    else if (k == KEY_UP) { if (w->cx >= 16) hx_move(w, w->cx - 16); }
+    else if (k == KEY_DOWN) { if (w->cx + 16 < (int)hx_size(w)) hx_move(w, w->cx + 16); }
+    else if (k == KEY_PGUP) hx_move(w, w->cx - page);
+    else if (k == KEY_PGDN) hx_move(w, w->cx + page);
+    else if (k == KEY_HOME) hx_move(w, 0);
+    else if (k == KEY_END) hx_move(w, 0x7FFFFFFF);
+    else if (k == '\b') { if (w->len) w->line[--w->len] = 0; }
+    else if (k == 27) { w->len = 0; w->line[0] = 0; }
+    else if (k == '\n' && w->len) {
+        if (w->line[0] == '/' || w->line[0] == '~') {
+            struct FSNode* f = vfs_lookup(w->line);
+            if (!f || f->is_dir) strcpy(hx_msg, f ? "that is a folder" : "no such file");
+            else hx_show(w, f);
+        } else {
+            uint32_t v = 0; int bad = 0;
+            for (const char* p = w->line[0] == '0' && w->line[1] == 'x' ? w->line + 2 : w->line; *p; p++) {
+                int d = *p >= '0' && *p <= '9' ? *p - '0' : (*p | 32) >= 'a' && (*p | 32) <= 'f' ? (*p | 32) - 87 : -1;
+                if (d < 0 || v >> 28) bad = 1;
+                v = v << 4 | (uint32_t)(d & 15);
+            }
+            if (bad) strcpy(hx_msg, "not a path (/... or ~/...) or a hex offset");
+            else if (v >= hx_size(w)) strcpy(hx_msg, "past the end of the file");
+            else hx_move(w, (int)v);
+        }
+        if (!hx_msg[0]) { w->len = 0; w->line[0] = 0; }
+    } else if (k >= 32 && k < 127 && w->len < 90) { w->line[w->len++] = (char)k; w->line[w->len] = 0; }
+    inv_win(w);
+}
+
+// ---------------------------------------------------------------- ide
+// write c, build it with cc (programs/cc.c) and run it: line numbers, colours, undo, find, and a build
+// error puts the cursor on its line. one window; its text stays when the window closes, so nothing
+// unsaved is lost until another user opens it, or kittix stops. cc runs as a task (prog.c) whose output comes to ide_out.
+// shortcut: one file at a time and no selection or clipboard (kittix has none yet); add with a system
+// clipboard. tabs in a file become 4 spaces.
+enum { ide_bar = 34, ide_outh = 96, ide_foot = 22, ide_gut = 48, ide_max = 1 << 20, ide_undo_n = 8192 };
+static char* ide_t; static int ide_n, ide_cap;        // the text
+static int ide_cur, ide_top, ide_left, ide_want;      // cursor, first line and column shown, the column up / down aim for
+static char ide_path[100], ide_open_path[100], ide_find[64];   // the path box, the file being edited, the find box
+static int ide_focus;                                 // keys go to: 0 the text, 1 the path box, 2 the find box
+static int ide_dirty, ide_sure, ide_run, ide_errline; // ide_sure: asked once about losing changes
+static char ide_out[4096], ide_msg[96]; static int ide_on, ide_user = -1;   // ide_user: whose text this is
+static struct { int pos; char c, ins; uint16_t grp; } ide_un[ide_undo_n]; static int ide_un_n; static uint16_t ide_grp;
+
+static int ide_room(int n) {                          // room for n characters. 0 = too big or out of memory
+    if (n < ide_cap) return 1;
+    if (n >= ide_max) return 0;
+    int c = n * 2 < 16384 ? 16384 : n * 2;
+    char* t = (char*)kmalloc((size_t)c);
+    if (!t) return 0;
+    if (ide_t) { memcpy(t, ide_t, (uint32_t)ide_n); kfree(ide_t); }
+    ide_t = t; ide_cap = c;
+    return 1;
+}
+static void ide_log(int pos, char c, int ins) {
+    if (ide_un_n == ide_undo_n) { memmove(ide_un, ide_un + ide_undo_n / 2, sizeof ide_un / 2); ide_un_n = ide_undo_n / 2; }   // forget the oldest half
+    ide_un[ide_un_n].pos = pos; ide_un[ide_un_n].c = c; ide_un[ide_un_n].ins = (char)ins; ide_un[ide_un_n++].grp = ide_grp;
+}
+static void ide_raw_ins(int p, char c) { memmove(ide_t + p + 1, ide_t + p, (uint32_t)(ide_n - p)); ide_t[p] = c; ide_n++; }
+static void ide_raw_del(int p) { memmove(ide_t + p, ide_t + p + 1, (uint32_t)(ide_n - p - 1)); ide_n--; }
+static void ide_ins(char c) {
+    if (!ide_room(ide_n + 1)) { strcpy(ide_msg, "the file is too big"); return; }
+    ide_log(ide_cur, c, 1); ide_raw_ins(ide_cur++, c);
+    ide_dirty = 1; ide_errline = 0;
+}
+static void ide_del(int p) {
+    if (p < 0 || p >= ide_n) return;
+    ide_log(p, ide_t[p], 0); ide_raw_del(p);
+    ide_cur = p; ide_dirty = 1; ide_errline = 0;
+}
+static void ide_undo(void) {
+    if (!ide_un_n) { strcpy(ide_msg, "nothing to undo"); return; }
+    uint16_t g = ide_un[ide_un_n - 1].grp;
+    while (ide_un_n && ide_un[ide_un_n - 1].grp == g) {
+        int p = ide_un[--ide_un_n].pos;
+        if (ide_un[ide_un_n].ins) { ide_raw_del(p); ide_cur = p; }
+        else { ide_raw_ins(p, ide_un[ide_un_n].c); ide_cur = p + 1; }   // fits: the text was this long before
+    }
+    ide_dirty = 1;
+}
+static int ide_bol(int p) { while (p > 0 && ide_t[p - 1] != '\n') p--; return p; }
+static int ide_eol(int p) { while (p < ide_n && ide_t[p] != '\n') p++; return p; }
+static int ide_line_at(int p) { int l = 0; for (int i = 0; i < p; i++) l += ide_t[i] == '\n'; return l; }
+static int ide_line_start(int l) {                    // past the last line: the last line
+    int p = 0;
+    while (l > 0 && p < ide_n) if (ide_t[p++] == '\n') l--;
+    return ide_bol(p);
+}
+static int ide_rows(const struct Win* w) { int r = (cl_h(w) - ide_bar - ide_outh - ide_foot - 8) / 16; return r < 1 ? 1 : r; }
+static int ide_cols(const struct Win* w) { int c = (cl_w(w) - ide_gut - 8) / 8; return c < 1 ? 1 : c; }
+static void ide_see(const struct Win* w) {            // scrolls so the cursor shows
+    int l = ide_line_at(ide_cur), c = ide_cur - ide_bol(ide_cur), rows = ide_rows(w), cols = ide_cols(w);
+    if (l < ide_top) ide_top = l;
+    if (l >= ide_top + rows) ide_top = l - rows + 1;
+    if (c < ide_left) ide_left = c;
+    if (c >= ide_left + cols) ide_left = c - cols + 1;
+}
+static void ide_load(struct FSNode* f) {              // f: the file, or 0 for a new one at ide_path
+    int n = f ? (int)(f->size ? f->size : strlen(f->data)) : 0, k = 0;
+    for (int i = 0; i < n; i++) {
+        if (!f->data[i]) { strcpy(ide_msg, "not a text file: open it in the hex viewer"); return; }
+        k += f->data[i] == '\t' ? 4 : 1;
+    }
+    if (!ide_room(k + 1)) { strcpy(ide_msg, "the file is too big"); return; }
+    ide_n = 0;
+    for (int i = 0; i < n; i++) {
+        if (f->data[i] == '\t') { memset(ide_t + ide_n, ' ', 4); ide_n += 4; }
+        else if (f->data[i] != '\r') ide_t[ide_n++] = f->data[i];
+    }
+    ide_cur = ide_top = ide_left = ide_want = ide_un_n = ide_dirty = ide_errline = ide_focus = ide_on = 0;
+    ide_out[0] = 0;
+    if (f) fm_path(f, ide_path, sizeof ide_path);
+    strcpy(ide_open_path, ide_path);
+    strcpy(ide_msg, f ? "opened" : "new file: ctrl+s creates it");
+}
+static int ide_ask(void) {                            // 1 = there are changes to lose, and we only just said so
+    if (!ide_dirty || ide_sure) return 0;
+    ide_sure = 1; strcpy(ide_msg, "unsaved changes! ctrl+s saves them; do that again to throw them away");
+    return 1;
+}
+static void ide_open(struct FSNode* f) {              // from the file manager
+    int s = wm_new(win_ide);
+    if (s < 0) return;
+    char p[100];
+    fm_path(f, p, sizeof p);
+    if (strcmp(p, ide_open_path) && !ide_ask()) { ide_sure = 0; ide_load(f); }
+    inv_win(&wins[s]);
+}
+static void ide_init(void) {                          // the window opened
+    ide_focus = 0;
+    if (ide_open_path[0] && ide_user == current_user) return;   // still has its text from last time
+    ide_user = current_user; ide_dirty = ide_sure = 0;
+    static const char hello[] = "// type here. ctrl+r builds and runs it.\nint main() {\n    print(\"hello from kittix!\\n\");\n    return 0;\n}\n";
+    struct FSNode* f = vfs_lookup("~/main.c");
+    if (f && f->is_dir) f = 0;
+    fm_path(user_home(current_user), ide_path, 80); strcpy(ide_path + strlen(ide_path), "/main.c");
+    ide_load(f);
+    if (!f && ide_room(sizeof hello)) { ide_n = (int)sizeof hello - 1; memcpy(ide_t, hello, (uint32_t)ide_n); }
+}
+static void ide_enter_path(void) {
+    if (!ide_path[0]) { strcpy(ide_path, ide_open_path); ide_focus = 0; return; }
+    struct FSNode* f = vfs_lookup(ide_path);
+    if (f && f->is_dir) { strcpy(ide_msg, "that is a folder"); return; }
+    if (ide_ask()) return;
+    ide_sure = 0;
+    ide_load(f);
+}
+static int ide_save(void) {
+    struct FSNode* f = vfs_lookup(ide_open_path);
+    if (!f) { vfs_touch(ide_open_path); f = vfs_lookup(ide_open_path); }
+    if (!f || f->is_dir) { strcpy(ide_msg, "can't create that file (is the folder there, and yours?)"); return 0; }
+    if (!vfs_can_write(f)) { strcpy(ide_msg, "permission denied"); return 0; }
+    if (!vfs_write(f, ide_t, (uint32_t)ide_n)) { strcpy(ide_msg, "out of memory: not saved"); return 0; }
+    f->size = 0;                                      // text, as notepad leaves it
+    fm_path(f, ide_open_path, sizeof ide_open_path); strcpy(ide_path, ide_open_path);
+    ide_dirty = ide_sure = 0;
+    strcpy(ide_msg, "saved");
+    return 1;
+}
+static void ide_put(const char* s, int n) { for (int i = 0; i < n && ide_on < (int)sizeof ide_out - 1; i++) ide_out[ide_on++] = s[i]; ide_out[ide_on] = 0; }
+static void ide_build(struct Win* w, int run) {
+    int slot = (int)(w - wins);
+    if (task_of(slot) >= 0 || !ide_save()) return;
+    int l = (int)strlen(ide_open_path);
+    ide_on = 0; ide_out[0] = 0; ide_errline = 0;
+    if (l < 3 || strcmp(ide_open_path + l - 2, ".c")) { strcpy(ide_msg, "saved, but only .c files can be built"); return; }
+    if (l > 88) { strcpy(ide_msg, "saved, but the path is too long for cc"); return; }
+    for (int i = 0; i < l; i++) if (ide_open_path[i] == ' ') { strcpy(ide_msg, "saved, but cc can't take a path with spaces"); return; }
+    struct FSNode* cc = vfs_lookup("/bin/cc");
+    if (!cc) { strcpy(ide_msg, "/bin/cc is missing"); return; }
+    const char* err;
+    prog_gui = &wm_hooks;
+    int t = prog_start(cc, "cc", ide_open_path, 1, &err);
+    if (t < 0) { strcpy(ide_msg, err); return; }
+    t_term[t] = slot; t_app[t] = -1; t_px[t] = 0;
+    ide_run = run;
+    strcpy(ide_msg, "building...");
+}
+// cc ended. r: what went wrong, in words (0 = it built)
+static void ide_built(struct Win* w, const char* r) {
+    if (!r) {
+        strcpy(ide_msg, "built");
+        if (!ide_run) return;
+        for (int i = 0; i < win_max; i++) if (wins[i].used && wins[i].type == win_term && !memcmp(wins[i].title, "run: ", 5)) wm_close(i);   // the last run
+        char cmd[100], t[128];
+        strcpy(cmd, ide_open_path); cmd[strlen(cmd) - 2] = 0;
+        int s = term_launch(cmd), n = 0;
+        if (s < 0) { strcpy(ide_msg, "built, but there are too many windows open to run it"); return; }
+        const char* name = cmd;
+        for (const char* c = cmd; *c; c++) if (*c == '/') name = c + 1;
+        t[0] = 0; sb_str(t, &n, "run: "); sb_str(t, &n, name); t[31] = 0;
+        strcpy(wins[s].title, t);
+        return;
+    }
+    strcpy(ide_msg, "the build failed");
+    if (!ide_on) ide_put(r, (int)strlen(r));
+    int pl = (int)strlen(ide_open_path), line = 0;    // "<path>:<line>: error: ..."
+    if (strncmp(ide_out, ide_open_path, (size_t)pl) || ide_out[pl] != ':') return;
+    for (const char* p = ide_out + pl + 1; *p >= '0' && *p <= '9' && line < 1000000; p++) line = line * 10 + *p - '0';
+    if (line) { ide_cur = ide_line_start(line - 1); ide_want = ide_focus = 0; ide_errline = line; ide_see(w); }
+}
+static void ide_find_next(struct Win* w, int from) {
+    int l = (int)strlen(ide_find);
+    if (!l) return;
+    for (int i = 0; i < ide_n; i++) {
+        int p = (from + i) % ide_n, k = 0;
+        while (k < l && p + k < ide_n && lc(ide_t[p + k]) == lc(ide_find[k])) k++;
+        if (k < l) continue;
+        ide_cur = p; ide_want = p - ide_bol(p); ide_see(w); ide_msg[0] = 0;
+        return;
+    }
+    strcpy(ide_msg, "not found");
+}
+
+static const char* const ide_btns[3] = { "save", "build", "run" };
+static void ide_btn(const struct Win* w, int i, int* x, int* y) { *x = cl_x(w) + cl_w(w) - 10 - (3 - i) * 72; *y = cl_y(w) + 5; }
+static int ide_word(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+static int ide_in(const char* const* list, const char* s, int n) {
+    for (int i = 0; list[i]; i++) if ((int)strlen(list[i]) == n && !memcmp(list[i], s, (uint32_t)n)) return 1;
+    return 0;
+}
+static uint32_t ide_word_col(const char* s, int n) {
+    static const char* const kw[] = { "int", "char", "void", "unsigned", "long", "const", "static", "if", "else", "while", "for", "do",
+        "return", "break", "continue", "sizeof", "struct", "enum", 0 };
+    static const char* const lib[] = { "print", "print_int", "getkey", "pollkey", "sleep_ms", "ticks_ms", "readfile", "writefile", "clear", "random",
+        "open_window", "present", "mouse", "RGB", "strlen", "strcmp", "atoi", "readline", "fill_rect", "write", "exit", 0 };
+    return s[0] >= '0' && s[0] <= '9' ? 0xB5CEA8 : ide_in(kw, s, n) ? 0x569CD6 : ide_in(lib, s, n) ? 0xDCDCAA : 0xD4D4D4;
+}
+static void draw_ide(struct Win* w) {
+    int ox = cl_x(w), oy = cl_y(w), cw = cl_w(w), ch = cl_h(w), rows = ide_rows(w), cols = ide_cols(w);
+    int focused = wm_focus() == (int)(w - wins), blink = focused && ((pit_ticks / 50) & 1) == 0;
+    int n = 0, bx, by; char t[160];
+    gfx_fill(ox, oy, cw, ch, 0x1E1E1E);
+    // the path box and the buttons
+    ide_btn(w, 0, &bx, &by);
+    gfx_rrect16((ox + 10) * 16, by * 16, (bx - ox - 18) * 16, 24 * 16, 12 * 16, 0x2A2A2A, ide_focus == 1 ? 0x666666 : 0x3A3A3A, 256, 16);
+    gfx_clip_push(ox + 20, oy, bx - ox - 38, ide_bar);
+    t[0] = 0; sb_str(t, &n, ide_path); if (ide_dirty && ide_focus != 1) sb_str(t, &n, "  (not saved)");
+    gfx_text(ox + 22, oy + 9, t, col_white, gfx_none);
+    if (ide_focus == 1 && blink) gfx_fill(ox + 23 + gfx_text_w(ide_path), oy + 10, 2, 15, col_white);
+    gfx_clip_pop();
+    for (int i = 0; i < 3; i++) { ide_btn(w, i, &bx, &by); pk_button(bx, by, 66, ide_btns[i], i == 2 ? 0x2E8B3C : 0x3A3A3A); }
+    gfx_hline(ox, oy + ide_bar, cw, 0x333333);
+    // the text, coloured from its very start: a /* comment can begin far above the screen
+    enum { code, line_c, block_c, hash, str };        // what we are in; str: a "..." or '...' that ends with quote
+    int y0 = oy + ide_bar + 4, line = 0, col = 0, in = code, from = 0, cl = ide_line_at(ide_cur);   // from: where it began
+    char quote = 0;
+    uint32_t c = 0;
+    gfx_clip_push(ox, oy + ide_bar + 1, cw, rows * 16 + 6);
+    for (int i = 0; i <= ide_n && line < ide_top + rows; i++) {
+        int y = y0 + (line - ide_top) * 16, vis = line >= ide_top;
+        if (!col && vis) {                            // its number, and a mark behind the cursor's or the error's line
+            if (line + 1 == ide_errline) gfx_fill(ox + ide_gut - 4, y, cw - ide_gut + 4, 16, 0x5A1D1D);
+            else if (line == cl && focused) gfx_fill(ox + ide_gut - 4, y, cw - ide_gut + 4, 16, 0x282828);
+            int k = 0; char num[12]; num[0] = 0;
+            sb_num(num, &k, (uint32_t)line + 1);
+            gfx_text_mono(ox + ide_gut - 12 - 8 * k, y, num, line == cl ? 0xC6C6C6 : 0x6A6A6A, gfx_none);
+        }
+        if (i == ide_cur && vis && !ide_focus && blink && col >= ide_left) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 2, 16, col_white);
+        if (i == ide_n) break;
+        char a = ide_t[i], b = i + 1 < ide_n ? ide_t[i + 1] : 0;
+        if (a == '\n') { line++; col = 0; if (in != block_c) in = code; continue; }
+        if (in == code) {
+            from = i;
+            if (a == '/' && b == '/') in = line_c;
+            else if (a == '/' && b == '*') in = block_c;
+            else if (a == '"' || a == '\'') { in = str; quote = a; }
+            else if (a == '#') in = hash;
+            else if (!ide_word(a)) c = 0xD4D4D4;
+            else if (!i || !ide_word(ide_t[i - 1])) { int e = i; while (e < ide_n && ide_word(ide_t[e])) e++; c = ide_word_col(ide_t + i, e - i); }
+        }
+        if (in != code) c = in == hash ? 0xC586C0 : in == str ? 0xCE9178 : 0x6A9955;
+        if (vis && col >= ide_left && col - ide_left < cols && a != ' ') gfx_glyph(ox + ide_gut + (col - ide_left) * 8, y, a, c, gfx_none);
+        col++;
+        if (in == block_c && a == '/' && i > from + 2 && ide_t[i - 1] == '*') in = code;
+        if (in == str && a == quote && i > from) { int s = i - 1; while (s > from && ide_t[s] == '\\') s--; if ((i - 1 - s) % 2 == 0) in = code; }   // not a \" inside it
+    }
+    gfx_clip_pop();
+    // what the build said
+    int py = oy + ch - ide_foot - ide_outh, lines = 0;
+    gfx_fill(ox, py, cw, ide_outh, 0x181818);
+    gfx_hline(ox, py, cw, 0x333333);
+    gfx_clip_push(ox + 8, py, cw - 16, ide_outh);
+    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save    ctrl+b build    ctrl+r run    ctrl+z undo    ctrl+f find    ctrl+o open", 0x7A7A7A, gfx_none);
+    for (const char* p = ide_out; *p && lines < 5; lines++) {
+        int k = 0;
+        while (p[k] && p[k] != '\n' && k < 150) { t[k] = p[k]; k++; }
+        t[k] = 0;
+        gfx_text_mono(ox + 10, py + 6 + lines * 17, t, ide_errline ? 0xF48771 : 0xC8C8C8, gfx_none);
+        p += k; if (*p == '\n') p++;
+    }
+    gfx_clip_pop();
+    // status line
+    int sy = oy + ch - ide_foot;
+    gfx_fill(ox, sy, cw, ide_foot, ide_focus == 2 ? 0x3A3A3A : 0x2B2B2B);
+    n = 0; t[0] = 0;
+    sb_str(t, &n, "line "); sb_num(t, &n, (uint32_t)cl + 1); sb_str(t, &n, ", column "); sb_num(t, &n, (uint32_t)(ide_cur - ide_bol(ide_cur)) + 1);
+    gfx_text(ox + cw - 10 - gfx_text_w(t), sy + 3, t, col_bar_text, gfx_none);
+    n = 0; t[0] = 0;
+    if (ide_focus == 2) { sb_str(t, &n, "find: "); sb_str(t, &n, ide_find); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, "(enter: next, esc: done)"); }
+    sb_str(t, &n, ide_msg);
+    gfx_text(ox + 10, sy + 3, t, col_bar_text, gfx_none);
+}
+static void ide_press(struct Win* w) {
+    int bx, by;
+    inv_win(w);
+    for (int i = 0; i < 3; i++) {
+        ide_btn(w, i, &bx, &by);
+        if (!in_rect(mx, my, bx, by, 66, 24)) continue;
+        if (i) ide_build(w, i == 2); else ide_save();
+        return;
+    }
+    ide_btn(w, 0, &bx, &by);
+    if (in_rect(mx, my, cl_x(w) + 10, by, bx - cl_x(w) - 18, 24)) { ide_focus = 1; ide_msg[0] = 0; return; }
+    int r = my - cl_y(w) - ide_bar - 4, c = (mx - cl_x(w) - ide_gut + 4) / 8;
+    if (r < 0 || r / 16 >= ide_rows(w)) return;
+    int p = ide_line_start(ide_top + r / 16), e = ide_eol(p);
+    p += (c < 0 ? 0 : c) + ide_left;
+    ide_cur = p > e ? e : p;
+    ide_want = ide_cur - ide_bol(ide_cur);
+    ide_focus = 0;
+    strcpy(ide_path, ide_open_path);
+}
+static void ide_key(struct Win* w, int k) {
+    if (k != '\n' || ide_focus != 1) ide_sure = 0;    // enter in the path box: the answer to "unsaved changes"
+    ide_msg[0] = 0;
+    inv_win(w);
+    if (k == wk_ctrl_s) { ide_save(); return; }
+    if (k == wk_ctrl('b')) { ide_build(w, 0); return; }
+    if (k == wk_ctrl('r')) { ide_build(w, 1); return; }
+    if (k == wk_ctrl('o')) { ide_focus = 1; ide_path[0] = 0; return; }
+    if (k == wk_ctrl('f')) { ide_focus = 2; ide_find[0] = 0; return; }
+    if (k == wk_ctrl('z')) { ide_undo(); ide_want = ide_cur - ide_bol(ide_cur); ide_see(w); return; }
+    if (ide_focus) {                                  // typing in the path or the find box
+        char* b = ide_focus == 1 ? ide_path : ide_find;
+        int l = (int)strlen(b), max = ide_focus == 1 ? 98 : 62;
+        if (k == 27) { if (ide_focus == 1) strcpy(ide_path, ide_open_path); ide_focus = 0; }
+        else if (k == '\n') { if (ide_focus == 1) ide_enter_path(); else ide_find_next(w, ide_cur + 1); }
+        else if (k == '\b') { if (l) b[l - 1] = 0; }
+        else if (k >= 32 && k < 127 && l < max) { b[l] = (char)k; b[l + 1] = 0; if (ide_focus == 2) ide_find_next(w, ide_cur); }
+        return;
+    }
+    ide_grp++;                                        // each key is one undo step
+    int bol = ide_bol(ide_cur), eol = ide_eol(ide_cur), page = ide_rows(w) - 1;
+    int blank = 1;                                    // only spaces before the cursor on its line
+    for (int i = bol; i < ide_cur; i++) if (ide_t[i] != ' ') blank = 0;
+    int dl = k == KEY_UP ? -1 : k == KEY_DOWN ? 1 : k == KEY_PGUP ? -page : k == KEY_PGDN ? page : 0;
+    if (dl) {
+        int p = ide_line_start(ide_line_at(ide_cur) + dl), e = ide_eol(p);
+        ide_cur = p + ide_want > e ? e : p + ide_want;
+        ide_see(w);
+        return;
+    }
+    if (k == KEY_LEFT) { if (ide_cur) ide_cur--; }
+    else if (k == KEY_RIGHT) { if (ide_cur < ide_n) ide_cur++; }
+    else if (k == KEY_HOME) { int f = bol; while (f < eol && ide_t[f] == ' ') f++; ide_cur = ide_cur == f ? bol : f; }   // the first letter, then column 1
+    else if (k == KEY_END) ide_cur = eol;
+    else if (k == KEY_DEL) ide_del(ide_cur);
+    else if (k == '\b') { for (int m = blank && ide_cur > bol ? (ide_cur - bol - 1) % 4 + 1 : 1; m > 0; m--) ide_del(ide_cur - 1); }   // in the indent: one step back
+    else if (k == '\t') { for (int m = 4 - (ide_cur - bol) % 4; m > 0; m--) ide_ins(' '); }
+    else if (k == '\n') {                             // keeps the indent, one deeper after a {
+        int in = 0;
+        while (bol + in < ide_cur && ide_t[bol + in] == ' ') in++;
+        if (ide_cur > bol && ide_t[ide_cur - 1] == '{') in += 4;
+        ide_ins('\n');
+        while (in-- > 0) ide_ins(' ');
+    } else if (k >= 32 && k < 127) {
+        if (k == '}' && blank) for (int m = ide_cur - bol < 4 ? ide_cur - bol : 4; m > 0; m--) ide_del(ide_cur - 1);   // alone on its line: one step back out
+        ide_ins((char)k);
+    } else return;
+    ide_want = ide_cur - ide_bol(ide_cur);
+    ide_see(w);
 }
 
 // ---------------------------------------------------------------- photos
@@ -6245,6 +7030,9 @@ static void wm_wheel(int dz) {
     struct Win* w = &wins[slot];
     if (w->type == win_files) { w->scroll += dz * 40; if (w->scroll < 0) w->scroll = 0; }
     else if (w->type == win_web) web_page_by(w, dz * 3);
+    else if (w->type == win_pkgs) pk_top += dz;       // draw_pkgs keeps it in range
+    else if (w->type == win_hex) { int m = ((int)hx_size(w) + 15) / 16 - hx_rows(w); w->scroll += dz * 3; if (w->scroll > m) w->scroll = m; if (w->scroll < 0) w->scroll = 0; }
+    else if (w->type == win_ide) { int m = ide_line_at(ide_n); ide_top += dz * 3; if (ide_top > m) ide_top = m; if (ide_top < 0) ide_top = 0; }
     else if (w->type == win_photos && !ph_n) return;
     else if (w->type == win_photos && ph_view >= 0) { ph_view = (ph_view + (dz > 0 ? 1 : ph_n - 1)) % ph_n; ph_sel = ph_view; }
     else if (w->type == win_photos) {

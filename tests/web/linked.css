@@ -1,0 +1,13 @@
+/* linked { color: red } */
+.box .in { color: #cc0000 }
+ul > li { color: rgb(0, 128, 0); }
+.gone { display: none }
+h2 { text-align: center }
+h2.left { text-align: left !important }
+@media print { p { display: none } }
+@media (max-width: 600px) { p { display: none } }
+@media (min-width: 700px) { .wide { color: #0000ff } }
+@media (min-width: 1400px) { .wide { display: none } }
+body { display: none }
+a:hover { display: none }
+#x { color: purple } .x { color: red }

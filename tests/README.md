@@ -17,7 +17,7 @@ by a tool, not assumed.
   `tools/make_test_cases.py`: `evil`, `evil2`, `wrongarch`, `toobig`, `badsum`, `rollback`, `notkpkg`, `cut`.
 - `tests/web/js.html`: the browser's javascript test page; serve it with
   `python -m http.server 8000 --bind 127.0.0.1 --directory tests/web` and open `http://10.0.2.2:8000/js.html`
-  in kittix. it prints "N passed, M failed".
+  in kittix. it prints "N passed, M failed". `css.html` and `linked.html` (with `linked.css`) test styles: each line says how it should look.
 - `tests/js/`: the javascript engine on the host: `clang -m32 -Isrc tests/js/host.c src/js.c src/js_lib.c -o js_host.exe`,
   then `js_host.exe tests/js/engine.js` (136 checks).
 
@@ -99,9 +99,19 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | https://example.com | pass, no script error (bug found: top-level script functions weren't on `window`, so `element.addEventListener` was undefined and every page using it failed; fixed). other scripts show as `???` |
 | expired and self-signed certificates | refused with a clear message |
 | stylesheets (`tests/web/css.html`: tag, class, id, comma lists, comments, later rule wins, inline wins, skipped combinators and @media) | 12 of 12 lines as described (1.0.2) |
+| linked stylesheets (`tests/web/linked.html`: descendant and child rules, specificity, `!important`, `rgb()`, `@media` widths, turning a style off, a missing file) | every line as described (1.0.7) |
+| browser: back, forward, start page, bookmark added and listed after a reboot, find (next, not found), a wikipedia article with its stylesheets | pass (1.0.7; bug found: the address of a `<script src>` was read after its memory was reused; fixed) |
 | plain http page with javascript (`tests/web/js.html`) | 14 passed, 0 failed (bug found: `parentElement` of a list item added after others was wrong; fixed) |
 | no network card / link down | clear message in the browser, ping and pkg |
 | remote desktop (`remote`, `curl http://127.0.0.1:8080`) | page served; wrong pin 403; right pin a 1024x768 frame |
+
+### ide and hex viewer (1.0.7)
+
+| test | result |
+|---|---|
+| ide: new file, auto-indent, build error moves to its line, undo, run twice (the old run window closes), find, unsaved changes asked about once, text kept when the window closes and after F10 | pass |
+| hex viewer: open by path, by double-click, jump to an offset, bad offset, end of file, click a byte | pass |
+| packages window: scroll to the end, then install clicks the right row | pass |
 
 ### compiler
 

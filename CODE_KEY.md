@@ -82,6 +82,8 @@ changed in update 6 (the pixel gui + mouse); the shell / filesystem / disk code 
 | `draw_info()` | control center, drawn with pixels (sidebar + 5 pages) |
 | `term_*` | terminal windows: output is captured through `print_hook`, so every shell command works inside a window |
 | `note_*` | notepad: wrapped text, ctrl+s or the save button writes `note.txt` |
+| `ide_*` | ide: text buffer, undo log, colours; builds with `/bin/cc` as a task whose output goes to `ide_out` |
+| `hx_*` / `hex_*` | hex viewer, drawn straight from the file |
 | `win_at() / win_hit()` | which window is under the pointer, and which part (title, buttons, edges, corners, client) |
 | `on_press()` | routes a left click: open menu > panel > taskbar > window > desktop icon |
 | `on_motion()` | while dragging: moves or resizes, enforces min size, keeps windows on the desktop, dirties old + new rect |

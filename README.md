@@ -181,11 +181,29 @@ can't fetch from the network. `about:console` shows what scripts logged and thei
 pages load in the background (the desktop keeps running) and may use all free ram. jpeg images are
 shown, and png; other formats (gif, webp, svg) show their alt text.
 basic styling: big headings, bold, italic, centering, text colours and hiding (`display: none`,
-`visibility: hidden`), from tags, style="" attributes and `<style>` blocks. stylesheet rules apply when
-their selector is a tag, `.class`, `#id` or a mix of those (`p.note`), in comma lists; rules with
-combinators (`div p`), pseudo-classes, `@media` and linked `.css` files are skipped. forms work: click a field (or press tab) and type, enter or a button sends it; checkboxes,
+`visibility: hidden`), from tags, style="" attributes, `<style>` blocks and linked `.css` files (up to 8, when
+there is memory for scripts). selectors can use tags, `.class`, `#id`, mixes of those (`p.note`), inside (`div p`)
+and directly inside (`ul > li`); the most specific rule wins. `@media` counts for a screen about 900 px wide.
+rules with `+`, `~`, `[attr]` or pseudo-classes are skipped.
+the buttons left of the address are back, forward, reload, the start page (it lists your bookmarks) and
+bookmark (kept in `~/bookmarks.txt`). ctrl+f finds words in the page (enter = next), ctrl+l goes to the
+address, ctrl+r reloads, ctrl+d bookmarks. forms work: click a field (or press tab) and type, enter or a button sends it; checkboxes,
 radio buttons and dropdowns (click to step through the choices). plain http:// sends form data unencrypted;
 https:// encrypts it.
+
+### ide
+
+applications > ide, or double-click a `.c` or `.h` file: a code editor for c with line numbers, colours,
+auto-indent, undo and find. **run** saves, compiles with `cc` and starts the program in a terminal; if there is
+an error, the cursor goes to its line. keys: ctrl+s save, ctrl+b build, ctrl+r run, ctrl+z undo, ctrl+f find,
+ctrl+o open (type a path, enter; a new name makes a new file). closing the window keeps the text. one file at
+a time, no copy and paste yet. (in the text console, `viw` is the editor.)
+
+### hex viewer
+
+applications > hex viewer, the "hex" button in the file manager, or double-click a file that isn't text: shows
+the bytes of any file, read-only. type a path to open it, or a hex offset to jump there, then press enter.
+click a byte or use the arrow keys to see its value as 8, 16 and 32 bits.
 
 ### games
 
@@ -213,8 +231,8 @@ until you log out.
 
 ### file manager (F12, or the folder launcher)
 
-folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view.
-double-click opens a folder, or a file in notepad. keys: arrows, home/end, pgup/pgdn, enter = open, backspace = up,
+folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view, hex.
+double-click opens a folder, a `.c` file in the ide, a file that isn't text in the hex viewer, others in notepad. keys: arrows, home/end, pgup/pgdn, enter = open, backspace = up,
 delete = delete (asks to confirm). deleting something other windows are using is safe: they fall back to `/` or
 show "(file was deleted)".
 
@@ -298,7 +316,7 @@ used, a download that doesn't match is never installed, and an https address tha
 plain http is refused. downloads are kept in `/var/cache/pkg/`.
 
 **on the desktop.** applications > packages opens a window with every package installed or in the
-repository: install, remove, refresh list and upgrade all (it runs pkg, so the same checks apply; the
+repository (scroll with the wheel or up / down): install, remove, refresh list and upgrade all (it runs pkg, so the same checks apply; the
 desktop waits while it downloads). a package can add itself to the applications menu with a
 `.desktop` file (`Name=` and `Exec=`) in `/usr/share/applications/`; choosing it runs the program in
 a new terminal.
@@ -350,8 +368,8 @@ kittix storage, and the packages saved in it, carry over.
 ### known limitations
 
 - 32-bit, one cpu core, no sound, no usb storage, no wi-fi, no unicode font (other scripts show as `?`)
-- the browser is small: a subset of css (colours, bold, italic, centring, hiding; no layout, fonts or
-  linked stylesheets), no `fetch`, a subset of javascript. sites that need full javascript (google
+- the browser is small: a subset of css (colours, bold, italic, centring, hiding; no layout
+  or fonts), no `fetch`, a subset of javascript. sites that need full javascript (google
   search, for one) don't work
 - the desktop waits while pkg downloads (the packages window shows how much has arrived)
 - packages are 32-bit kittix programs and data only; the system itself is updated by a new iso
@@ -384,7 +402,7 @@ cc mandel.c
 ./mandel
 ```
 
-The samples are `hello.c`, `primes.c`, `mandel.c` (click to zoom), `life.c` and `cctest.c`, the compiler's own test. Write your own in notepad and compile it the same way.
+The samples are `hello.c`, `primes.c`, `mandel.c` (click to zoom), `life.c` and `cctest.c`, the compiler's own test. Write your own in the ide (applications > ide), or in notepad and compile it the same way.
 
 - Supported: int, char, void, pointers, arrays, structs (`.`, `->`, arrays of structs), enums, functions, globals, static locals, if/else, while, do, for, break, continue, every C operator, strings, casts, sizeof, `#define NAME value`. The Kittix library (print, getkey, open_window, present, mouse, fill_rect, RGB...) is built in.
 - Not supported: unions, switch, floats, function pointers, macros with arguments, copying structs or passing them by value. `unsigned` is treated as `int`.

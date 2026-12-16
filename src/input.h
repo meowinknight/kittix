@@ -19,6 +19,7 @@
 #define wk_cf(n)   (2100 + (n))   // ctrl+fn  : switch desktop
 #define wk_sf(n)   (2200 + (n))   // shift+fn : send window to desktop
 #define wk_ctrl_s  3001
+#define wk_ctrl(c) (3100 + (c))   // ctrl + another letter, e.g. wk_ctrl('f')
 #define wk_alt_tab 3002   // alt+tab (again: next window)
 #define wk_alt_up  3003   // alt let go
 
