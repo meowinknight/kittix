@@ -34,6 +34,7 @@ struct mouse_evt {
 int  input_open(void);            // returns 1 if a mouse answered, 0 if keyboard only
 void input_close(void);
 int  input_key(void);             // 0 when nothing is pending
+int  input_mods(void);            // what is held down: 16 shift, 32 ctrl
 int  input_mouse(struct mouse_evt* e); // 1 and fills e when a full packet is ready
 
 // usb.c turns usb reports into ps/2 bytes and pushes them in here

@@ -19,6 +19,7 @@ static volatile uint8_t khead = 0, ktail = 0, mhead = 0, mtail = 0;
 static int mouse_ok = 0;
 static uint8_t saved_cfg = 0;
 static int e0 = 0, shift = 0, ctrl = 0, alt = 0;   // keyboard decoder state
+int input_mods(void) { return (shift ? 16 : 0) | (ctrl ? 32 : 0); }
 static int pk_n = 0, pk_len = 3;             // mouse packet decoder state; 4 bytes with a scroll wheel
 static uint8_t pk[4];
 

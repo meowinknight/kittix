@@ -1,6 +1,7 @@
 # drives a qemu started with -qmp tcp:127.0.0.1:4444,server,nowait (see tests/README.md):
 #   python tests/qemu_drive.py sleep=14 type=root key=tab type=root key=ret move=34,37 click click shot=out.png
 # ops: type=<text> key=<qcode[+qcode]> move=x,y (absolute, in mouse steps: half the screen pixels) click wheel=n sleep=s shot=<png>
+#      by=x,y (from here) down=left up=left hold=ctrl release=ctrl
 import socket, json, sys, time
 s = socket.create_connection(("127.0.0.1", 4444)); f = s.makefile("rw")
 def rd():
@@ -28,6 +29,15 @@ for op in sys.argv[1:]:
         while x or y:
             dx, dy = max(-10, min(10, x)), max(-10, min(10, y)); x -= dx; y -= dy
             cmd("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": dx}}, {"type": "rel", "data": {"axis": "y", "value": dy}}]); time.sleep(0.03)
+    elif k == "by":     # x,y from where the pointer is
+        x, y = map(int, v.split(","))
+        while x or y:
+            dx, dy = max(-10, min(10, x)), max(-10, min(10, y)); x -= dx; y -= dy
+            cmd("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": dx}}, {"type": "rel", "data": {"axis": "y", "value": dy}}]); time.sleep(0.03)
+    elif k in ("down", "up"):      # a mouse button: down=left ... up=left
+        cmd("input-send-event", events=[{"type": "btn", "data": {"down": k == "down", "button": v}}]); time.sleep(0.08)
+    elif k in ("hold", "release"): # a key
+        cmd("input-send-event", events=[{"type": "key", "data": {"down": k == "hold", "key": {"type": "qcode", "data": v}}}]); time.sleep(0.05)
     elif k == "click":
         cmd("input-send-event", events=[{"type": "btn", "data": {"down": True, "button": "left"}}]); time.sleep(0.08)
         cmd("input-send-event", events=[{"type": "btn", "data": {"down": False, "button": "left"}}])

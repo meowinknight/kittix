@@ -38,6 +38,7 @@ struct FSNode {
     char name[32];
     int is_dir, sys, binary;
     uint32_t len;                           // bytes
+    uint32_t mark;                          // file manager: bit n = selected in window n
     uint32_t gen;
     struct FSNode *parent, *first_child, *next_sibling;
     uint32_t id, seen, data_at; char* data; struct FSNode* same;   // os.c's own

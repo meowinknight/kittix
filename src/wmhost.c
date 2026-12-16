@@ -211,7 +211,7 @@ static void pointer_to(int x, int y, int buttons, int wheel) {
     struct wm_event* e = ev_n ? &ev[(ev_head + ev_n - 1) % ev_max] : 0;   // plain movement: the last place is enough
     if (!e || e->type != WM_MOUSE || wheel || buttons != btn) e = ev_put(WM_MOUSE, -1);
     btn = buttons;
-    if (e) { e->a = mx; e->b = my; e->c = btn; e->d += wheel; }
+    if (e) { e->a = mx; e->b = my; e->c = btn | input_mods(); e->d += wheel; }
 }
 
 // ---- the session: input in, everybody gets a turn, until the window manager ends (or f10)

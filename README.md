@@ -262,6 +262,7 @@ until you log out.
 ### file manager (F12, or the folder launcher)
 
 folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view, hex.
+ctrl + click, shift + click, a box drawn around files, ctrl+a or shift + arrows select several; esc selects none.
 double-click opens a folder, a `.c` file in the ide, a file that isn't text in the hex viewer, others in notepad. keys: arrows, home/end, pgup/pgdn, enter = open, backspace = up,
 delete = delete (asks to confirm). deleting something other windows are using is safe: they fall back to `/` or
 show "(file was deleted)".

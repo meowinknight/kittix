@@ -116,6 +116,12 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | no network card / link down | clear message in the browser, ping and pkg |
 | remote desktop (`remote`, `curl http://127.0.0.1:8080`) | page served; wrong pin 403; right pin a 1024x768 frame |
 
+### file manager (from 1.1.2)
+
+| what | result |
+|---|---|
+| several files: ctrl + click, shift + click, a box with the mouse, ctrl+a, shift + arrow, delete four at once | pass (1.1.2) |
+
 ### clipboard (1.1.1)
 
 | what | result |

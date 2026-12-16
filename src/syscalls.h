@@ -67,7 +67,7 @@ struct Pic { char name[64]; int part; unsigned clus, size; };
 struct pkg_row { char name[32], inst[32], avail[32], desc[96]; int newer; };   // inst / avail: "" = not installed / not in the repository
 
 enum { WM_KEY = 1,       // a = key
-       WM_MOUSE,         // a, b = x, y on the screen; c = buttons (1 left, 2 right, 4 middle); d = wheel, + = down
+       WM_MOUSE,         // a, b = x, y on the screen; c = buttons (1 left, 2 right, 4 middle) + keys held down (16 shift, 32 ctrl); d = wheel, + = down
        WM_OPEN,          // win opened its window: a, b = width, height of its picture; text = title
        WM_PAINT,         // win has a new picture: SYS_WM_DRAW gets it
        WM_TEXT,          // win printed text (0-terminated)

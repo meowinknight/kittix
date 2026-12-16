@@ -119,7 +119,7 @@ static void sync(void) {
             if (!(o = kmalloc(sizeof *o))) break;
             o->id = f->id; o->same = bucket[k]; bucket[k] = o;
         }
-        if (o->gen != f->gen) data_drop(o);
+        if (o->gen != f->gen) { data_drop(o); o->mark = 0; }
         memcpy(o->name, f->name, 32); o->name[31] = 0;
         o->gen = f->gen; o->len = f->len; o->is_dir = f->is_dir; o->sys = f->sys; o->binary = f->binary;
         o->first_child = o->next_sibling = 0; o->seen = round_no;
