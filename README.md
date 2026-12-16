@@ -265,6 +265,8 @@ folder tree on the left, icon or list view on the right, toolbar: up, home, new 
 ctrl + click, shift + click, a box drawn around files, ctrl+a or shift + arrows select several; esc selects none.
 ctrl+c, ctrl+x and ctrl+v copy, cut and paste files and whole folders between folders and windows (a name that is
 taken gets a number: `a-2.txt`), and so does the right-click menu; pasted into a text window they are paths.
+files can be dragged: onto a folder or another file manager window moves them (hold ctrl to copy), onto a terminal types
+their paths, onto notepad, the ide or the hex viewer opens them; esc cancels.
 double-click opens a folder, a `.c` file in the ide, a file that isn't text in the hex viewer, others in notepad. keys: arrows, home/end, pgup/pgdn, enter = open, backspace = up,
 delete = delete (asks to confirm). deleting something other windows are using is safe: they fall back to `/` or
 show "(file was deleted)".

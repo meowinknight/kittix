@@ -164,7 +164,8 @@ static char wm_cpu[49];
 // the clipboard, and the one piece of selected text (clip_key): in window sel_slot, from sel_a to sel_b.
 // those are cells in a terminal, else places in its text; sel_b is the end that moves, so it may be the smaller
 static char* clip; static int clip_n;
-static struct { struct FSNode* n; uint32_t gen; } fclip[256];   // files copied or cut; clip has their paths, for windows that take text
+struct fref { struct FSNode* n; uint32_t gen; };
+static struct fref fclip[256];   // files copied or cut; clip has their paths, for windows that take text
 static int fclip_n, fclip_cut;
 static int sel_slot = -1, sel_a, sel_b;
 static int sel_get(const struct Win* w, int* a, int* b) {   // 0 = nothing is selected in w
@@ -183,7 +184,7 @@ static const char* const wm_months[12] = {
 
 // mouse
 static int mx = 0, my = 0, mbtn = 0, mkeys = 0;   // mkeys: 16 shift, 32 ctrl held. pointer starts in the middle of the screen (see cmd_wm)
-static int drag = 0;              // 0 none, 1 moving a window, 2 resizing one, 3 dragging a scrollbar, 4 selecting text, 5 a box around files
+static int drag = 0;              // 0 none, 1 moving a window, 2 resizing one, 3 dragging a scrollbar, 4 selecting text, 5 a box around files, 6 files
 static int drag_slot = -1, drag_dx = 0, drag_dy = 0, drag_edges = 0;
 static int drag_ox, drag_oy, drag_ow, drag_oh, drag_mx, drag_my;
 static uint32_t last_click_tick = 0;
@@ -1177,22 +1178,29 @@ static struct FSNode* fm_put(struct FSNode* n, struct FSNode* to, int move) {
     }
     return vfs_put(n, to, name, move) ? fm_child(to, name) : (void*)0;
 }
-static void fm_paste(struct Win* w) {
+// those files into folder dir; w: the file manager that shows what happened
+static void fm_bring(struct Win* w, struct FSNode* dir, const struct fref* from, int count, int move) {
     static struct FSNode* done[fm_items_max];
     int n = 0, bad = 0;
-    if (!fclip_n) { fm_msg(w, "no files were copied"); return; }
-    for (int i = 0; i < fclip_n; i++) {
-        struct FSNode* f = fclip[i].n;
-        if (f->gen != fclip[i].gen) { bad++; continue; }              // deleted since
-        if (fclip_cut && f->parent == w->dir) { done[n++] = f; continue; }
-        struct FSNode* c = fm_put(f, w->dir, fclip_cut);
+    for (int i = 0; i < count; i++) {
+        struct FSNode* f = from[i].n;
+        if (f->gen != from[i].gen) { bad++; continue; }               // deleted since
+        if (move && f->parent == dir) { done[n++] = f; continue; }
+        struct FSNode* c = fm_put(f, dir, move);
         if (c) done[n++] = c; else bad++;
     }
-    if (fclip_cut) fclip_n = 0;
-    fm_select(w, n ? done[0] : (void*)0);
-    for (int i = 0; i < n; i++) done[i]->mark |= fm_bit(w);
+    fm_validate(w);
+    if (dir == w->dir) {
+        fm_select(w, n ? done[0] : (void*)0);
+        for (int i = 0; i < n; i++) done[i]->mark |= fm_bit(w);
+    }
     fm_msg(w, bad ? "not everything can go here (or it was deleted)" : "");
     fm_reveal(w);
+}
+static void fm_paste(struct Win* w) {
+    if (!fclip_n) { fm_msg(w, "no files were copied"); return; }
+    fm_bring(w, w->dir, fclip, fclip_n, fclip_cut);
+    if (fclip_cut) fclip_n = 0;
 }
 
 static void fm_do_button(struct Win* w, int b) {
@@ -5126,6 +5134,96 @@ static void taskbar_click(void) {                     // the top panel
 
 // ---------------------------------------------------------------- file manager: input
 // left click inside a file manager's client area
+// ---- files dragged with the mouse: onto a folder or another file manager (moves them, ctrl copies), a terminal (types
+// their paths), the ide, the hex viewer or notepad (opens them)
+static struct FSNode* dnd_item;                       // what the button went down on
+static void win_key(struct Win* w, int k);
+static void hx_show(struct Win* w, struct FSNode* f);
+static int dnd_on;                                    // the mouse moved far enough: it is a drag, not a click
+static struct FSNode* dnd_dir(struct Win* w) {        // the folder under the mouse in a file manager
+    fm_validate(w);
+    fm_collect(w->dir);
+    struct fm_geo g;
+    fm_layout(w, &g);
+    if (g.tree_w && in_rect(mx, my, g.ox, g.body_y, g.tree_w - 4, g.body_h)) {
+        fm_tree_n = 0;
+        fm_tree_add(root_dir, 0);
+        int row = (my - (g.body_y + 2)) / fm_tree_row;
+        return row >= 0 && row < fm_tree_n ? fm_tree[row] : (void*)0;
+    }
+    int i = fm_item_at(w, &g, mx, my);
+    return i >= 0 && fm_items[i]->is_dir && !(fm_items[i]->mark & (1u << drag_slot)) ? fm_items[i] : w->dir;
+}
+static const char* dnd_what(struct Win** to, struct FSNode** dir) {   // what letting go here would do, 0 = nothing
+    int s = win_at(mx, my);
+    if (s < 0 || wm_mode) return (void*)0;
+    struct Win* w = *to = &wins[s];
+    int one = fm_picked(&wins[drag_slot]) == 1 && !fm_pick[0]->is_dir;
+    if (w->type == win_files) {
+        *dir = dnd_dir(w);
+        if (!*dir || (*dir == wins[drag_slot].dir && !(mkeys & 32))) return (void*)0;
+        return mkeys & 32 ? "copy to " : "move to ";
+    }
+    if (w->type == win_term) return "type the path";
+    if (w->type == win_note || w->type == win_hex || (w->type == win_ide && task_of(s) < 0)) return one ? "open" : (void*)0;
+    return (void*)0;
+}
+static void dnd_rect(int* x, int* y, int* w, int* h) { *x = mx + 10; *y = my + 8; *w = 260; *h = 60; }
+static void dnd_motion(void) {
+    static int x, y;                                  // where it was last
+    int w, h, dx = mx - drag_mx, dy = my - drag_my;
+    if (!dnd_on && dx * dx + dy * dy < 64) return;
+    if (dnd_on) inv(x, y, 260, 60);
+    dnd_on = 1;
+    dnd_rect(&x, &y, &w, &h);
+    inv(x, y, w, h);
+}
+static void dnd_draw(void) {
+    if (drag != 6 || !dnd_on) return;
+    int x, y, w, h, n = fm_picked(&wins[drag_slot]), k = 0;
+    struct Win* to; struct FSNode* dir = (void*)0;
+    const char* what = dnd_what(&to, &dir);
+    char t[48]; t[0] = 0;
+    dnd_rect(&x, &y, &w, &h);
+    draw_icon(n == 1 && fm_pick[0]->is_dir ? win_files : win_note, x, y, 2);
+    if (n > 1) { sb_num(t, &k, (uint32_t)n); sb_str(t, &k, " items"); if (what) sb_str(t, &k, ": "); }
+    if (what) sb_str(t, &k, what);
+    if (dir && what) sb_str(t, &k, dir == root_dir ? "/" : dir->name);
+    if (!k) return;
+    int tw = gfx_text_w(t);
+    if (tw > w - 50) tw = w - 50;
+    gfx_rrect16((x + 36) * 16, (y + 12) * 16, (tw + 12) * 16, 22 * 16, 6 * 16, 0x2B2B2B, 0x2B2B2B, 235, 16);
+    gfx_clip_push(x + 36, y, tw + 12, h);
+    gfx_text(x + 42, y + 15, t, col_white, gfx_none);
+    gfx_clip_pop();
+}
+static void dnd_drop(void) {                          // the button was let go
+    static struct fref list[fm_items_max];
+    struct Win *from = &wins[drag_slot], *to; struct FSNode* dir = (void*)0;
+    if (!from->used || from->type != win_files) return;
+    fm_validate(from);
+    if (!dnd_on) { if (dnd_item->parent == from->dir) fm_select(from, dnd_item); inv_win(from); return; }   // just a click
+    inv_all();
+    const char* what = dnd_what(&to, &dir);
+    int n = fm_picked(from);
+    if (!what || !n) return;
+    if (to->type == win_files) {
+        for (int i = 0; i < n; i++) { list[i].n = fm_pick[i]; list[i].gen = fm_pick[i]->gen; }
+        fm_bring(to, dir, list, n, !(mkeys & 32));
+    } else if (to->type == win_term) {
+        for (int i = 0; i < n; i++) {
+            char p[256];
+            fm_path(fm_pick[i], p, (int)sizeof p);
+            int t = task_of((int)(to - wins));
+            for (const char* s = p; *s; s++) if (t >= 0) prog_key(t, (uint8_t)*s); else win_key(to, (uint8_t)*s);
+            if (t >= 0) prog_key(t, ' '); else win_key(to, ' ');
+        }
+    } else if (to->type == win_ide) ide_open(fm_pick[0]);
+    else if (to->type == win_hex) hx_show(to, fm_pick[0]);
+    else { wm_open_file(fm_pick[0]); return; }        // not into that notepad: it may hold unsaved text
+    if (to != from) focus_window((int)(to - wins));
+}
+
 static void files_press(struct Win* w) {
     fm_validate(w);
     fm_collect(w->dir);
@@ -5169,8 +5267,9 @@ static void files_press(struct Win* w) {
         if (mkeys & 32) fm_toggle(w, it);
         else if (mkeys & 16) fm_select_to(w, idx);
         else {
-            fm_select(w, it);
-            if (is_double(3, idx)) fm_open_item(w, it);
+            if (!(it->mark & fm_bit(w))) fm_select(w, it);            // else all of them may be about to be dragged
+            if (is_double(3, idx)) { fm_select(w, it); fm_open_item(w, it); }
+            else { drag = 6; drag_slot = (int)(w - wins); drag_mx = mx; drag_my = my; dnd_item = it; dnd_on = 0; }
         }
     } else if (in_rect(mx, my, g.view_x, g.view_y, g.view_w, g.view_h)) {
         if (!(mkeys & 48)) fm_select(w, (void*)0);
@@ -5388,6 +5487,7 @@ static void on_motion(void) {
     if (!drag) { web_motion(); return; }
     struct Win* w = &wins[drag_slot];
     if (!w->used) { drag = 0; return; }
+    if (drag == 6) { dnd_motion(); return; }
     if (drag == 4) { if (sel_slot == drag_slot) sel_mouse(w, 0); return; }   // not if what was selected is gone
     if (drag == 3 || drag == 5) { if (w->type == win_web) web_drag(w); else files_drag(w); return; }
     int ox = w->x, oy = w->y, ow = w->w, oh = w->h;
@@ -5474,6 +5574,7 @@ static void wm_handle_key(int k) {
     if (k >= wk_shift(KEY_LEFT) && k <= wk_shift(KEY_PGDN) && (f < 0 || wm_menu || wm_mode || (!txt_cur(&wins[f]) && (wins[f].type != win_files || wins[f].prompt)))) k -= 100;   // nothing to select
 
     if (k == wk_f(10)) { wm_quit = 1; return; }
+    if (drag == 6 && k == 27) { drag = 0; inv_all(); return; }
     if (extras_key(k)) return;                        // alt+tab, esc on a popup
     if (wm_menu) { wm_menu_key(k); return; }
 
@@ -5846,6 +5947,7 @@ static void extras_draw(void) {
         gfx_text(x + 60, y + 27, nt[i].m, col_bar_text, gfx_none);
         gfx_clip_pop();
     }
+    dnd_draw();
     if (sw_on) sw_draw();
 }
 static void extras_tick(void) {
@@ -7145,7 +7247,7 @@ static void mouse_apply(int nx, int ny, int buttons) {
         }
         else if (slot < 0) ctx_open(mx, my, -1);
     }
-    if (!(mbtn & 1) && (was & 1)) { snap_drop(); drag = 0; }
+    if (!(mbtn & 1) && (was & 1)) { int d = drag; snap_drop(); if (d == 6) dnd_drop(); drag = 0; }
     if (moved && !(was & 1)) on_motion();
 }
 
