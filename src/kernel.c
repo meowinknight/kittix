@@ -888,33 +888,46 @@ static int dest_for(const char* cmd, const char* dst, const char* srcname, struc
     return 1;
 }
 
-void vfs_mv(const char* args) {
-    char a[96], b[96];
-    if (!two_args(args, a, b)) { print("usage: mv <from> <to>\n"); return; }
-    struct FSNode* n = vfs_lookup(a);
-    if (!n) { print("mv: no such file or directory\n"); return; }
-    if (n == root_dir || n->sys) { print("mv: cannot move a system directory\n"); return; }
-    if (!vfs_can_write(n->parent)) { print("mv: permission denied\n"); return; }
-    struct FSNode* parent; char leaf[32];
-    if (!dest_for("mv", b, n->name, &parent, leaf)) return;
-    if (n->is_dir && is_inside(parent, n)) { print("mv: cannot move a folder into itself\n"); return; }
+// n and everything in it becomes `leaf` in folder `to`. 0 = done, else what went wrong
+const char* vfs_move_to(struct FSNode* n, struct FSNode* to, const char* leaf) {
+    if (n == root_dir || n->sys) return "cannot move a system directory";
+    if (!vfs_can_delete(n) || !vfs_can_write(to)) return "permission denied";
+    if (n->is_dir && is_inside(to, n)) return "cannot move a folder into itself";
+    if (child_named(to, leaf)) return "destination already exists";
     node_unlink(n);
     strcpy(n->name, leaf);
-    node_link(parent, n);
+    node_link(to, n);
+    return 0;
 }
 
-void vfs_cp(const char* args) {
-    char a[96], b[96];
-    if (!two_args(args, a, b)) { print("usage: cp <from> <to>\n"); return; }
-    struct FSNode* n = vfs_lookup(a);
-    if (!n) { print("cp: no such file\n"); return; }
-    if (n->is_dir) { print("cp: folders are not supported, copy files only\n"); return; }
-    struct FSNode* parent; char leaf[32];
-    if (!dest_for("cp", b, n->name, &parent, leaf)) return;
-    struct FSNode* c = vfs_mk_child(parent, leaf, 0);
-    if (!c) { print("cp: out of memory\n"); return; }
-    if (!vfs_write(c, n->data, n->size ? n->size : (uint32_t)strlen(n->data))) print("cp: out of memory\n");
+static int copy_tree(const struct FSNode* n, struct FSNode* to, const char* leaf) {
+    struct FSNode* c = vfs_mk_child(to, leaf, n->is_dir);
+    if (!c) return 0;
+    if (!n->is_dir) return vfs_write(c, n->data, n->size ? n->size : (uint32_t)strlen(n->data));
+    for (const struct FSNode* k = n->first_child; k; k = k->next_sibling) if (!copy_tree(k, c, k->name)) return 0;
+    return 1;
 }
+const char* vfs_copy_to(struct FSNode* n, struct FSNode* to, const char* leaf) {
+    if (!vfs_can_write(to)) return "permission denied";
+    if (n->is_dir && is_inside(to, n)) return "cannot copy a folder into itself";
+    if (child_named(to, leaf)) return "destination already exists";
+    if (copy_tree(n, to, leaf)) return 0;
+    struct FSNode* half = child_named(to, leaf);      // out of memory on the way: nothing half copied stays
+    if (half) vfs_delete(half);
+    return "out of memory";
+}
+
+static void mv_cp(const char* cmd, const char* args, const char* (*act)(struct FSNode*, struct FSNode*, const char*)) {
+    char a[96], b[96], leaf[32];
+    if (!two_args(args, a, b)) { print("usage: "); print(cmd); print(" <from> <to>\n"); return; }
+    struct FSNode *n = vfs_lookup(a), *parent;
+    if (!n) { print(cmd); print(": no such file or directory\n"); return; }
+    if (!dest_for(cmd, b, n->name, &parent, leaf)) return;
+    const char* err = act(n, parent, leaf);
+    if (err) { print(cmd); print(": "); print(err); print("\n"); }
+}
+void vfs_mv(const char* args) { mv_cp("mv", args, vfs_move_to); }
+void vfs_cp(const char* args) { mv_cp("cp", args, vfs_copy_to); }
 
 // --- the standard tree, built at boot ---
 static void sys_dir(const char* path) {
@@ -2057,8 +2070,8 @@ struct Command command_table[COMMAND_COUNT] = {
                                         "tree [path] - draws the folders and files below a directory (default: here).", 0, cmd_tree },
                                         { "mv", "move or rename a file or directory",
                                         "mv <from> <to> - renames, or moves into <to> if it is an existing directory.", 0, cmd_mv },
-                                        { "cp", "copy a file",
-                                        "cp <from> <to> - copies a file (not folders) to a new name or into a directory.", 0, cmd_cp },
+                                        { "cp", "copy a file or folder",
+                                        "cp <from> <to> - copies a file, or a folder with everything in it, to a new name or into a directory.", 0, cmd_cp },
                                         { "pwd", "print working directory",
                                         "pwd - prints the path of the current directory.", 0, cmd_pwd },
                                         { "echo", "print text, or piped-in text",

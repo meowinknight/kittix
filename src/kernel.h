@@ -27,6 +27,8 @@ void vfs_touch(const char* name);
 struct FSNode* vfs_create(struct FSNode* parent, const char* name, int is_dir);  // NULL if the name exists
 int vfs_delete(struct FSNode* node);       // node and everything below it; 0 if not allowed
 int vfs_can_delete(const struct FSNode* node);
+const char* vfs_move_to(struct FSNode* n, struct FSNode* to, const char* leaf);   // into folder `to`, named leaf. 0 = done, else why not
+const char* vfs_copy_to(struct FSNode* n, struct FSNode* to, const char* leaf);   // folders with everything in them
 int vfs_can_write(const struct FSNode* node);   // may the current user change this directory/file?
 struct FSNode* vfs_lookup(const char* path);    // absolute, relative or ~/ path -> node (NULL if missing)
 struct FSNode* vfs_mk_child(struct FSNode* parent, const char* name, int is_dir);  // no checks at all
@@ -101,7 +103,7 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.1.2"
+#define KITTIX_VERSION "1.1.3"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command

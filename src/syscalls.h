@@ -47,7 +47,8 @@ enum {
 enum { net_url_max = 1024 };            // every url buffer: a redirect writes the new address into it
 enum { WP_ARROW, WP_EW, WP_NS, WP_NWSE, WP_NESW, WP_HAND };
 enum { WF_FILE, WF_DIR, WF_DELETE, WF_RENAME,   // make name in folder path; delete path; path gets a new name
-       WF_CAN_WRITE, WF_CAN_DELETE };           // 0 = yes
+       WF_CAN_WRITE, WF_CAN_DELETE,             // 0 = yes
+       WF_MOVE, WF_COPY };                      // path, and everything in it, becomes name: a whole path that isn't there yet
 struct wm_info {
     int logged, user, superuser;        // logged: 0 = nobody yet
     char name[32], home[64], cwd[256], prompt[32];   // prompt: "~", "/" or the folder's name

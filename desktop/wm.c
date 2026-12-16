@@ -164,6 +164,8 @@ static char wm_cpu[49];
 // the clipboard, and the one piece of selected text (clip_key): in window sel_slot, from sel_a to sel_b.
 // those are cells in a terminal, else places in its text; sel_b is the end that moves, so it may be the smaller
 static char* clip; static int clip_n;
+static struct { struct FSNode* n; uint32_t gen; } fclip[256];   // files copied or cut; clip has their paths, for windows that take text
+static int fclip_n, fclip_cut;
 static int sel_slot = -1, sel_a, sel_b;
 static int sel_get(const struct Win* w, int* a, int* b) {   // 0 = nothing is selected in w
     if (sel_slot != (int)(w - wins) || sel_a == sel_b) return 0;
@@ -1131,6 +1133,65 @@ static void fm_commit(struct Win* w) {
         w->msg[0] = '\0';
     }
     w->prompt = pm_none;
+    fm_reveal(w);
+}
+
+// ctrl+c, ctrl+x: the selected files. ctrl+v: puts them here
+static void clip_set(const char* s, int n);
+static void fm_copy(struct Win* w, int cut) {
+    int n = fm_picked(w), len = 0;
+    if (!n) return;
+    char p[256], *t = (char*)kmalloc((size_t)n * 257);
+    if (!t) { fm_msg(w, "out of memory: not copied"); return; }
+    for (int i = 0; i < n; i++) {
+        fm_path(fm_pick[i], p, (int)sizeof p);
+        if (i) t[len++] = '\n';
+        strcpy(t + len, p); len += (int)strlen(p);
+        fclip[i].n = fm_pick[i]; fclip[i].gen = fm_pick[i]->gen;
+    }
+    clip_set(t, len);
+    kfree(t);
+    fclip_n = n; fclip_cut = cut;
+    char m[56]; int k = 0; m[0] = 0;
+    sb_num(m, &k, (uint32_t)n); sb_str(m, &k, n == 1 ? " item " : " items "); sb_str(m, &k, cut ? "cut: ctrl+v moves them" : "copied: ctrl+v pastes them");
+    fm_msg(w, m);
+}
+static struct FSNode* fm_child(const struct FSNode* dir, const char* name) {
+    struct FSNode* c = dir->first_child;
+    while (c && strcmp(c->name, name)) c = c->next_sibling;
+    return c;
+}
+// n into folder to. if the name is taken there it gets another: photo.png, photo-2.png, photo-3.png
+static struct FSNode* fm_put(struct FSNode* n, struct FSNode* to, int move) {
+    char name[32];
+    int l = (int)strlen(n->name), dot = l;
+    strcpy(name, n->name);
+    if (!n->is_dir) for (int i = l - 1; i > 0; i--) if (n->name[i] == '.') { dot = i; break; }
+    if (l - dot > 12) dot = l;
+    for (uint32_t i = 2; fm_child(to, name); i++) {
+        char num[12]; int k = 0; num[0] = 0;
+        sb_str(num, &k, "-"); sb_num(num, &k, i);
+        int keep = dot + k + l - dot > 31 ? 31 - k - (l - dot) : dot;
+        memcpy(name, n->name, (size_t)keep);
+        strcpy(name + keep, num); strcpy(name + keep + k, n->name + dot);
+    }
+    return vfs_put(n, to, name, move) ? fm_child(to, name) : (void*)0;
+}
+static void fm_paste(struct Win* w) {
+    static struct FSNode* done[fm_items_max];
+    int n = 0, bad = 0;
+    if (!fclip_n) { fm_msg(w, "no files were copied"); return; }
+    for (int i = 0; i < fclip_n; i++) {
+        struct FSNode* f = fclip[i].n;
+        if (f->gen != fclip[i].gen) { bad++; continue; }              // deleted since
+        if (fclip_cut && f->parent == w->dir) { done[n++] = f; continue; }
+        struct FSNode* c = fm_put(f, w->dir, fclip_cut);
+        if (c) done[n++] = c; else bad++;
+    }
+    if (fclip_cut) fclip_n = 0;
+    fm_select(w, n ? done[0] : (void*)0);
+    for (int i = 0; i < n; i++) done[i]->mark |= fm_bit(w);
+    fm_msg(w, bad ? "not everything can go here (or it was deleted)" : "");
     fm_reveal(w);
 }
 
@@ -5119,6 +5180,20 @@ static void files_press(struct Win* w) {
     inv_win(w);
 }
 
+// the right button: what it is on becomes the selection, unless it is already part of it. 1 = the menu should open
+static int files_rpress(struct Win* w) {
+    fm_validate(w);
+    fm_collect(w->dir);
+    struct fm_geo g;
+    fm_layout(w, &g);
+    if (w->prompt || !in_rect(mx, my, g.view_x, g.view_y, g.view_w, g.view_h)) return 0;
+    int idx = fm_item_at(w, &g, mx, my);
+    if (idx < 0) fm_select(w, (void*)0);
+    else if (!(fm_items[idx]->mark & fm_bit(w))) fm_select(w, fm_items[idx]);
+    inv_win(w);
+    return 1;
+}
+
 // the scrollbar thumb is being dragged, or a box
 static void files_drag(struct Win* w) {
     fm_validate(w);
@@ -5190,6 +5265,8 @@ static void files_key(struct Win* w, int k) {
         case wk_ctrl('a'): if (fm_items_n) { w->anchor = fm_items[0]; fm_select_to(w, fm_items_n - 1); } return;
         case '\b':      fm_do_button(w, 0); return;
         case KEY_DEL:   fm_do_button(w, 5); return;
+        case wk_ctrl('c'): case wk_ctrl('x'): fm_copy(w, k == wk_ctrl('x')); return;
+        case wk_ctrl('v'): fm_paste(w); return;
         default: return;
     }
     if (fm_items_n == 0) return;
@@ -5690,11 +5767,28 @@ static void cal_draw(void) {
 }
 
 // -- the right-click menu on the desktop
-static const char* const ctx_lbl[7] = { "open terminal", "file manager", "photos", "change wallpaper", "cat wallpaper", "tile windows", "task manager" };
-enum { ctx_n = 7, ctx_w = 200, ctx_ih = 26 };
-static int ctx_on, ctx_x, ctx_y, ctx_sel = -1;
-static void ctx_open(int x, int y) {
-    ctx_on = 1; ctx_sel = -1;
+static const char* const ctx_desk[] = { "open terminal", "file manager", "photos", "change wallpaper", "cat wallpaper", "tile windows", "task manager" };
+static const char* const ctx_files[] = { "open", "cut", "copy", "paste", "rename", "delete", "new folder", "new file" };   // in a file manager
+enum { ctx_w = 200, ctx_ih = 26 };
+static const char* const* ctx_lbl = ctx_desk;
+static int ctx_on, ctx_x, ctx_y, ctx_sel = -1, ctx_n, ctx_slot;   // ctx_slot: the file manager it is for, or -1
+static int ctx_can(int i) {                           // is choice i possible right now?
+    if (ctx_slot < 0) return 1;
+    const struct Win* w = &wins[ctx_slot];
+    switch (i) {
+        case 0: return fm_picked(w) == 1;
+        case 1: return fm_btn_enabled(w, 5);
+        case 2: return fm_picked(w) > 0;
+        case 3: return fclip_n && vfs_can_write(w->dir);
+        case 4: return fm_btn_enabled(w, 4);
+        case 5: return fm_btn_enabled(w, 5);
+        default: return fm_btn_enabled(w, 2);
+    }
+}
+static void ctx_open(int x, int y, int slot) {
+    ctx_on = 1; ctx_sel = -1; ctx_slot = slot;
+    ctx_lbl = slot < 0 ? ctx_desk : ctx_files;
+    ctx_n = slot < 0 ? (int)(sizeof ctx_desk / sizeof *ctx_desk) : (int)(sizeof ctx_files / sizeof *ctx_files);
     ctx_x = x + ctx_w > gfx_w ? gfx_w - ctx_w : x;
     ctx_y = y + ctx_n * ctx_ih + 10 > panel_y ? panel_y - ctx_n * ctx_ih - 10 : y;
     inv(ctx_x - 30, ctx_y - 30, ctx_w + 60, ctx_n * ctx_ih + 70);
@@ -5715,11 +5809,20 @@ static void ctx_draw(void) {
     for (int i = 0; i < ctx_n; i++) {
         int iy = ctx_y + 5 + i * ctx_ih;
         if (i == ctx_sel) gfx_rrect16((ctx_x + 4) * 16, iy * 16, (ctx_w - 8) * 16, ctx_ih * 16, 5 * 16, col_accent, col_accent, 256, 16);
-        gfx_text(ctx_x + 14, iy + 5, ctx_lbl[i], i == ctx_sel ? col_white : col_bar_text, gfx_none);
+        gfx_text(ctx_x + 14, iy + 5, ctx_lbl[i], !ctx_can(i) ? 0x777777 : i == ctx_sel ? col_white : col_bar_text, gfx_none);
     }
 }
 static void ph_set_wall(const char* name);
 static void ctx_do(int i) {
+    if (ctx_slot >= 0) {
+        struct Win* w = &wins[ctx_slot];
+        if (!w->used || w->type != win_files || !ctx_can(i)) return;
+        if (i == 0) { if (fm_picked(w) == 1) fm_open_item(w, fm_pick[0]); }
+        else if (i == 1 || i == 2) fm_copy(w, i == 1);
+        else if (i == 3) fm_paste(w);
+        else fm_do_button(w, i == 6 ? 2 : i == 7 ? 3 : i);
+        return;
+    }
     if (i == 0) wm_new(win_term);
     else if (i == 1) wm_new(win_files);
     else if (i == 2 || i == 3) wm_new(win_photos);
@@ -6635,6 +6738,7 @@ static void clip_set(const char* s, int n) {
     memcpy(t, s, (uint32_t)n);
     if (clip) kfree(clip);
     clip = t; clip_n = n;
+    fclip_n = 0;
 }
 static void clip_sel(struct Win* w, int a, int b) {   // copies the selected text
     if (w->type == win_note) { clip_set(w->text + a, b - a); return; }
@@ -7019,7 +7123,7 @@ static int photos_poll(void) {
 
 // ---------------------------------------------------------------- the phone remote
 // mouse moves (absolute) and button changes, from the mouse or a phone tap
-static void ctx_open(int x, int y);
+static void ctx_open(int x, int y, int slot);
 static void snap_drop(void);
 static void wm_wheel(int dz);
 static void mouse_apply(int nx, int ny, int buttons) {
@@ -7035,7 +7139,11 @@ static void mouse_apply(int nx, int ny, int buttons) {
     if ((mbtn & 2) && !(was & 2) && !wm_menu && my >= taskbar_h && my < panel_y) {   // right-click: mines, or the desktop menu
         int slot = win_at(mx, my);
         if (slot >= 0 && wins[slot].type == win_mines) { if (slot != wm_focus()) focus_window(slot); mines_flag(&wins[slot]); }
-        else if (slot < 0) ctx_open(mx, my);
+        else if (slot >= 0 && wins[slot].type == win_files) {
+            if (slot != wm_focus()) focus_window(slot);
+            if (files_rpress(&wins[slot])) ctx_open(mx, my, slot);
+        }
+        else if (slot < 0) ctx_open(mx, my, -1);
     }
     if (!(mbtn & 1) && (was & 1)) { snap_drop(); drag = 0; }
     if (moved && !(was & 1)) on_motion();

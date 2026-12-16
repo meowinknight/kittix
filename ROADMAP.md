@@ -12,14 +12,14 @@ stage 1 happens in the 1.x releases, and finishing it makes 2.0. stage 6 is what
 | 5 | 5.0 -> 6.0 | browser | 10 |
 | 6 | 6.0 and later | general polish | 9 |
 
-a ticked box is done. "today" says what kittix 1.1.2 already has of an item.
+a ticked box is done. "today" says what kittix 1.1.3 already has of an item.
 
 ## 1.0 -> 2.0: everyday desktop comfort
 
 - [x] system-wide clipboard (copy, cut, paste): 1.1.1
 - [ ] drag and drop between windows
 - [x] file manager: select several files: 1.1.2
-- [ ] file manager: copy, cut and paste
+- [x] file manager: copy, cut and paste: 1.1.3
 - [ ] file search
 - [ ] better file properties dialog. today: name and size in the status bar
 - [ ] desktop icons that can be rearranged

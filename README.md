@@ -155,7 +155,7 @@ paths work in every command and the file manager: absolute (`/etc/motd`), relati
 and `~` (your home). the prompt shows `~` at home and `/` at the root. you start in your home after login.
 
 - `ls [path]`, `cd [path]` (no path = home), `cat`, `rm`, `touch`, `mkdir [-p] <path>`
-- `tree [path]` draws a directory tree, `mv <from> <to>` moves/renames, `cp <from> <to>` copies a file
+- `tree [path]` draws a directory tree, `mv <from> <to>` moves/renames, `cp <from> <to>` copies a file or a folder
 - the top-level system folders (and homes) can't be removed, renamed or moved by anyone
 - superusers may change anything else; normal users may only create/edit/delete inside their home and `/tmp`
   (shell, `>` redirection, viw, notepad and the file manager all obey this)
@@ -263,6 +263,8 @@ until you log out.
 
 folder tree on the left, icon or list view on the right, toolbar: up, home, new dir, new file, rename, delete, view, hex.
 ctrl + click, shift + click, a box drawn around files, ctrl+a or shift + arrows select several; esc selects none.
+ctrl+c, ctrl+x and ctrl+v copy, cut and paste files and whole folders between folders and windows (a name that is
+taken gets a number: `a-2.txt`), and so does the right-click menu; pasted into a text window they are paths.
 double-click opens a folder, a `.c` file in the ide, a file that isn't text in the hex viewer, others in notepad. keys: arrows, home/end, pgup/pgdn, enter = open, backspace = up,
 delete = delete (asks to confirm). deleting something other windows are using is safe: they fall back to `/` or
 show "(file was deleted)".

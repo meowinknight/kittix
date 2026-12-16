@@ -53,6 +53,15 @@ static int file_op(uint32_t op, const char* path, const char* name) {
             strcpy(f->name, name);
             vfs_version++;
             return 0;
+        case WF_MOVE: case WF_COPY: {
+            char dir[1024];
+            int n = name ? (int)strlen(name) : 0, s = n;
+            while (s && name[s - 1] != '/') s--;
+            if (!s || n >= (int)sizeof dir || !name_ok(name + s)) return -1;
+            memcpy(dir, name, (uint32_t)s); dir[s] = 0;
+            struct FSNode* to = vfs_lookup(dir);
+            return to && to->is_dir && !(op == WF_MOVE ? vfs_move_to : vfs_copy_to)(f, to, name + s) ? 0 : -1;
+        }
         case WF_CAN_WRITE: return vfs_can_write(f) ? 0 : -1;
         case WF_CAN_DELETE: return vfs_can_delete(f) ? 0 : -1;
         default: return -1;

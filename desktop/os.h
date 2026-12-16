@@ -49,6 +49,7 @@ const char* vfs_data(struct FSNode* f);     // its contents and a 0; valid until
 struct FSNode* vfs_create(struct FSNode* parent, const char* name, int is_dir);
 int  vfs_delete(struct FSNode* n);
 int  vfs_rename(struct FSNode* n, const char* name);
+int  vfs_put(struct FSNode* n, struct FSNode* to, const char* name, int move);   // a copy of n, or n itself, into folder to
 int  vfs_can_write(const struct FSNode* n);
 int  vfs_can_delete(const struct FSNode* n);
 void vfs_touch(const char* path);           // makes an empty file if there is none

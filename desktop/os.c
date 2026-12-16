@@ -177,12 +177,19 @@ const char* vfs_data(struct FSNode* f) {
 static int op(int what, const struct FSNode* n, const char* name) {
     char p[1024];
     int ok = !sys3(SYS_WM_FILEOP, what, (int)path_of(n, p, sizeof p), (int)name);
-    if (what < WF_CAN_WRITE) { sync(); os_refresh(); }   // the shell's folder may have moved
+    if (what != WF_CAN_WRITE && what != WF_CAN_DELETE) { sync(); os_refresh(); }   // the shell's folder may have moved
     return ok;
 }
 struct FSNode* vfs_create(struct FSNode* parent, const char* name, int is_dir) { return op(is_dir ? WF_DIR : WF_FILE, parent, name) ? walk(parent, name) : 0; }
 int vfs_delete(struct FSNode* n) { return op(WF_DELETE, n, 0); }
 int vfs_rename(struct FSNode* n, const char* name) { return op(WF_RENAME, n, name); }
+int vfs_put(struct FSNode* n, struct FSNode* to, const char* name, int move) {
+    char p[1024];
+    int k = (int)strlen(path_of(to, p, sizeof p - 33));
+    if (k > 1) p[k++] = '/';
+    strcpy(p + k, name);
+    return op(move ? WF_MOVE : WF_COPY, n, p);
+}
 int vfs_can_write(const struct FSNode* n) { return op(WF_CAN_WRITE, n, 0); }
 int vfs_can_delete(const struct FSNode* n) { return op(WF_CAN_DELETE, n, 0); }
 int vfs_write(struct FSNode* f, const void* d, uint32_t len) {
