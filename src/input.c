@@ -146,9 +146,11 @@ int input_key(void) {
                 case 0x4F: return shift ? wk_shift(KEY_END) : KEY_END;
                 case 0x49: return shift ? wk_shift(KEY_PGUP) : KEY_PGUP;
                 case 0x51: return shift ? wk_shift(KEY_PGDN) : KEY_PGDN;
+                case 0x37: return wk_print + (shift ? 1 : alt ? 2 : 0);
                 default: continue;
             }
         }
+        if (mk == 0x54) return wk_print + 2;       // alt + print screen has a code of its own
         if (mk >= 0x3B && mk <= 0x44) {            // f1..f10
             int n = 1 + (mk - 0x3B);
             if (n <= 4 && ctrl) return wk_cf(n);

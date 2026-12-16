@@ -224,3 +224,67 @@ int png_decode(const uint8_t* d, int n, uint32_t* out, int room, int* w, int* h)
     *w = W; *h = H;
     return 0;
 }
+
+// ---- writing: every row minus the one above it, then deflate with the fixed codes and matches found by a hash of
+// the next 4 bytes. much simpler than the best packers, and screens are mostly flat
+static struct { uint8_t* d; int n, room; uint32_t bits; int nb; } ou;
+static void ob(int b) { if (ou.n < ou.room) ou.d[ou.n] = (uint8_t)b; ou.n++; }
+static void obits(uint32_t v, int n) { ou.bits |= v << ou.nb; ou.nb += n; while (ou.nb >= 8) { ob((int)(ou.bits & 255)); ou.bits >>= 8; ou.nb -= 8; } }
+static void ocode(uint32_t v, int n) { uint32_t r = 0; for (int i = 0; i < n; i++) r |= (v >> i & 1) << (n - 1 - i); obits(r, n); }   // codes go highest bit first
+static void osym(int s) {
+    if (s < 144) ocode(0x30 + (uint32_t)s, 8); else if (s < 256) ocode(0x190 + (uint32_t)s - 144, 9);
+    else if (s < 280) ocode((uint32_t)s - 256, 7); else ocode(0xC0 + (uint32_t)s - 280, 8);
+}
+static void omatch(int len, int dist) {               // 3..258 bytes again, from dist (1..32768) back
+    int s = 0, x = 0, base = 3;
+    if (len == 258) s = 28;
+    else for (;; s++) { x = s < 8 ? 0 : (s - 4) / 4; if (len < base + (1 << x)) break; base += 1 << x; }
+    osym(257 + s);
+    if (s != 28) obits((uint32_t)(len - base), x);
+    for (s = 0, base = 1;; s++) { x = s < 4 ? 0 : (s - 2) / 2; if (dist < base + (1 << x)) break; base += 1 << x; }
+    ocode((uint32_t)s, 5);
+    obits((uint32_t)(dist - base), x);
+}
+static void o32(uint32_t v) { ob((int)(v >> 24)); ob((int)(v >> 16 & 255)); ob((int)(v >> 8 & 255)); ob((int)(v & 255)); }
+static void ochunk(int at) {                          // ends the chunk whose length field is at `at`
+    uint32_t len = (uint32_t)(ou.n - at - 8), c = 0xFFFFFFFFu;
+    if (ou.n > ou.room) return;
+    for (int i = 0; i < 4; i++) ou.d[at + i] = (uint8_t)(len >> (24 - 8 * i));
+    for (int i = at + 4; i < ou.n; i++) { c ^= ou.d[i]; for (int k = 0; k < 8; k++) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0); }
+    o32(~c);
+}
+static int ostart(const char* type) { int at = ou.n; o32(0); for (int i = 0; i < 4; i++) ob(type[i]); return at; }
+int png_encode(const uint32_t* px, int stride, int w, int h, uint8_t* tmp, uint8_t* out, int room) {
+    static int last[1 << 15];                         // where those 4 bytes were seen last, + 1
+    int n = 0, at;
+    for (int y = 0; y < h; y++) {
+        tmp[n++] = 2;                                 // filter "up"
+        for (int x = 0; x < w; x++) {
+            uint32_t p = px[y * stride + x], u = y ? px[(y - 1) * stride + x] : 0;
+            for (int s = 16; s >= 0; s -= 8) tmp[n++] = (uint8_t)((p >> s) - (u >> s));
+        }
+    }
+    ou.d = out; ou.n = 0; ou.room = room; ou.bits = 0; ou.nb = 0;
+    for (int i = 0; i < 8; i++) ob((uint8_t)"\x89PNG\r\n\x1a\n"[i]);
+    at = ostart("IHDR"); o32((uint32_t)w); o32((uint32_t)h); ob(8); ob(2); ob(0); ob(0); ob(0); ochunk(at);
+    at = ostart("IDAT"); ob(0x78); ob(1);
+    obits(3, 3);                                      // the last block, fixed codes
+    for (int i = 0; i < 1 << 15; i++) last[i] = 0;
+    for (int i = 0; i < n; ) {
+        int len = 0, from = 0;
+        if (i + 4 <= n) {
+            uint32_t v = tmp[i] | (uint32_t)tmp[i + 1] << 8 | (uint32_t)tmp[i + 2] << 16 | (uint32_t)tmp[i + 3] << 24, k = v * 2654435761u >> 17;
+            from = last[k] - 1; last[k] = i + 1;
+            if (from >= 0 && i - from <= 32768) while (len < 258 && i + len < n && tmp[from + len] == tmp[i + len]) len++;
+        }
+        if (len >= 4) { omatch(len, i - from); i += len; } else osym(tmp[i++]);
+    }
+    osym(256);
+    if (ou.nb) obits(0, 8 - ou.nb);
+    uint32_t a = 1, b = 0;
+    for (int i = 0; i < n; i++) { a += tmp[i]; if (a >= 65521) a -= 65521; b += a; if (b >= 65521) b -= 65521; }
+    o32(b << 16 | a);
+    ochunk(at);
+    ochunk(ostart("IEND"));
+    return ou.n > room ? 0 : ou.n;
+}

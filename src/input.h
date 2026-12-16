@@ -23,6 +23,7 @@
 #define wk_shift(k) ((k) + 100)   // shift + an arrow, home, end, page up / down (KEY_*): selects text
 #define wk_alt_tab 3002   // alt+tab (again: next window)
 #define wk_alt_up  3003   // alt let go
+#define wk_print   3004   // print screen. +1 with shift, +2 with alt
 
 // one decoded mouse packet. dy is already flipped so that down = positive.
 struct mouse_evt {

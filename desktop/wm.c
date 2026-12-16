@@ -185,7 +185,7 @@ static const char* const wm_months[12] = {
 
 // mouse
 static int mx = 0, my = 0, mbtn = 0, mkeys = 0;   // mkeys: 16 shift, 32 ctrl held. pointer starts in the middle of the screen (see cmd_wm)
-static int drag = 0;              // 0 none, 1 moving a window, 2 resizing one, 3 dragging a scrollbar, 4 selecting text, 5 a box around files, 6 files, 7 a desktop icon
+static int drag = 0;              // 0 none, 1 moving a window, 2 resizing one, 3 dragging a scrollbar, 4 selecting text, 5 a box around files, 6 files, 7 a desktop icon, 8 a box to take a picture of
 static int drag_slot = -1, drag_dx = 0, drag_dy = 0, drag_edges = 0;
 static int drag_ox, drag_oy, drag_ow, drag_oh, drag_mx, drag_my;
 static uint32_t last_click_tick = 0;
@@ -1152,9 +1152,12 @@ static int fm_name_ok(const char* s) {
     return n >= 1 && n <= 31;
 }
 
+static int ph_is(const char* name);
+static int ph_open(struct FSNode* f);
 static void fm_open_item(struct Win* w, struct FSNode* n) {
     int l = (int)strlen(n->name);
     if (n->is_dir) fm_goto(w, n);
+    else if (ph_is(n->name) && ph_open(n)) return;
     else if (n->binary) hex_open(n);  // a 0 byte inside: not text, and notepad would cut it there
     else if (l > 2 && (!strcmp(n->name + l - 2, ".c") || !strcmp(n->name + l - 2, ".h"))) ide_open(n);
     else wm_open_file(n);
@@ -5573,7 +5576,11 @@ static void icon_drop(void) {                         // lines up with a grid, o
     inv(0, desk_y, gfx_w, desk_h);
 }
 
+static int shot_area, shot_req, shot_w, shot_h;
+static void shot_drag(void);
+static void shot_key(int how);
 static void on_press(void) {
+    if (shot_area) { drag = 8; drag_mx = mx; drag_my = my; return; }
     if (extras_press()) return;                       // a popup (calendar, right-click menu) took the click
     if (wm_menu) {
         int it = menu_item_at(mx, my);
@@ -5600,6 +5607,7 @@ static void on_motion(void) {
     }
     if (!drag) { web_motion(); return; }
     if (drag == 7) { icon_drag(); return; }
+    if (drag == 8) { shot_drag(); return; }
     struct Win* w = &wins[drag_slot];
     if (!w->used) { drag = 0; return; }
     if (drag == 6) { dnd_motion(); return; }
@@ -5689,6 +5697,8 @@ static void wm_handle_key(int k) {
     if (k >= wk_shift(KEY_LEFT) && k <= wk_shift(KEY_PGDN) && (f < 0 || wm_menu || wm_mode || (!txt_cur(&wins[f]) && (wins[f].type != win_files || wins[f].prompt)))) k -= 100;   // nothing to select
 
     if (k == wk_f(10)) { wm_quit = 1; return; }
+    if (k >= wk_print && k <= wk_print + 2) { shot_key(k - wk_print); return; }
+    if (shot_area && k == 27) { shot_area = drag = 0; inv_all(); return; }
     if (drag == 6 && k == 27) { drag = 0; inv_all(); return; }
     if (extras_key(k)) return;                        // alt+tab, esc on a popup
     if (wm_menu) { wm_menu_key(k); return; }
@@ -5861,7 +5871,7 @@ static int login(void) {                             // until somebody is logged
 // thumbnails, a calendar under the clock, a right-click menu on the desktop, the scroll wheel.
 
 // nt: shown now, newest first; they stay while the mouse is on them. nt_old: the last ones, listed under the calendar
-struct note { char m[128]; uint32_t until; int opens, hh, mm; };   // opens: the window type a click on it opens, 0 = none
+struct note { char m[128]; uint32_t until; int opens, hh, mm; struct fref pic; };   // opens: the window type a click on it opens, 0 = none
 enum { nt_max = 4, nt_old_max = 6, nt_w = 340, nt_h = 70 };
 static struct note nt[nt_max], nt_old[nt_old_max];
 static void nt_rect(int i, int* x, int* y) { *x = gfx_w - nt_w - 14; *y = taskbar_h + 12 + i * (nt_h + 10); }
@@ -5880,7 +5890,7 @@ static void notify_open(const char* msg, int opens) {
     for (int i = nt_old_max - 1; i > 0; i--) nt_old[i] = nt_old[i - 1];
     int k = 0;
     while (msg[k] && k < (int)sizeof nt[0].m - 1) { nt[0].m[k] = msg[k]; k++; }
-    nt[0].m[k] = 0; nt[0].opens = opens; nt[0].hh = os.hour; nt[0].mm = os.min;
+    nt[0].m[k] = 0; nt[0].opens = opens; nt[0].pic.n = (void*)0; nt[0].hh = os.hour; nt[0].mm = os.min;
     nt[0].until = pit_ticks + (opens || k > 40 ? 10 : 5) * PIT_HZ;   // more to read, or to do: longer
     nt_old[0] = nt[0];
     nt_inv();
@@ -6126,8 +6136,56 @@ static void pr_draw(void) {
     gfx_text(x + 20, y + h - 28, "click or press a key to close", 0x8A8A8A, gfx_none);
 }
 
+// -- screenshots: print screen (the screen), alt + print screen (the window in front), shift + print screen (a box
+// drawn with the mouse), saved as ~/screenshot-1.png and so on
+static int shot_req, shot_area, shot_x, shot_y, shot_w, shot_h;   // shot_req: take it when the screen is drawn. shot_area: pick the box
+static void shot_key(int how) {                       // 0 screen, 1 box, 2 window
+    int f = wm_focus();
+    shot_x = shot_y = 0; shot_w = gfx_w; shot_h = gfx_h;
+    if (how == 2 && f >= 0) { shot_x = wins[f].x; shot_y = wins[f].y; shot_w = wins[f].w; shot_h = wins[f].h; }
+    if (how == 1) { shot_area = 1; shot_w = 0; } else shot_req = 1;
+    inv_all();
+}
+static void shot_drag(void) {
+    shot_x = mx < drag_mx ? mx : drag_mx; shot_w = mx < drag_mx ? drag_mx - mx : mx - drag_mx;
+    shot_y = my < drag_my ? my : drag_my; shot_h = my < drag_my ? drag_my - my : my - drag_my;
+    inv_all();
+}
+static void shot_draw(void) {
+    if (!shot_area) return;
+    const char* t = "draw a box around it with the mouse. esc: never mind";
+    int tw = gfx_text_w(t), x = (gfx_w - tw) / 2;
+    if (shot_w) {
+        gfx_frame(shot_x - 1, shot_y - 1, shot_w + 2, shot_h + 2, col_white);
+        gfx_frame(shot_x - 2, shot_y - 2, shot_w + 4, shot_h + 4, col_accent);
+    }
+    gfx_rrect16((x - 16) * 16, (taskbar_h + 10) * 16, (tw + 32) * 16, 30 * 16, 15 * 16, 0x2B2B2B, 0x2B2B2B, 240, 16);
+    gfx_text(x, taskbar_h + 17, t, col_white, gfx_none);
+}
+static void shot_take(void) {
+    shot_req = 0;
+    int raw = (shot_w * 3 + 1) * shot_h, room = raw / 4 * 5 + 1000, n = 0, k = 0;
+    uint8_t *tmp = kmalloc((size_t)raw), *out = tmp ? kmalloc((size_t)room) : (void*)0;
+    struct FSNode *home = vfs_lookup(os.home), *f = (void*)0;
+    char name[32], m[80];
+    if (out) n = png_encode(gfx_back() + shot_y * gfx_w + shot_x, gfx_w, shot_w, shot_h, tmp, out, room);
+    if (n && home) {
+        for (uint32_t i = 1; ; i++) {
+            k = 0; name[0] = 0; sb_str(name, &k, "screenshot-"); sb_num(name, &k, i); sb_str(name, &k, ".png");
+            if (!fm_child(home, name)) break;
+        }
+        f = vfs_create(home, name, 0);
+        if (f && !vfs_write(f, out, (uint32_t)n)) { vfs_delete(f); f = (void*)0; }
+    }
+    kfree(tmp); kfree(out);
+    if (!f) { notify(out ? "the screenshot could not be saved" : "not enough memory for a screenshot"); return; }
+    k = 0; m[0] = 0; sb_str(m, &k, "saved as ~/"); sb_str(m, &k, name);
+    notify_open(m, win_photos);
+    nt[0].pic.n = f; nt[0].pic.gen = f->gen;
+}
+
 // -- the right-click menu on the desktop
-static const char* const ctx_desk[] = { "open terminal", "file manager", "photos", "change wallpaper", "cat wallpaper", "tile windows", "task manager", "line up icons" };
+static const char* const ctx_desk[] = { "open terminal", "file manager", "photos", "change wallpaper", "cat wallpaper", "tile windows", "task manager", "line up icons", "take a screenshot", "... of a part" };
 static const char* const ctx_files[] = { "open", "cut", "copy", "paste", "rename", "delete", "new folder", "new file", "go to its folder", "properties" };   // in a file manager
 enum { ctx_w = 200, ctx_ih = 26 };
 static const char* const* ctx_lbl = ctx_desk;
@@ -6197,6 +6255,7 @@ static void ctx_do(int i) {
     else if (i == 4) { if (wall_photo[0]) ph_set_wall(""); }
     else if (i == 5) wm_tile();
     else if (i == 6) wm_new(win_tasks);
+    else if (i == 8 || i == 9) shot_key(i - 8);
     else if (i == 7) { memset(icon_at, 0, sizeof icon_at); wm_conf_save(); }
     inv_all();
 }
@@ -6205,8 +6264,8 @@ static void extras_draw(void) {
     if (ctx_on) ctx_draw();
     if (cal_on) cal_draw();
     if (pr_on) pr_draw();
-    for (int i = 0; i < nt_max; i++) {                // notifications, newest on top
-        if (!nt[i].m[0]) continue;
+    for (int i = 0; i < nt_max; i++) {                // notifications, newest on top; not in a screenshot
+        if (!nt[i].m[0] || shot_req) continue;
         int x, y, on = nt_at(mx, my) == i;
         nt_rect(i, &x, &y);
         win_shadow_draw(x, y, nt_w, nt_h, 110);
@@ -6218,6 +6277,7 @@ static void extras_draw(void) {
         gfx_text(x + nt_w - 22, y + 7, "x", on ? col_white : 0x9A9A9A, gfx_none);
     }
     dnd_draw();
+    shot_draw();
     if (sw_on) sw_draw();
 }
 static void extras_tick(void) {
@@ -6233,9 +6293,12 @@ static int extras_press(void) {                       // 1 = the click was used 
     int hit = nt_at(mx, my);
     if (hit >= 0) {                                   // a notification: x closes it, the rest of it too, or opens what it is about
         int x, y, open = nt[hit].opens;
+        struct fref pic = nt[hit].pic;
         nt_rect(hit, &x, &y);
         nt_close(hit);
-        if (open && !(mx >= x + nt_w - 30 && my < y + 28)) wm_new(open);
+        if (mx >= x + nt_w - 30 && my < y + 28) return 1;
+        if (pic.n && pic.n->gen == pic.gen) ph_open(pic.n);
+        else if (open) wm_new(open);
         return 1;
     }
     if (ctx_on) {
@@ -7259,6 +7322,29 @@ static int jpeg_orient(const uint8_t* d, int n) {
     return 1;
 }
 
+static int ph_is(const char* name) {                  // does it look like a picture?
+    int l = (int)strlen(name);
+    return (l > 4 && (fm_has(name + l - 4, ".png") || fm_has(name + l - 4, ".jpg"))) || (l > 5 && fm_has(name + l - 5, ".jpeg"));
+}
+static int ph_add(const struct FSNode* f, struct Pic* out, int n, int max) {   // a file of kittix itself: part -1, its path as name
+    char p[256];
+    fm_path(f, p, (int)sizeof p);
+    if (n >= max || strlen(p) > 63) return n;
+    strcpy(out[n].name, p); out[n].part = -1; out[n].clus = 0; out[n].size = f->len;
+    return n + 1;
+}
+static int ph_walk(const struct FSNode* d, struct Pic* out, int n, int max) {
+    for (const struct FSNode* c = d->first_child; c != (void*)0; c = c->next_sibling) {
+        if (c->is_dir) n = ph_walk(c, out, n, max);
+        else if (ph_is(c->name)) n = ph_add(c, out, n, max);
+    }
+    return n;
+}
+static int ph_find(struct Pic* out, int max) {        // the pictures in the home folder, then those on fat partitions
+    struct FSNode* home = os.logged ? vfs_lookup(os.home) : (void*)0;
+    int n = home ? ph_walk(home, out, 0, max) : 0;
+    return n + (n < max ? pics_find(out + n, max - n) : 0);
+}
 static int ph_w(void) { return ph_orient >= 5 ? ph_ih : ph_iw; }   // the size the right way up
 static int ph_h(void) { return ph_orient >= 5 ? ph_iw : ph_ih; }
 static uint32_t ph_px(int x, int y) {                // a pixel of the picture the right way up
@@ -7302,7 +7388,7 @@ static void ph_cover(uint32_t* dst, int dp, int dw, int dh) {   // fills dw x dh
 
 static int ph_decode(const struct Pic* p) {          // the file into PH_PIX. 1 = ok
     if (!photo_mem) return 0;
-    int n = pic_read(p, PH_FILE, PH_FILE_MAX);
+    int n = p->part < 0 ? sys3(SYS_READFILE, (int)p->name, (int)PH_FILE, (int)PH_FILE_MAX) : pic_read(p, PH_FILE, PH_FILE_MAX);
     if (n <= 0) return 0;
     if (!jpeg_decode(PH_FILE, n, PH_PIX, (int)(PH_PIX_BYTES / 4), &ph_iw, &ph_ih)) ph_orient = jpeg_orient(PH_FILE, n);
     else if (!png_decode(PH_FILE, n, PH_PIX, (int)PH_PIX_BYTES, &ph_iw, &ph_ih)) ph_orient = 1;
@@ -7318,7 +7404,7 @@ static int ph_load(int i) {
 
 static int wall_photo_make(void) {                    // the chosen picture, filling the wallpaper
     static struct Pic all[ph_max];
-    int n = pics_find(all, ph_max);
+    int n = ph_find(all, ph_max);
     for (int i = 0; i < n; i++)
         if (!strcmp(all[i].name, wall_photo)) {
             ph_loaded = -1;
@@ -7330,13 +7416,29 @@ static int wall_photo_make(void) {                    // the chosen picture, fil
 }
 
 static void photos_open(void) {
-    ph_n = pics_find(ph_list, ph_max);
+    ph_n = ph_find(ph_list, ph_max);
     for (int i = 0; i < ph_max; i++) ph_thumb[i] = 0;
     ph_view = -1; ph_sel = 0; ph_loaded = -1; ph_vfor = -1;
 }
 
 // toolbar buttons. viewing: back, <, >, set as wallpaper. the grid: cat wallpaper (when a photo is the wallpaper)
 static const char* const ph_lbl[5] = { "back", "<", ">", "set as wallpaper", "cat wallpaper" };
+static int ph_open(struct FSNode* f) {                // shows a picture file, 1 = done
+    char p[256];
+    fm_path(f, p, (int)sizeof p);
+    if (strlen(p) > 63 || !photo_mem || wm_new(win_photos) < 0) return 0;
+    photos_open();                                    // what there is may have changed
+    int i = 0;
+    while (i < ph_n && strcmp(ph_list[i].name, p)) i++;
+    if (i == ph_n) {                                  // not in the home folder
+        if (ph_n == ph_max) i = --ph_n;
+        ph_n = ph_add(f, ph_list, ph_n, ph_max);
+        ph_thumb[i] = 0;
+    }
+    ph_view = ph_sel = i;
+    inv_all();
+    return 1;
+}
 static int ph_btn(struct Win* w, int i, int* x, int* y, int* bw) {
     *y = cl_y(w) + 5;
     if (i == 4) { *bw = gfx_text_w(ph_lbl[4]) + 24; *x = cl_x(w) + cl_w(w) - *bw - 8; return ph_view < 0 && wall_photo[0]; }
@@ -7416,8 +7518,8 @@ static void draw_photos(struct Win* w) {
     sb_num(t, &n, (uint32_t)ph_n); sb_str(t, &n, ph_n == 1 ? " picture" : " pictures");
     gfx_text(ox + 12, oy + 10, t, col_bar_text, gfx_none);
     if (!ph_n) {
-        static const char* const help[4] = { "no pictures found.", "kittix looks for .jpg and .png files in the top folder, and in a folder called",
-                                             "pictures, of every fat partition: put them in the project's pictures folder and",
+        static const char* const help[4] = { "no pictures found.", "kittix looks for .jpg and .png files in your home folder, and in the top folder and",
+                                             "the pictures folder of every fat partition: put them in the project's pictures folder and",
                                              "build.bat copies them to the efi partition. in a vm, run-vm.bat attaches them." };
         for (int i = 0; i < 4; i++) gfx_text(ox + 16, oy + ph_bar + 16 + i * 20, help[i], i ? 0x9A9A9A : col_white, gfx_none);
         return;
@@ -7532,7 +7634,7 @@ static void mouse_apply(int nx, int ny, int buttons) {
         }
         else if (slot < 0) ctx_open(mx, my, -1);
     }
-    if (!(mbtn & 1) && (was & 1)) { int d = drag; snap_drop(); if (d == 6) dnd_drop(); if (d == 7) icon_drop(); drag = 0; }
+    if (!(mbtn & 1) && (was & 1)) { int d = drag; snap_drop(); if (d == 6) dnd_drop(); if (d == 7) icon_drop(); if (d == 8) { shot_area = 0; shot_req = shot_w > 3 && shot_h > 3; inv_all(); } drag = 0; }
     if (moved && !(was & 1)) on_motion();
 }
 
@@ -7541,6 +7643,7 @@ static void desktop(void) {
     mx = gfx_w / 2;
     my = gfx_h / 2;
     clock_update();
+    if (wall_photo[0] == '/') wall_w = 0;             // a kittix file: could not be read before the login
 
     int known = place[win_info].w;
     wm_new(win_term);
@@ -7584,6 +7687,7 @@ static void desktop(void) {
 
         if (fx_open >= 0) { int s = fx_open; fx_open = -1; fx_zoom(s, 1); }
         if (dirty) render();
+        if (shot_req) shot_take();
         gfx_cursor(cursor_shape());
         prog_mouse();
         web_poll();                                   // a page loading in the background

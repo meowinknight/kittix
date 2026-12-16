@@ -296,6 +296,7 @@ show "(file was deleted)".
 | F11 | applications menu (up/down, enter, esc) |
 | Ctrl+F1..F4 | switch to desktop one..four |
 | Shift+F1..F4 | send the focused window to desktop one..four |
+| Print Screen | a screenshot, saved as `~/screenshot-1.png`; with Alt the window in front, with Shift a box drawn with the mouse |
 | F10 | quit back to the text shell |
 
 switching desktops turns a 3d cube with a desktop on each side, and windows zoom and fade
