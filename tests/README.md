@@ -132,6 +132,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | what | result |
 |---|---|
 | a file manager moved and resized, a maximized notepad, two terminals: same places after leaving the desktop and starting it again (`/etc/wm.conf`) | pass (1.1.7). not tried across a reboot with kittix storage |
+| desktop icons: dragged, dropped on another one (lands beside it), kept after restarting the desktop, lined up again | pass (1.1.8) |
 
 ### clipboard (1.1.1)
 

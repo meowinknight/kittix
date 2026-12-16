@@ -185,7 +185,7 @@ static const char* const wm_months[12] = {
 
 // mouse
 static int mx = 0, my = 0, mbtn = 0, mkeys = 0;   // mkeys: 16 shift, 32 ctrl held. pointer starts in the middle of the screen (see cmd_wm)
-static int drag = 0;              // 0 none, 1 moving a window, 2 resizing one, 3 dragging a scrollbar, 4 selecting text, 5 a box around files, 6 files
+static int drag = 0;              // 0 none, 1 moving a window, 2 resizing one, 3 dragging a scrollbar, 4 selecting text, 5 a box around files, 6 files, 7 a desktop icon
 static int drag_slot = -1, drag_dx = 0, drag_dy = 0, drag_edges = 0;
 static int drag_ox, drag_oy, drag_ow, drag_oh, drag_mx, drag_my;
 static uint32_t last_click_tick = 0;
@@ -243,6 +243,7 @@ static void sb_num(char* b, int* n, uint32_t v) {
 // the kernel reads the first three itself, to open the screen; the desktop writes them
 // where windows of each type were last: the next one opens there. saved as "window=type x y width height maximized"
 static struct { int x, y, w, h, max; } place[16];
+static struct { int x, y; } icon_at[desk_icons];       // desktop icons that were moved (0, 0: in the column). "icon=number x y"
 static const char* cf_num(const char* s, int* v) {    // the next number of a line, 0 if there is none
     *v = 0;
     while (*s == ' ') s++;
@@ -262,6 +263,11 @@ static void wm_conf_load(void) {
             for (int i = 0; i < 5; i++) l = cf_num(l, &v[i]);
             if (t > 0 && t < 16 && v[2] >= win_min_w && v[3] >= win_min_h) { place[t].x = v[0]; place[t].y = v[1]; place[t].w = v[2]; place[t].h = v[3]; place[t].max = v[4] != 0; }
         }
+        else if (!strncmp(l, "icon=", 5)) {
+            int i, x, y;
+            l = cf_num(cf_num(cf_num(l + 5, &i), &x), &y);
+            if (i < desk_icons) { icon_at[i].x = x; icon_at[i].y = y; }
+        }
         while (*l && *l != '\n') l++;
         if (*l) l++;
     }
@@ -278,6 +284,8 @@ static void wm_conf_save(void) {
     cf_line(sb_str(t, &k, "width="); sb_num(t, &k, (uint32_t)gfx_w));
     cf_line(sb_str(t, &k, "height="); sb_num(t, &k, (uint32_t)gfx_h));
     if (wall_photo[0]) cf_line(sb_str(t, &k, "wallpaper="); sb_str(t, &k, wall_photo));
+    for (int i = 0; i < desk_icons; i++)
+        if (icon_at[i].y) cf_line(sb_str(t, &k, "icon="); sb_num(t, &k, (uint32_t)i); sb_str(t, &k, " "); sb_num(t, &k, (uint32_t)icon_at[i].x); sb_str(t, &k, " "); sb_num(t, &k, (uint32_t)icon_at[i].y));
     for (int i = 1; i < 16; i++) {
         if (!place[i].w) continue;
         const int v[6] = { i, place[i].x, place[i].y, place[i].w, place[i].h, place[i].max };
@@ -1555,6 +1563,11 @@ static const int launcher_type[desk_icons] = { win_term, win_files, win_info, wi
 
 // desktop icon i: top to bottom, then a new column when the screen runs out
 static void icon_pos(int i, int* x, int* y) {
+    if (icon_at[i].y) {                               // moved by hand; kept on the screen if it got smaller
+        *x = icon_at[i].x > gfx_w - 72 ? gfx_w - 72 : icon_at[i].x;
+        *y = icon_at[i].y > panel_y - 78 ? panel_y - 78 : icon_at[i].y;
+        return;
+    }
     int pitch = (desk_h - 20) / desk_icons;          // squeeze a little before starting a second column
     pitch = pitch > icon_pitch ? icon_pitch : pitch < 80 ? 80 : pitch;
     int rows = (desk_h - 20) / pitch;
@@ -5515,6 +5528,7 @@ static void window_press(int slot) {
     }
 }
 
+static int icon_moved;                                // the icon being dragged has left its place
 static void desktop_press(void) {
     int hit = -1;
     for (int i = 0; i < desk_icons; i++) {
@@ -5523,7 +5537,40 @@ static void desktop_press(void) {
         if (in_rect(mx, my, x - 24, y, 96, 78)) hit = i;
     }
     if (hit >= 0 && is_double(2, hit)) { sel_icon = -1; wm_new(launcher_type[hit]); return; }
-    if (sel_icon != hit) { sel_icon = hit; inv(0, desk_y, 280, desk_h); }
+    if (sel_icon != hit) { sel_icon = hit; inv(0, desk_y, gfx_w, desk_h); }
+    if (hit >= 0) { int x, y; icon_pos(hit, &x, &y); drag = 7; drag_dx = mx - x; drag_dy = my - y; drag_mx = mx; drag_my = my; }
+}
+static void icon_drag(void) {
+    int x, y, dx = mx - drag_mx, dy = my - drag_my;
+    if (!icon_moved && dx * dx + dy * dy < 64) return;
+    icon_moved = 1;
+    icon_pos(sel_icon, &x, &y);
+    inv(x - 50, y - 4, 148, 90);
+    x = mx - drag_dx; y = my - drag_dy;
+    icon_at[sel_icon].x = x < 24 ? 24 : x;
+    icon_at[sel_icon].y = y < desk_y + 4 ? desk_y + 4 : y;
+    icon_pos(sel_icon, &x, &y);
+    inv(x - 50, y - 4, 148, 90);
+}
+static void icon_drop(void) {                         // lines up with a grid, off the others
+    if (!icon_moved) return;
+    icon_moved = 0;
+    int x, y, px, py;
+    icon_pos(sel_icon, &x, &y);
+    x = icon_x + (x - icon_x + (x < icon_x ? 0 : 27)) / 55 * 55; y = icon_y0 + (y - icon_y0 + (y < icon_y0 ? 0 : 20)) / 41 * 41;
+    for (int i = 0; i < desk_icons; i++) {
+        if (i == sel_icon) continue;
+        icon_pos(i, &px, &py);
+        int dx = px - x, dy = py - y;
+        if (dx > -90 && dx < 90 && dy > -74 && dy < 74) {   // on top of one: next to it, then look again
+            x = px + (px + 220 < gfx_w ? 110 : -110); y = py; i = -1;
+            if (++icon_moved > 2 * desk_icons) break;
+        }
+    }
+    icon_moved = 0;
+    icon_at[sel_icon].x = x; icon_at[sel_icon].y = y;
+    wm_conf_save();
+    inv(0, desk_y, gfx_w, desk_h);
 }
 
 static void on_press(void) {
@@ -5552,6 +5599,7 @@ static void on_motion(void) {
         if (it != wm_menu_sel) { wm_menu_sel = it; inv(menu_x, menu_top, menu_w, menu_height()); }
     }
     if (!drag) { web_motion(); return; }
+    if (drag == 7) { icon_drag(); return; }
     struct Win* w = &wins[drag_slot];
     if (!w->used) { drag = 0; return; }
     if (drag == 6) { dnd_motion(); return; }
@@ -6031,7 +6079,7 @@ static void pr_draw(void) {
 }
 
 // -- the right-click menu on the desktop
-static const char* const ctx_desk[] = { "open terminal", "file manager", "photos", "change wallpaper", "cat wallpaper", "tile windows", "task manager" };
+static const char* const ctx_desk[] = { "open terminal", "file manager", "photos", "change wallpaper", "cat wallpaper", "tile windows", "task manager", "line up icons" };
 static const char* const ctx_files[] = { "open", "cut", "copy", "paste", "rename", "delete", "new folder", "new file", "go to its folder", "properties" };   // in a file manager
 enum { ctx_w = 200, ctx_ih = 26 };
 static const char* const* ctx_lbl = ctx_desk;
@@ -6097,6 +6145,7 @@ static void ctx_do(int i) {
     else if (i == 4) { if (wall_photo[0]) ph_set_wall(""); }
     else if (i == 5) wm_tile();
     else if (i == 6) wm_new(win_tasks);
+    else if (i == 7) { memset(icon_at, 0, sizeof icon_at); wm_conf_save(); }
     inv_all();
 }
 
@@ -7417,7 +7466,7 @@ static void mouse_apply(int nx, int ny, int buttons) {
         }
         else if (slot < 0) ctx_open(mx, my, -1);
     }
-    if (!(mbtn & 1) && (was & 1)) { int d = drag; snap_drop(); if (d == 6) dnd_drop(); drag = 0; }
+    if (!(mbtn & 1) && (was & 1)) { int d = drag; snap_drop(); if (d == 6) dnd_drop(); if (d == 7) icon_drop(); drag = 0; }
     if (moved && !(was & 1)) on_motion();
 }
 

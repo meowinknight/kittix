@@ -253,6 +253,7 @@ until you log out.
 | title bar buttons | minimize, maximize, close |
 | taskbar button | raise a window; click the focused one to minimize; click a minimized one to restore |
 | double-click a desktop icon | launch terminal / file manager / control center / notepad |
+| drag a desktop icon | move it (remembered); right-click the desktop > line up icons puts them back |
 | the cat (applications), dock | open the menu, start programs |
 | desktop switcher (4 boxes, top right) | switch virtual desktop |
 | control center sidebar | pick a page |
