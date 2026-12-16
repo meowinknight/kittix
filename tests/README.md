@@ -156,6 +156,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | tabs: three files, switching keeps text, cursor and undo, opening one that is open goes to its tab, closing with unsaved changes asks, a binary file is refused, the last tab closes the window, build in a second tab | pass (1.1.13) |
 | search in files: results in two files, enter goes from one to the next (opening a tab), click on a result, wheel in the list, nothing found; a build error clicked | pass (1.1.14) |
 | completion: names from the file, the library and keywords; down + tab takes the second, esc closes the list, up then moves the cursor, nothing offered after `//`, list above the word on the last line, ctrl+z takes a completion back | pass |
+| project: ctrl+n makes one, another file added, unsaved files saved by the build, an error in another file opens it, click on a file and on the configuration, run with `args` | pass |
 
 ### ide and hex viewer (1.0.7)
 
@@ -169,8 +170,9 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 
 | test | result |
 |---|---|
-| `cd /src; cc cc.c -o cc1; ./cc1 cc.c -o cc2; cmp cc1 cc2` | same (48003 bytes in 1.1.15) |
+| `cd /src; cc cc.c -o cc1; ./cc1 cc.c -o cc2; cmp cc1 cc2` | same (52946 bytes in 1.1.17) |
 | `./cc2 hello.c -o h3; ./h3` | runs |
 | `./cc2 cctest.c`, run | all ok |
 | errors: an unknown name on the line before, a missing `;`, a misspelt function (did you mean 'print'?), no main | the right line and column, the line shown with a `^` under the place |
+| `cc project.conf`, `cc project.conf release`, a configuration that isn't there, an error in the second file | both programs built with their own defines, the others explained |
 | the same error in the ide | the cursor goes to the line and column |

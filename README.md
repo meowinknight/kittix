@@ -470,12 +470,25 @@ The samples are `hello.c`, `primes.c`, `mandel.c` (click to zoom), `life.c` and 
 - Supported: int, char, void, pointers, arrays, structs (`.`, `->`, arrays of structs), enums, functions, globals, static locals, if/else, while, do, for, break, continue, every C operator, strings, casts, sizeof, `#define NAME value`. The Kittix library (print, getkey, open_window, present, mouse, fill_rect, RGB...) is built in.
 - Not supported: unions, switch, floats, function pointers, macros with arguments, copying structs or passing them by value. `unsigned` is treated as `int`.
 
+Several files make one program: `cc main.c draw.c -o game`. The files share all names, `static` ones too, and a variable has to be in an earlier file than its use (functions don't). A project is a folder with a `project.conf`, which `cc project.conf [configuration]` builds; ctrl+n in the ide makes one:
+
+```
+files = main.c draw.c
+args = level1             what the ide runs it with
+[debug]                   lines from here on: only for this configuration
+out = debug
+define = DEBUG=1          like #define in every file
+[release]
+out = release
+define = DEBUG=0
+```
+
 The compiler can compile itself. Its own source is in `/src/cc.c`:
 
 ```
 cd /src
 cc cc.c -o cc1        the compiler builds itself
 ./cc1 cc.c -o cc2     the new compiler builds itself again
-cmp cc1 cc2           same (48003 bytes): it reproduces itself exactly
+cmp cc1 cc2           same (52946 bytes): it reproduces itself exactly
 ./cc2 cctest.c        and the copy works like the original
 ```

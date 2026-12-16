@@ -60,7 +60,11 @@ static const char lib[] =
 
 static void strcpy_(char* d, const char* s) { while ((*d++ = *s++)) { } }
 
-static char src[OUT_MAX + 1];
+#define SRC_MAX 262144                                // all the sources together
+static char src[SRC_MAX];
+struct source { char path[128]; const char* text; };
+static struct source files[32];
+static int nfiles, cur, srcn;                         // cur: the file being compiled; srcn: bytes of src used
 static unsigned char code[65536], data[16000], strs[16000], out[OUT_MAX + 512];
 static int cp, dp, sp, bp;                            // sizes of code, data, string literals, zeroed data
 static const char* p;                                 // where the lexer is
@@ -312,7 +316,7 @@ enum { R_DATA = 1, R_STR = 2, R_BSS = 3 };
 struct fix { int in_data, at, region, off; };
 static struct fix fixes[3000];
 static int nfix;
-struct call { int at; struct sym* f; const char* src; int line; };
+struct call { int at; struct sym* f; const char* src; int line, file; };
 static struct call calls[3000];
 static int ncall;
 
@@ -516,7 +520,7 @@ static void call(const char* name) {
     if (f->kind != G_FUNC) fail_at(at, l, "not a function", name);
     e1(0xE8);
     if (ncall >= 3000) fail("program too big", 0);
-    calls[ncall].at = cp; calls[ncall].f = f; calls[ncall].src = at; calls[ncall].line = l; ncall++;
+    calls[ncall].at = cp; calls[ncall].f = f; calls[ncall].src = at; calls[ncall].line = l; calls[ncall].file = cur; ncall++;
     e4(0);
     if (n) { es("\x81\xc4", 2); e4(4 * n); }          // add esp, 4n
     ty = f->ty; lv = 0;
@@ -1009,20 +1013,95 @@ static void compile(const char* text) {
     while (tok != T_EOF) top();
 }
 
+static void add_file(const char* dir, const char* name) {
+    if (nfiles == 32 || strlen(dir) + strlen(name) > 127) { print("cc: too many files, or a path that is too long\n"); exit(1); }
+    strcpy_(files[nfiles].path, dir);
+    strcpy_(files[nfiles].path + strlen(dir), name);
+    nfiles++;
+}
+static char* load(const char* path) {                 // a file, put after the others in src
+    char* at = src + srcn;
+    int n = readfile(path, at, SRC_MAX - srcn - 1);
+    if (n < 0) { print("cc: can't read "); print(path); print("\n"); exit(1); }
+    if (srcn + n >= SRC_MAX - 2) { print("cc: the sources are too big\n"); exit(1); }
+    at[n] = 0;
+    srcn += n + 1;
+    return at;
+}
+static void define(const char* d) {                   // NAME or NAME=value
+    struct macro* m = &macros[nmac++];
+    int n = 0;
+    while (*d && *d != '=') { if (n < 31) m->name[n++] = *d; d++; }
+    m->name[n] = 0;
+    m->text = mpos;
+    if (!*d) mtext[mpos++] = '1'; else d++;
+    while (*d && mpos < 7990) mtext[mpos++] = *d++;
+    mtext[mpos++] = 0;
+}
+
+// a project.conf: lines "name = value". files: the sources, out: the program, define: NAME=value ...
+// lines after [name] are for that configuration only; want: the one to build, 0 = the first
+static void project(const char* path, const char* want, char* outname) {
+    char dir[128], key[16], word[128];
+    int n = strlen(path), mine = 1, seen = 0;
+    if (n > 127) { print("cc: the path is too long\n"); exit(1); }
+    strcpy_(dir, path);
+    while (n > 0 && dir[n - 1] != '/') n--;
+    dir[n] = 0;
+    char* s = load(path);
+    while (*s) {
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        n = 0;
+        if (*s == '[') {
+            s++;
+            while (*s && *s != ']' && *s != '\n') { if (n < 127) word[n++] = *s; s++; }
+            word[n] = 0;
+            mine = want ? !strcmp(word, want) : !seen;
+            if (mine) seen = 1;
+        } else if (*s != '#') {
+            while (is_id(*s)) { if (n < 15) key[n++] = *s; s++; }
+            key[n] = 0;
+            while (*s == ' ' || *s == '=') s++;
+            while (*s && *s != '\n' && *s != '\r') {  // the words after the =
+                n = 0;
+                while (*s && *s != ' ' && *s != '\t' && *s != '\n' && *s != '\r') { if (n < 127) word[n++] = *s; s++; }
+                word[n] = 0;
+                while (*s == ' ' || *s == '\t') s++;
+                if (!mine || !n) continue;
+                if (!strcmp(key, "files")) add_file(dir, word);
+                if (!strcmp(key, "define")) define(word);
+                if (!strcmp(key, "out")) {
+                    if (strlen(dir) + n > 127) { print("cc: the path is too long\n"); exit(1); }
+                    strcpy_(outname, dir); strcpy_(outname + strlen(dir), word);
+                }
+            }
+        }
+        while (*s && *s != '\n') s++;
+    }
+    if (want && !seen) { print("cc: "); print(path); print(" has no ["); print(want); print("]\n"); exit(1); }
+    if (!nfiles) { print("cc: "); print(path); print(" has no files = line\n"); exit(1); }
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { print("usage: cc file.c [-o program]\n"); return 1; }
-    fname = argv[1];
-    char outname[96];
-    if (argc >= 4 && !strcmp(argv[2], "-o")) strcpy_(outname, argv[3]);
-    else {
-        int n = strlen(fname);
-        if (n < 3 || fname[n - 2] != '.' || fname[n - 1] != 'c' || n > 90) { print("cc: the file name should end in .c\n"); return 1; }
-        strcpy_(outname, fname);
+    if (argc < 2) { print("usage: cc file.c [more.c ...] [-o program]\n       cc project.conf [configuration]\n"); return 1; }
+    char outname[128];
+    outname[0] = 0;
+    int len = strlen(argv[1]);
+    if (len > 5 && !strcmp(argv[1] + len - 5, ".conf")) project(argv[1], argc > 2 ? argv[2] : 0, outname);
+    else for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-o") && i + 1 < argc) {
+            i++;
+            if (strlen(argv[i]) > 127) { print("cc: the path is too long\n"); return 1; }
+            strcpy_(outname, argv[i]);
+        } else add_file("", argv[i]);
+    }
+    if (!nfiles) { print("cc: no source file\n"); return 1; }
+    if (!outname[0]) {                                // the first file without its .c
+        int n = strlen(files[0].path);
+        if (n < 3 || strcmp(files[0].path + n - 2, ".c")) { print("cc: the file name should end in .c\n"); return 1; }
+        strcpy_(outname, files[0].path);
         outname[n - 2] = 0;
     }
-    int n = readfile(fname, src, OUT_MAX);
-    if (n < 0) { print("cc: can't read "); print(fname); print("\n"); return 1; }
-    src[n] = 0;
 
     // the start: main(argc, argv), then exit with what main returned
     es("\xff\x74\x24\x04\xff\x74\x24\x0c", 8);        // push [esp+4] (argc); push [esp+12] (argv)
@@ -1031,7 +1110,9 @@ int main(int argc, char** argv) {
     es("\x89\xc3\x31\xc0\xcd\x80", 6);                // mov ebx, eax; xor eax, eax; int 0x80 (exit)
 
     in_lib = 1; compile(lib);
-    in_lib = 0; compile(src);
+    in_lib = 0;
+    // shortcut: the files share every name, static ones too; give each file its own list when projects grow
+    for (cur = 0; cur < nfiles; cur++) { fname = files[cur].path; files[cur].text = load(fname); compile(files[cur].text); }
 
     // layout: headers, code, data, strings, then the zeroed variables (not in the file)
     int code_at = HDR, data_at = HDR + ((cp + 3) & ~3), str_at = data_at + dp, file = str_at + sp;
@@ -1039,6 +1120,7 @@ int main(int argc, char** argv) {
     int bss_at = (file + 3) & ~3;
     for (int i = 0; i < ncall; i++) {
         const char* name = calls[i].f->name;
+        fname = files[calls[i].file].path; text0 = files[calls[i].file].text;
         if (calls[i].f->val < 0 && calls[i].f == m) { print(fname); print(": error: there is no main function\n"); return 1; }
         if (calls[i].f->val < 0) {
             near_start(name);

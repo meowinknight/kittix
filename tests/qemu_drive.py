@@ -17,7 +17,7 @@ for op in sys.argv[1:]:
     elif k == "sleep": time.sleep(float(v))
     elif k == "type":
         for ch in v:
-            m = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon", "_": "shift-minus", "-": "minus", ">": "shift-dot", "=": "equal", "*": "shift-8", "|": "shift-backslash", "~": "shift-grave_accent", "#": "shift-3", "\"": "shift-apostrophe", "(": "shift-9", ")": "shift-0", "{": "shift-bracket_left", "}": "shift-bracket_right", ";": "semicolon", "\\": "backslash", "<": "shift-comma", ",": "comma", "!": "shift-1", "+": "shift-equal", "&": "shift-7", "?": "shift-slash"}
+            m = {" ": "spc", "[": "bracket_left", "]": "bracket_right", "'": "apostrophe", ".": "dot", "/": "slash", ":": "shift-semicolon", "_": "shift-minus", "-": "minus", ">": "shift-dot", "=": "equal", "*": "shift-8", "|": "shift-backslash", "~": "shift-grave_accent", "#": "shift-3", "\"": "shift-apostrophe", "(": "shift-9", ")": "shift-0", "{": "shift-bracket_left", "}": "shift-bracket_right", ";": "semicolon", "\\": "backslash", "<": "shift-comma", ",": "comma", "!": "shift-1", "+": "shift-equal", "&": "shift-7", "?": "shift-slash"}
             key = m.get(ch, ch)
             keys = key.split("-") if key.startswith("shift-") else [key]
             if ch.isupper(): keys = ["shift", ch.lower()]

@@ -6865,7 +6865,7 @@ static void hex_key(struct Win* w, int k) {
 // error puts the cursor on its line. one window, a tab for each file; their text stays when the window closes, so nothing
 // unsaved is lost until another user opens it, or kittix stops. cc runs as a task (prog.c) whose output comes to ide_out.
 // a tab in a file, or pasted, becomes 4 spaces.
-enum { ide_top_h = 34, ide_bar = 60, ide_outh = 96, ide_foot = 22, ide_gut = 48, ide_max = 1 << 20, ide_undo_n = 1 << 16 };
+enum { ide_top_h = 34, ide_bar = 60, ide_outh = 96, ide_foot = 22, ide_num = 48, ide_sidew = 150, ide_max = 1 << 20, ide_undo_n = 1 << 16 };
 static char* ide_t; static int ide_n, ide_cap;        // the text
 static int ide_cur, ide_top, ide_left, ide_want;      // cursor, first line and column shown, the column up / down aim for
 static char ide_path[100], ide_open_path[100], ide_find[64], ide_repl[64];   // the path box, the file being edited, the find and replace boxes
@@ -6882,6 +6882,72 @@ static struct { int pos; char c, ins; uint16_t grp; } ide_un[ide_undo_n]; static
 enum { ide_tabs_max = 8 };
 static struct { char* t; void* un; int n, cap, cur, top, left, want, dirty, errline, un_n; uint16_t grp; char path[100]; } ide_doc[ide_tabs_max];
 static int ide_tab, ide_tabs = 1;
+static int ide_gut = ide_num;                         // where the text starts: past the line numbers, and a project's file list
+// a project: a folder with a project.conf, which cc reads too (see programs/cc.c): lines "name = value", those after
+// [debug] only for the configuration debug. here: its files, its configurations, the program and what to run it with
+enum { pj_cfgs = 8, pj_max = 40 };
+static char pj_dir[100], pj_cfg[pj_cfgs][24], pj_out[64], pj_args[64], pj_file[pj_max][32], pj_name[32];   // pj_name: being typed, for a new one
+static int pj_n, pj_cur, pj_files;
+static void pj_add(char* to, const char* s) { strcpy(to + strlen(to), s); }
+static void pj_read(const char* s) {
+    int sec = -1;
+    char first[64] = "";
+    pj_n = 0; pj_out[0] = pj_args[0] = 0;
+    while (*s) {
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        int n = 0;
+        if (*s == '[') {
+            char name[24];
+            for (s++; *s && *s != ']' && *s != '\n'; s++) if (n < 23) name[n++] = *s;
+            name[n] = 0;
+            sec = pj_n;                               // too many: the last ones can't be chosen
+            if (pj_n < pj_cfgs) strcpy(pj_cfg[pj_n++], name); else sec = pj_cfgs;
+        } else if (*s != '#' && (sec < 0 || sec == pj_cur)) {
+            char key[16], val[64]; int k = 0;
+            while (*s >= 'a' && *s <= 'z') { if (k < 15) key[k++] = *s; s++; }
+            key[k] = 0;
+            while (*s == ' ' || *s == '=') s++;
+            while (*s && *s != '\n' && *s != '\r') { if (n < 63) val[n++] = *s; s++; }
+            while (n && val[n - 1] == ' ') n--;
+            val[n] = 0;
+            if (!strcmp(key, "args")) strcpy(pj_args, val);
+            for (n = 0; val[n] && val[n] != ' '; n++) { }
+            val[n] = 0;
+            if (!strcmp(key, "out")) strcpy(pj_out, val);
+            if (!strcmp(key, "files") && !first[0]) strcpy(first, val);
+        }
+        while (*s && *s != '\n') s++;
+    }
+    int n = (int)strlen(first);
+    if (!pj_out[0] && n > 2) { first[n - 2] = 0; strcpy(pj_out, first); }   // like cc: the first file without its .c
+}
+static void pj_find(void) {                           // the project of the file in front, if it is in one
+    char dir[100]; int n;
+    static char conf[4096];
+    strcpy(dir, ide_open_path);
+    struct FSNode* f = 0;
+    while (!f) {
+        for (n = (int)strlen(dir); n > 0 && dir[n - 1] != '/'; n--) { }
+        if (n < 2) break;
+        dir[n - 1] = 0;
+        char p[120]; strcpy(p, dir); strcpy(p + n - 1, "/project.conf");
+        f = vfs_lookup(p);
+        if (f && f->is_dir) f = 0;
+    }
+    const char* d = f ? vfs_data(f) : 0;
+    if (!d) { pj_dir[0] = 0; ide_gut = ide_num; return; }
+    n = f->len < sizeof conf - 1 ? (int)f->len : (int)sizeof conf - 1;
+    memcpy(conf, d, (uint32_t)n); conf[n] = 0;
+    if (strcmp(dir, pj_dir)) { strcpy(pj_dir, dir); pj_cur = 0; }
+    pj_read(conf);
+    if (pj_cur >= pj_n) { pj_cur = 0; pj_read(conf); }
+    pj_files = 0;
+    // shortcut: no folders inside the project, and 40 files at most; make it a tree when projects need one
+    for (struct FSNode* c = f->parent->first_child; c; c = c->next_sibling)
+        if (!c->is_dir && !c->binary && pj_files < pj_max) strcpy(pj_file[pj_files++], c->name);
+    ide_gut = ide_num + ide_sidew;
+}
+static void pj_next(void) { if (pj_n) { pj_cur = (pj_cur + 1) % pj_n; pj_find(); } }
 static void ide_stash(void) {
     __typeof__(ide_doc[0])* d = &ide_doc[ide_tab];
     d->t = ide_t; d->n = ide_n; d->cap = ide_cap; d->cur = ide_cur; d->top = ide_top; d->left = ide_left; d->want = ide_want;
@@ -6903,6 +6969,7 @@ static void ide_fetch(int i) {
     strcpy(ide_open_path, d->path); strcpy(ide_path, d->path);
     if (d->un) { memcpy(ide_un, d->un, (size_t)d->un_n * sizeof *ide_un); kfree(d->un); }
     d->t = (void*)0; d->un = (void*)0;
+    pj_find();
 }
 static const char* ide_tab_path(int i) { return i == ide_tab ? ide_open_path : ide_doc[i].path; }
 static int ide_busy(void) {                           // a build tells about the file in front: no switching until it is done
@@ -7012,6 +7079,7 @@ static void ide_load(struct FSNode* f) {              // f: the file, or 0 for a
     if (f) fm_path(f, ide_path, sizeof ide_path);
     strcpy(ide_open_path, ide_path);
     strcpy(ide_msg, f ? "opened" : "new file: ctrl+s creates it");
+    pj_find();
 }
 static int ide_ask(void) {                            // 1 = there are changes to lose, and we only just said so
     if (!ide_dirty || ide_sure) return 0;
@@ -7078,32 +7146,66 @@ static int ide_save(void) {
     fm_path(f, ide_open_path, sizeof ide_open_path); strcpy(ide_path, ide_open_path);
     ide_dirty = ide_sure = 0;
     strcpy(ide_msg, "saved");
+    pj_find();
     return 1;
+}
+static void pj_new(void) {                            // a folder in the home folder, with a first program
+    static const char conf[] = "# a kittix project. ctrl+b builds it, ctrl+p goes to the next configuration\n"
+        "# lines after [name] are for that configuration only. define = NAME=value: like #define in every file\n"
+        "files = main.c\nargs =\n\n[debug]\nout = debug\ndefine = DEBUG=1\n\n[release]\nout = release\ndefine = DEBUG=0\n";
+    static const char first[] = "int main(int argc, char** argv) {\n    if (DEBUG) print(\"debug build\\n\");\n    print(\"hello from kittix!\\n\");\n    return 0;\n}\n";
+    struct FSNode *home = vfs_lookup(os.home), *dir, *f;
+    char p[100];
+    if (!fm_name_ok(pj_name) || !home) { strcpy(ide_msg, "that can't be a folder's name (no spaces)"); return; }
+    for (dir = home->first_child; dir; dir = dir->next_sibling) if (!strcmp(dir->name, pj_name)) { strcpy(ide_msg, "there is already something with that name"); return; }
+    if (!(dir = vfs_create(home, pj_name, 1)) || !(f = vfs_create(dir, "project.conf", 0)) || !vfs_write(f, conf, sizeof conf - 1) ||
+        !(f = vfs_create(dir, "main.c", 0)) || !vfs_write(f, first, sizeof first - 1)) { strcpy(ide_msg, "could not make the project's files"); return; }
+    fm_path(f, p, (int)sizeof p);
+    ide_focus = 0;
+    ide_show(p, f);
 }
 static void ide_put(const char* s, int n) { if (!ide_on) { ide_otop = 0; ide_ohit = -1; } for (int i = 0; i < n && ide_on < (int)sizeof ide_out - 1; i++) ide_out[ide_on++] = s[i]; ide_out[ide_on] = 0; }
 static void ide_build(struct Win* w, int run) {
     int slot = (int)(w - wins);
-    if (task_of(slot) >= 0 || !ide_save()) return;
-    int l = (int)strlen(ide_open_path);
+    char dir[100], line[160] = "/bin/cc "; int n = 8;
+    if (task_of(slot) >= 0) return;
+    strcpy(dir, pj_dir);
+    int dl = (int)strlen(dir), at = ide_tab;
+    for (int i = 0; dl && i < ide_tabs; i++)          // a project: its other files too
+        if (i != at && ide_doc[i].dirty && !strncmp(ide_tab_path(i), dir, (size_t)dl) && ide_tab_path(i)[dl] == '/') {
+            ide_go(i);
+            if (!ide_save()) return;
+            ide_go(at);
+        }
+    if (!ide_save()) return;
+    if (pj_dir[0]) {
+        sb_str(line, &n, pj_dir); strcpy(line + n, "/project.conf "); n += 14;
+        if (pj_n) strcpy(line + n, pj_cfg[pj_cur]);
+    } else strcpy(line + 8, ide_open_path);
+    int l = (int)strlen(pj_dir[0] ? pj_dir : ide_open_path);
     ide_on = 0; ide_out[0] = 0; ide_errline = 0;
-    if (l < 3 || strcmp(ide_open_path + l - 2, ".c")) { strcpy(ide_msg, "saved, but only .c files can be built"); return; }
-    if (l > 88) { strcpy(ide_msg, "saved, but the path is too long for cc"); return; }
-    for (int i = 0; i < l; i++) if (ide_open_path[i] == ' ') { strcpy(ide_msg, "saved, but cc can't take a path with spaces"); return; }
-    char line[110] = "/bin/cc "; strcpy(line + 8, ide_open_path);
+    if (!pj_dir[0] && (l < 3 || strcmp(ide_open_path + l - 2, ".c"))) { strcpy(ide_msg, "saved, but only .c files can be built"); return; }
+    if (l > (pj_dir[0] ? 60 : 88)) { strcpy(ide_msg, "saved, but the path is too long for cc"); return; }
+    for (int i = 0; i < l; i++) if ((pj_dir[0] ? pj_dir : ide_open_path)[i] == ' ') { strcpy(ide_msg, "saved, but cc can't take a path with spaces"); return; }
     int r = prog_run(w, line);
     if (r != 1) { strcpy(ide_msg, r ? "too many programs are running" : "/bin/cc is missing"); return; }
     ide_run = run;
     strcpy(ide_msg, "building...");
 }
 // cc ended. r: what went wrong, in words (0 = it built)
+static int ide_jump(struct Win* w, int line);
 static void ide_built(struct Win* w, const char* r) {
     if (!r) {
         strcpy(ide_msg, "built");
         if (!ide_run) return;
         for (int i = 0; i < win_max; i++) if (wins[i].used && wins[i].type == win_term && !memcmp(wins[i].title, "run: ", 5)) wm_close(i);   // the last run
-        char cmd[100], t[128];
-        strcpy(cmd, ide_open_path); cmd[strlen(cmd) - 2] = 0;
-        int s = term_launch(cmd), n = 0;
+        char cmd[240], t[128]; int n = 0;
+        if (pj_dir[0]) { strcpy(cmd, pj_dir); pj_add(cmd, "/"); pj_add(cmd, pj_out); }
+        else { strcpy(cmd, ide_open_path); cmd[strlen(cmd) - 2] = 0; }
+        int end = (int)strlen(cmd);
+        if (pj_dir[0] && pj_args[0]) { pj_add(cmd, " "); pj_add(cmd, pj_args); }
+        int s = term_launch(cmd);
+        cmd[end] = 0;
         if (s < 0) { strcpy(ide_msg, "built, but there are too many windows open to run it"); return; }
         const char* name = cmd;
         for (const char* c = cmd; *c; c++) if (*c == '/') name = c + 1;
@@ -7113,16 +7215,13 @@ static void ide_built(struct Win* w, const char* r) {
     }
     strcpy(ide_msg, "the build failed");
     if (!ide_on) ide_put(r, (int)strlen(r));
-    int pl = (int)strlen(ide_open_path), line = 0;    // "<path>:<line>: error: ..."
-    if (strncmp(ide_out, ide_open_path, (size_t)pl) || ide_out[pl] != ':') return;
-    const char* p = ide_out + pl + 1;
-    for (; *p >= '0' && *p <= '9' && line < 1000000; p++) line = line * 10 + *p - '0';
-    int col = *p == ':' ? web_num(p + 1) : 0;
-    if (line) {
-        ide_cur = ide_line_start(line - 1);
-        for (ide_want = 0; ide_want < col - 1 && ide_cur < ide_n && ide_t[ide_cur] != '\n'; ide_want++) ide_cur++;
-        ide_focus = 0; ide_errline = line; ide_see(w);
-    }
+    if (!ide_jump(w, 0)) return;                      // "<path>:<line>:<column>: error: ...", maybe in another file of the project
+    strcpy(ide_msg, "the build failed");
+    const char* p = ide_out;
+    for (int i = 0; i < 2 && *p; p++) i += *p == ':';
+    int col = web_num(p);
+    for (ide_want = 0; ide_want < col - 1 && ide_cur < ide_n && ide_t[ide_cur] != '\n'; ide_want++) ide_cur++;
+    ide_focus = 0; ide_errline = ide_line_at(ide_cur) + 1; ide_see(w);
 }
 static int ide_match(int p) {                         // is what we look for at p?
     int k = 0;
@@ -7329,6 +7428,21 @@ static void draw_ide(struct Win* w) {
     }
     n = 0;
     gfx_hline(ox, oy + ide_bar, cw, 0x333333);
+    if (pj_dir[0]) {                                  // the project: its name, the configuration, its files
+        const char *name = pj_dir, *open = ide_open_path;
+        for (const char* q = pj_dir; *q; q++) if (*q == '/') name = q + 1;
+        for (const char* q = ide_open_path; *q; q++) if (*q == '/') open = q + 1;
+        gfx_fill(ox, oy + ide_bar + 1, ide_sidew, ch - ide_bar - ide_outh - ide_foot - 1, 0x252526);
+        gfx_clip_push(ox, oy + ide_bar + 1, ide_sidew - 6, ch - ide_bar - ide_outh - ide_foot - 1);
+        gfx_text(ox + 10, oy + ide_bar + 8, name, col_white, gfx_none);
+        if (pj_n) pk_button(ox + 10, oy + ide_bar + 30, ide_sidew - 20, pj_cfg[pj_cur], 0x3A3A3A);
+        for (int i = 0; i < pj_files; i++) {
+            int y = oy + ide_bar + 62 + i * 18, on = !strcmp(open, pj_file[i]);
+            if (on) gfx_fill(ox, y, ide_sidew, 18, 0x37373D);
+            gfx_text(ox + 14, y + 1, pj_file[i], on ? col_white : 0xB0B0B0, gfx_none);
+        }
+        gfx_clip_pop();
+    }
     // the text, coloured from its very start: a /* comment can begin far above the screen
     enum { code, line_c, block_c, hash, str };        // what we are in; str: a "..." or '...' that ends with quote
     int y0 = oy + ide_bar + 4, line = 0, col = 0, in = code, from = 0, cl = ide_line_at(ide_cur);   // from: where it began
@@ -7388,6 +7502,7 @@ static void draw_ide(struct Win* w) {
     gfx_hline(ox, py, cw, 0x333333);
     gfx_clip_push(ox + 8, py, cw - 16, ide_outh);
     if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+h replace  ctrl+g search files  ctrl+o open  ctrl+w close", 0x7A7A7A, gfx_none);
+    if (!ide_out[0]) gfx_text(ox + 10, py + 28, "ctrl+n new project  ctrl+p next configuration  tab completes a name", 0x7A7A7A, gfx_none);
     const char* op = ide_out;
     for (int i = 0; i < ide_otop && *op; ) if (*op++ == '\n') i++;
     for (const char* p = op; *p && lines < 5; lines++) {
@@ -7409,6 +7524,7 @@ static void draw_ide(struct Win* w) {
     if (ide_focus == 2) { sb_str(t, &n, "find: "); sb_str(t, &n, ide_find); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, ide_rep ? "(enter: next, tab: replace with)" : "(enter: next, esc: done)"); }
     if (ide_focus == 3) { sb_str(t, &n, "replace with: "); sb_str(t, &n, ide_repl); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, "(enter: this one, ctrl+h: all)"); }
     if (ide_focus == 4) { sb_str(t, &n, "search in files: "); sb_str(t, &n, ide_gfind); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, "(enter: search, again: next)"); }
+    if (ide_focus == 5) { sb_str(t, &n, "new project, a folder called: "); sb_str(t, &n, pj_name); sb_str(t, &n, "_    "); }
     sb_str(t, &n, ide_msg);
     gfx_text(ox + 10, sy + 3, t, col_bar_text, gfx_none);
 }
@@ -7442,6 +7558,17 @@ static void ide_press(struct Win* w) {
         if (l < ide_olines() && ide_jump(w, l) && ide_ohit >= 0) ide_ohit = l;
         return;
     }
+    if (pj_dir[0] && mx < cl_x(w) + ide_sidew) {
+        int y = my - cl_y(w) - ide_bar;
+        if (y >= 30 && y < 54) pj_next();
+        else if (y >= 62 && (y - 62) / 18 < pj_files) {
+            char p[140];
+            strcpy(p, pj_dir); pj_add(p, "/"); pj_add(p, pj_file[(y - 62) / 18]);
+            struct FSNode* f = vfs_lookup(p);
+            if (strlen(p) > 98) strcpy(ide_msg, "that path is too long"); else if (f) ide_show(p, f);
+        }
+        return;
+    }
     int r = my - cl_y(w) - ide_bar - 4;
     if (r < 0 || r / 16 >= ide_rows(w)) return;
     ide_focus = 0;
@@ -7467,6 +7594,8 @@ static void ide_key(struct Win* w, int k) {
     if (k == wk_ctrl('b')) { ide_build(w, 0); return; }
     if (k == wk_ctrl('r')) { ide_build(w, 1); return; }
     if (k == wk_ctrl('g')) { ide_focus = 4; return; }
+    if (k == wk_ctrl('n')) { ide_focus = 5; pj_name[0] = 0; return; }
+    if (k == wk_ctrl('p')) { pj_next(); return; }
     if (k == wk_ctrl('w')) { ide_close_tab(w); return; }
     if (k == wk_ctrl_tab) { ide_go((ide_tab + 1) % ide_tabs); return; }
     if (k == wk_ctrl('o')) { ide_focus = 1; ide_path[0] = 0; return; }
@@ -7474,10 +7603,11 @@ static void ide_key(struct Win* w, int k) {
     if (k == wk_ctrl('h')) { if (ide_focus == 3) ide_replace_all(w); else { ide_focus = ide_focus == 2 && ide_find[0] ? 3 : 2; ide_rep = 1; } return; }
     if (k == wk_ctrl('z')) { ide_undo(); ide_want = ide_cur - ide_bol(ide_cur); ide_see(w); return; }
     if (ide_focus) {                                  // typing in the path or the find box
-        char* b = ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_focus == 4 ? ide_gfind : ide_find;
-        int l = (int)strlen(b), max = ide_focus == 1 ? 98 : 62;
+        char* b = ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_focus == 4 ? ide_gfind : ide_focus == 5 ? pj_name : ide_find;
+        int l = (int)strlen(b), max = ide_focus == 1 ? 98 : ide_focus == 5 ? 30 : 62;
         if (k == 27) { if (ide_focus == 1) strcpy(ide_path, ide_open_path); ide_focus = 0; }
         else if (k == '\t') { if ((ide_focus == 2 || ide_focus == 3) && ide_rep) ide_focus ^= 1; }
+        else if (k == '\n' && ide_focus == 5) pj_new();
         else if (k == '\n' && ide_focus == 4) ide_search(w);
         else if (k == '\n' && ide_focus == 3) {        // this one, and on to the next
             if (ide_match(ide_cur)) { ide_grp++; if (!ide_replace(ide_cur)) return; }
@@ -7609,7 +7739,7 @@ static char* clip_box(struct Win* w) {                // the text of the one-lin
         case win_term: case win_hex: return w->line;
         case win_files: return w->prompt && w->prompt != pm_delete ? w->pbuf : 0;
         case win_pkgs: return pk_find;
-        case win_ide: return ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_focus == 4 ? ide_gfind : ide_find;
+        case win_ide: return ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_focus == 4 ? ide_gfind : ide_focus == 5 ? pj_name : ide_find;
         case win_web: return web_finding ? web_find : web_focus == -1 ? web_addr : web_focus >= 0 && web_focus < web_nctls ? web_fval[web_focus] : 0;
         case win_calc: if (c_err) return 0; c_fmt(c_cur, 0, num); return num;
         default: return 0;
