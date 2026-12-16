@@ -5315,6 +5315,7 @@ static void files_press(struct Win* w) {
 }
 
 // the right button: what it is on becomes the selection, unless it is already part of it. 1 = the menu should open
+static void props_open(struct Win* w);
 static int files_rpress(struct Win* w) {
     fm_validate(w);
     fm_collect(w);
@@ -5398,6 +5399,7 @@ static void files_key(struct Win* w, int k) {
         case KEY_END:   ni = fm_items_n - 1; break;
         case '\n':      if (idx >= 0 && fm_picked(w) == 1) fm_open_item(w, fm_items[idx]); return;
         case wk_ctrl('f'): fm_do_button(w, 8); return;
+        case wk_ctrl('p'): props_open(w); return;
         case 27:        if (w->find[0]) fm_goto(w, w->dir); fm_select(w, (void*)0); return;
         case wk_ctrl('a'): if (fm_items_n) { w->anchor = fm_items[0]; fm_select_to(w, fm_items_n - 1); } return;
         case '\b':      if (w->find[0]) fm_goto(w, w->dir); else fm_do_button(w, 0); return;
@@ -5905,9 +5907,93 @@ static void cal_draw(void) {
     }
 }
 
+// -- properties: a box about the selected files, or the open folder when nothing is selected
+enum { pr_w = 440, pr_row = 24, pr_max = 8 };
+static int pr_on, pr_n, pr_dir;
+static char pr_title[64], pr_text[pr_max][160];
+static const char* pr_name[pr_max];
+static void pr_rect(int* x, int* y, int* h) { *h = 96 + pr_n * pr_row; *x = (gfx_w - pr_w) / 2; *y = (gfx_h - *h) / 2; }
+static void pr_sum(const struct FSNode* n, uint32_t* files, uint32_t* dirs, uint32_t* bytes) {   // what is in folder n
+    for (const struct FSNode* c = n->first_child; c != (void*)0; c = c->next_sibling) {
+        if (c->is_dir) { (*dirs)++; pr_sum(c, files, dirs, bytes); } else { (*files)++; *bytes += c->len; }
+    }
+}
+static char* pr_add(const char* name) { pr_name[pr_n] = name; pr_text[pr_n][0] = 0; return pr_text[pr_n++]; }
+static void pr_size(char* t, uint32_t v) {            // "1234567 bytes (1.1 mb)"
+    int n = 0;
+    sb_num(t, &n, v); sb_str(t, &n, v == 1 ? " byte" : " bytes");
+    if (v < 1024) return;
+    uint32_t unit = v < 1u << 20 ? 1024 : 1u << 20;
+    sb_str(t, &n, " ("); sb_num(t, &n, v / unit); sb_str(t, &n, "."); sb_num(t, &n, v % unit * 10 / unit);
+    sb_str(t, &n, unit == 1024 ? " kb)" : " mb)");
+}
+static int pr_ends(const char* s, const char* e) { size_t a = strlen(s), b = strlen(e); return a > b && !strcmp(s + a - b, e); }
+static const char* pr_type(struct FSNode* f, const char* d) {
+    if (f->is_dir) return f->sys ? "system folder" : "folder";
+    if (d && f->len > 4 && !memcmp(d, "\x7f" "ELF", 4)) return "kittix program";
+    if (d && f->len > 4 && !memcmp(d, "\x89PNG", 4)) return "png picture";
+    if (d && f->len > 3 && !memcmp(d, "\xff\xd8\xff", 3)) return "jpeg picture";
+    if (pr_ends(f->name, ".kpkg")) return "kittix package";
+    if (f->binary) return "binary data";
+    if (pr_ends(f->name, ".c") || pr_ends(f->name, ".h")) return "c source";
+    if (pr_ends(f->name, ".html") || pr_ends(f->name, ".htm")) return "web page";
+    return "text";
+}
+static void props_open(struct Win* w) {
+    int many = fm_picked(w), k = 0;
+    struct FSNode* f = many ? fm_pick[0] : w->dir;
+    uint32_t files = 0, dirs = 0, bytes = 0;
+    pr_n = 0; pr_title[0] = 0; pr_dir = f->is_dir;
+    int one = many <= 1;
+    if (one) sb_str(pr_title, &k, f == root_dir ? "/" : f->name);
+    else { sb_num(pr_title, &k, (uint32_t)many); sb_str(pr_title, &k, " items"); }
+    if (one) { files = !f->is_dir; bytes = f->len; if (f->is_dir) { bytes = 0; pr_sum(f, &files, &dirs, &bytes); } }
+    else for (int i = 0; i < many; i++) {
+        if (fm_pick[i]->is_dir) { dirs++; pr_sum(fm_pick[i], &files, &dirs, &bytes); } else { files++; bytes += fm_pick[i]->len; }
+    }
+    const char* d = one && !f->is_dir ? vfs_data(f) : (void*)0;
+    if (one) strcpy(pr_add("type"), pr_type(f, d));
+    if (one && f != root_dir) fm_path(f->parent, pr_add("in folder"), 159);
+    pr_size(pr_add("size"), bytes);
+    if (!one || f->is_dir) {
+        char* t = pr_add("contains"); k = 0;
+        sb_num(t, &k, files); sb_str(t, &k, files == 1 ? " file, " : " files, "); sb_num(t, &k, dirs); sb_str(t, &k, dirs == 1 ? " folder" : " folders");
+    } else if (d && !f->binary) {
+        uint32_t lines = 0, words = 0;
+        for (uint32_t i = 0; i < f->len; i++) {
+            lines += d[i] == '\n' || i == f->len - 1;
+            words += (uint8_t)d[i] > ' ' && (i == 0 || (uint8_t)d[i - 1] <= ' ');
+        }
+        char* t = pr_add("text"); k = 0;
+        sb_num(t, &k, lines); sb_str(t, &k, lines == 1 ? " line, " : " lines, "); sb_num(t, &k, words); sb_str(t, &k, words == 1 ? " word" : " words");
+    }
+    int can = one ? vfs_can_write(f) : 1, del = one ? vfs_can_delete(f) : 1;
+    for (int i = 0; i < many && !one; i++) { can &= vfs_can_write(fm_pick[i]); del &= vfs_can_delete(fm_pick[i]); }
+    strcpy(pr_add("you can"), can && del ? "read, change and delete" : can ? "read and change, not delete" : "only read");
+    pr_on = 1;
+    inv_all();
+}
+static void pr_draw(void) {
+    int x, y, h;
+    pr_rect(&x, &y, &h);
+    win_shadow_draw(x, y, pr_w, h, 130);
+    gfx_rrect16(x * 16, y * 16, pr_w * 16, h * 16, 10 * 16, 0x2B2B2B, 0x2B2B2B, 256, 16);
+    draw_icon(pr_dir ? win_files : win_note, x + 18, y + 12, 2);
+    gfx_clip_push(x + 60, y, pr_w - 76, 50);
+    gfx_text_font(font_bold, x + 62, y + 19, pr_title, col_white);
+    gfx_clip_pop();
+    gfx_clip_push(x, y, pr_w - 12, h);
+    for (int i = 0; i < pr_n; i++) {
+        gfx_text(x + 20, y + 58 + i * pr_row, pr_name[i], 0x8A8A8A, gfx_none);
+        gfx_text(x + 110, y + 58 + i * pr_row, pr_text[i], col_bar_text, gfx_none);
+    }
+    gfx_clip_pop();
+    gfx_text(x + 20, y + h - 28, "click or press a key to close", 0x8A8A8A, gfx_none);
+}
+
 // -- the right-click menu on the desktop
 static const char* const ctx_desk[] = { "open terminal", "file manager", "photos", "change wallpaper", "cat wallpaper", "tile windows", "task manager" };
-static const char* const ctx_files[] = { "open", "cut", "copy", "paste", "rename", "delete", "new folder", "new file", "go to its folder" };   // in a file manager
+static const char* const ctx_files[] = { "open", "cut", "copy", "paste", "rename", "delete", "new folder", "new file", "go to its folder", "properties" };   // in a file manager
 enum { ctx_w = 200, ctx_ih = 26 };
 static const char* const* ctx_lbl = ctx_desk;
 static int ctx_on, ctx_x, ctx_y, ctx_sel = -1, ctx_n, ctx_slot;   // ctx_slot: the file manager it is for, or -1
@@ -5922,6 +6008,7 @@ static int ctx_can(int i) {                           // is choice i possible ri
         case 4: return fm_btn_enabled(w, 4);
         case 5: return fm_btn_enabled(w, 5);
         case 8: return w->find[0] && fm_picked(w) == 1;
+        case 9: return 1;
         default: return fm_btn_enabled(w, 2);
     }
 }
@@ -5960,6 +6047,7 @@ static void ctx_do(int i) {
         if (i == 0) { if (fm_picked(w) == 1) fm_open_item(w, fm_pick[0]); }
         else if (i == 1 || i == 2) fm_copy(w, i == 1);
         else if (i == 3) fm_paste(w);
+        else if (i == 9) props_open(w);
         else if (i == 8) { if (fm_picked(w) == 1) { struct FSNode* f = fm_pick[0]; fm_goto(w, f->parent); fm_select(w, f); fm_reveal(w); } }
         else fm_do_button(w, i == 6 ? 2 : i == 7 ? 3 : i);
         return;
@@ -5976,6 +6064,7 @@ static void ctx_do(int i) {
 static void extras_draw(void) {
     if (ctx_on) ctx_draw();
     if (cal_on) cal_draw();
+    if (pr_on) pr_draw();
     for (int i = 0; i < 3; i++) {                     // notifications, newest on top
         if (!nt[i].m[0]) continue;
         int x = gfx_w - nt_w - 14, y = taskbar_h + 12 + i * (nt_h + 10);
@@ -5995,6 +6084,7 @@ static void extras_tick(void) {
         if (nt[i].m[0] && (int)(pit_ticks - nt[i].until) >= 0) { nt[i].m[0] = 0; inv(gfx_w - nt_w - 40, taskbar_h, nt_w + 40, 3 * (nt_h + 10) + 30); }
 }
 static int extras_press(void) {                       // 1 = the click was used up here
+    if (pr_on) { pr_on = 0; inv_all(); return 1; }
     if (ctx_on) {
         int i = ctx_at(mx, my);
         ctx_on = 0; inv_all();
@@ -6032,6 +6122,7 @@ static int extras_key(int k) {                        // 1 = the key was used up
         if (sw_on) { sw_on = 0; if (sw_sel < sw_n && wins[sw_list[sw_sel]].used) focus_window(sw_list[sw_sel]); inv_all(); }
         return 1;
     }
+    if (pr_on) { pr_on = 0; inv_all(); return 1; }
     if (k == 27 && (sw_on || ctx_on || cal_on)) { sw_on = ctx_on = cal_on = 0; inv_all(); return 1; }
     return sw_on;                                     // while switching, other keys do nothing
 }
