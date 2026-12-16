@@ -6872,6 +6872,7 @@ static char ide_path[100], ide_open_path[100], ide_find[64], ide_repl[64];   // 
 static int ide_focus;                                 // keys go to: 0 the text, 1 the path box, 2 the find box, 3 the replace box, 4 the search box
 static int ide_rep;                                   // find and replace is open (ctrl+h): capitals count then
 static int ide_dirty, ide_sure, ide_run, ide_errline; // ide_sure: asked once about losing changes
+static int ide_acn;                                   // names in the completion list
 static char ide_gfind[64];                            // searched for in all files (ctrl+g)
 static int ide_otop, ide_ohit = -1;                   // the output: first line shown, the search result gone to last
 static char ide_out[16384], ide_msg[96]; static int ide_on, ide_user = -1;   // ide_user: whose text this is
@@ -6894,6 +6895,7 @@ static void ide_stash(void) {
     if (sel_slot >= 0 && wins[sel_slot].type == win_ide) sel_slot = -1;
 }
 static void ide_fetch(int i) {
+    ide_acn = 0;
     __typeof__(ide_doc[0])* d = &ide_doc[i];
     ide_tab = i;
     ide_t = d->t; ide_n = d->n; ide_cap = d->cap; ide_cur = d->cur; ide_top = d->top; ide_left = d->left; ide_want = d->want;
@@ -7248,12 +7250,52 @@ static int ide_in(const char* const* list, const char* s, int n) {
     for (int i = 0; list[i]; i++) if ((int)strlen(list[i]) == n && !memcmp(list[i], s, (uint32_t)n)) return 1;
     return 0;
 }
-static uint32_t ide_word_col(const char* s, int n) {
-    static const char* const kw[] = { "int", "char", "void", "unsigned", "long", "const", "static", "if", "else", "while", "for", "do",
+static const char* const ide_kw[] = { "int", "char", "void", "unsigned", "long", "const", "static", "if", "else", "while", "for", "do",
         "return", "break", "continue", "sizeof", "struct", "enum", 0 };
-    static const char* const lib[] = { "print", "print_int", "getkey", "pollkey", "sleep_ms", "ticks_ms", "readfile", "writefile", "clear", "random",
+static const char* const ide_lib[] = { "print", "print_int", "getkey", "pollkey", "sleep_ms", "ticks_ms", "readfile", "writefile", "clear", "random",
         "open_window", "present", "mouse", "RGB", "strlen", "strcmp", "atoi", "readline", "fill_rect", "write", "exit", 0 };
-    return s[0] >= '0' && s[0] <= '9' ? 0xB5CEA8 : ide_in(kw, s, n) ? 0x569CD6 : ide_in(lib, s, n) ? 0xDCDCAA : 0xD4D4D4;
+static uint32_t ide_word_col(const char* s, int n) {
+    return s[0] >= '0' && s[0] <= '9' ? 0xB5CEA8 : ide_in(ide_kw, s, n) ? 0x569CD6 : ide_in(ide_lib, s, n) ? 0xDCDCAA : 0xD4D4D4;
+}
+// completion: names that start like the word being typed: words of this file (the nearest first), the library, keywords.
+// tab takes the marked one, up / down mark another. the list goes away when the cursor moves
+enum { ide_ac_max = 8 };
+static char ide_ac[ide_ac_max][40];
+static int ide_acat, ide_acsel, ide_aclen;            // the cursor it was made for, the marked name, letters already typed
+static int ide_ac_on(void) { return ide_acn && !ide_focus && ide_acat == ide_cur; }
+static void ide_ac_add(const char* s, int n, const char* word) {
+    if (ide_acn == ide_ac_max || n <= ide_aclen || n > 39 || memcmp(s, word, (uint32_t)ide_aclen)) return;
+    for (int i = 0; i < ide_acn; i++) if ((int)strlen(ide_ac[i]) == n && !memcmp(ide_ac[i], s, (uint32_t)n)) return;
+    memcpy(ide_ac[ide_acn], s, (uint32_t)n); ide_ac[ide_acn++][n] = 0;
+}
+static void ide_complete(void) {
+    ide_acn = ide_acsel = 0; ide_acat = ide_cur;
+    int a = ide_cur;
+    while (a > 0 && ide_word(ide_t[a - 1])) a--;
+    const char* word = ide_t + a;
+    ide_aclen = ide_cur - a;
+    if (ide_aclen < 2 || ide_aclen > 38 || (word[0] >= '0' && word[0] <= '9') || (ide_cur < ide_n && ide_word(ide_t[ide_cur]))) return;
+    // shortcut: a /* comment */ over several lines still gets suggestions; keep the state of each line when it bothers someone
+    char q = 0;
+    for (int i = ide_bol(a); i < a; i++) {
+        if (q) { if (ide_t[i] == '\\') i++; else if (ide_t[i] == q) q = 0; }
+        else if (ide_t[i] == '"' || ide_t[i] == '\'') q = ide_t[i];
+        else if (ide_t[i] == '/' && (ide_t[i + 1] == '/' || ide_t[i + 1] == '*')) return;
+    }
+    if (q) return;
+    for (int i = a - 1; i >= 0; ) {                   // back to the start, then on to the end
+        int end = i + 1;
+        while (i >= 0 && ide_word(ide_t[i])) i--;
+        ide_ac_add(ide_t + i + 1, end - i - 1, word);
+        i--;
+    }
+    for (int i = ide_cur; i < ide_n; i++) {
+        int from = i;
+        while (i < ide_n && ide_word(ide_t[i])) i++;
+        ide_ac_add(ide_t + from, i - from, word);
+    }
+    for (int i = 0; ide_lib[i]; i++) ide_ac_add(ide_lib[i], (int)strlen(ide_lib[i]), word);
+    for (int i = 0; ide_kw[i]; i++) ide_ac_add(ide_kw[i], (int)strlen(ide_kw[i]), word);
 }
 static void ide_tab_rect(const struct Win* w, int i, int* x, int* tw) { *tw = (cl_w(w) - 20) / ide_tabs; if (*tw > 150) *tw = 150; *x = cl_x(w) + 10 + i * *tw; }
 static void draw_ide(struct Win* w) {
@@ -7327,6 +7369,18 @@ static void draw_ide(struct Win* w) {
         if (in == block_c && a == '/' && i > from + 2 && ide_t[i - 1] == '*') in = code;
         if (in == str && a == quote && i > from) { int s = i - 1; while (s > from && ide_t[s] == '\\') s--; if ((i - 1 - s) % 2 == 0) in = code; }   // not a \" inside it
     }
+    if (ide_ac_on() && focused) {                     // under the word, or over it when there is no room
+        int aw = 0, ah = ide_acn * 18 + 4, ax = ox + ide_gut + (ide_cur - ide_bol(ide_cur) - ide_aclen - ide_left) * 8 - 6, ay = y0 + (cl - ide_top + 1) * 16;
+        for (int i = 0; i < ide_acn; i++) { int l = (int)strlen(ide_ac[i]) * 8 + 12; if (l > aw) aw = l; }
+        if (ay + ah > y0 + rows * 16) ay -= ah + 16;
+        if (ax + aw > ox + cw - 4) ax = ox + cw - 4 - aw;
+        gfx_fill(ax - 1, ay - 1, aw + 2, ah + 2, 0x4A4A4A);
+        gfx_fill(ax, ay, aw, ah, 0x252526);
+        for (int i = 0; i < ide_acn; i++) {
+            if (i == ide_acsel) gfx_fill(ax, ay + 2 + i * 18, aw, 18, 0x264F78);
+            gfx_text_mono(ax + 6, ay + 3 + i * 18, ide_ac[i], ide_word_col(ide_ac[i], (int)strlen(ide_ac[i])), gfx_none);
+        }
+    }
     gfx_clip_pop();
     // what the build said
     int py = oy + ch - ide_foot - ide_outh, lines = 0;
@@ -7398,6 +7452,17 @@ static void ide_key(struct Win* w, int k) {
     if (k != wk_ctrl('w')) ide_sure = 0;              // ctrl+w again: the answer to "unsaved changes"
     ide_msg[0] = 0;
     inv_win(w);
+    if (ide_ac_on()) {
+        if (k == KEY_UP || k == KEY_DOWN) { ide_acsel = (ide_acsel + (k == KEY_UP ? ide_acn - 1 : 1)) % ide_acn; return; }
+        if (k == 27) { ide_acn = 0; return; }
+        if (k == '\t') {
+            ide_grp++;
+            ide_puts(ide_ac[ide_acsel] + ide_aclen, (int)strlen(ide_ac[ide_acsel]) - ide_aclen);
+            ide_acn = 0; ide_want = ide_cur - ide_bol(ide_cur); ide_see(w);
+            return;
+        }
+    }
+    ide_acn = 0;
     if (k == wk_ctrl_s) { ide_save(); return; }
     if (k == wk_ctrl('b')) { ide_build(w, 0); return; }
     if (k == wk_ctrl('r')) { ide_build(w, 1); return; }
@@ -7451,6 +7516,7 @@ static void ide_key(struct Win* w, int k) {
         if (k == '}' && blank) for (int m = ide_cur - bol < 4 ? ide_cur - bol : 4; m > 0; m--) ide_del(ide_cur - 1);   // alone on its line: one step back out
         ide_ins((char)k);
     } else return;
+    if (k == '\b' || (k < 127 && ide_word(k))) ide_complete();
     ide_want = ide_cur - ide_bol(ide_cur);
     ide_see(w);
 }
