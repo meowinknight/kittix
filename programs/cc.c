@@ -67,14 +67,30 @@ static const char* p;                                 // where the lexer is
 static const char* fname;
 static int line, in_lib;
 
-static void fail(const char* msg, const char* what) {
+static const char* text0;                             // the text being compiled
+static const char *tp, *pp, *ep;                      // where this token and the one before it start, and where that one ends
+static int tl, pl, el;                                // their lines
+static const char* hint;                              // a name that looks like the wrong one
+
+// path:line:column: error: ..., then the line itself with a ^ under the place
+static void fail_at(const char* at, int l, const char* msg, const char* what) {
+    const char* s = at;
+    while (s > text0 && s[-1] != '\n') s--;
     print(in_lib ? "(library)" : fname);
-    if (line) { print(":"); print_int(line); }
+    print(":"); print_int(l); print(":"); print_int(at - s + 1);
     print(": error: "); print(msg);
     if (what) { print(" '"); print(what); print("'"); }
-    print("\n");
+    if (hint) { print(", did you mean '"); print(hint); print("'?"); }
+    print("\n  ");
+    int n = 0;
+    while (s[n] && s[n] != '\n' && s[n] != '\r') n++;
+    write(s, n);
+    print("\n  ");
+    for (; s < at; s++) print(*s == '\t' ? "\t" : " ");
+    print("^\n");
     exit(1);
 }
+static void fail(const char* msg, const char* what) { fail_at(tp, tl, msg, what); }
 
 // ---- macros: #define NAME the rest of the line
 struct macro { char name[32]; int text; };
@@ -114,6 +130,7 @@ static int esc(void) {                                // after a backslash
 static int is_id(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9'); }
 
 static void directive(void) {                         // a # line
+    tp = p; tl = line;
     p++;
     while (*p == ' ' || *p == '\t') p++;
     if (p[0] == 'd' && p[1] == 'e' && p[2] == 'f' && p[3] == 'i' && p[4] == 'n' && p[5] == 'e') {
@@ -133,10 +150,10 @@ static void directive(void) {                         // a # line
     while (*p && *p != '\n') p++;                     // #include and the rest: ignored
 }
 
-static void next(void) {
+static void lex(void) {
     for (;;) {
         char c = *p;
-        if (!c) { if (mdepth) { p = mstack[--mdepth]; continue; } tok = T_EOF; return; }
+        if (!c) { if (mdepth) { p = mstack[--mdepth]; continue; } tok = T_EOF; tp = p; tl = line; return; }
         if (c == '\n') { line++; p++; continue; }
         if (c == ' ' || c == '\t' || c == '\r') { p++; continue; }
         if (c == '#' && !mdepth) { directive(); continue; }
@@ -149,6 +166,7 @@ static void next(void) {
         }
         break;
     }
+    if (!mdepth) { tp = p; tl = line; }               // in a macro: the place it is used
     char c = *p;
     if (c >= '0' && c <= '9') {
         unsigned v = 0;
@@ -195,7 +213,7 @@ static void next(void) {
                 if (mdepth >= 8) fail("#define nested too deep", tid);
                 mstack[mdepth++] = p;
                 p = mtext + macros[i].text;
-                next();
+                lex();
                 return;
             }
         tok = T_ID;
@@ -214,7 +232,19 @@ static void next(void) {
     tok = c;
 }
 
-static void expect(int t, const char* what) { if (tok != t) fail("expected", what); next(); }
+static void next(void) {
+    pp = tp; pl = tl;
+    ep = mdepth ? mstack[0] : p; el = line;
+    lex();
+}
+
+static void expect(int t, const char* what) {
+    if (tok != t) {
+        if (tl != el) fail_at(ep, el, "expected", what);   // a forgotten ; belongs to the line it is missing from
+        fail("expected", what);
+    }
+    next();
+}
 
 // does a type name follow (for telling a cast from parentheses)? looks ahead without lexing
 static int type_follows(void) {
@@ -247,13 +277,42 @@ static struct sym* add(struct sym* t, int* n, int max, const char* name, int kin
     return s;
 }
 
+static int far(const char* a, const char* b) {        // how many letters to change, add or remove to get from a to b
+    int d[33], n = strlen(b);
+    for (int j = 0; j <= n; j++) d[j] = j;
+    for (int i = 0; a[i]; i++) {
+        int diag = d[0];
+        d[0] = i + 1;
+        for (int j = 1; j <= n; j++) {
+            int v = diag + (a[i] != b[j - 1]);
+            diag = d[j];
+            if (d[j] + 1 < v) v = d[j] + 1;
+            if (d[j - 1] + 1 < v) v = d[j - 1] + 1;
+            d[j] = v;
+        }
+    }
+    return d[n];
+}
+static int best;
+static void near(const char* name, const char* other) {   // remember other if it is the closest to name so far
+    int d = far(name, other);
+    if (d && d < best) { best = d; hint = other; }
+}
+static void near_start(const char* name) { hint = 0; best = strlen(name) < 3 ? 0 : strlen(name) < 5 ? 2 : 3; }
+static void unknown(const char* name, const char* at, int l) {
+    near_start(name);
+    for (int i = nls - 1; i >= 0; i--) near(name, ls[i].name);
+    for (int i = ngs - 1; i >= 0; i--) if (gs[i].kind != G_FUNC) near(name, gs[i].name);
+    fail_at(at, l, "unknown name", name);
+}
+
 // ---- code
 // fixups: places holding an address known only at the end (data and strings follow the code)
 enum { R_DATA = 1, R_STR = 2, R_BSS = 3 };
 struct fix { int in_data, at, region, off; };
 static struct fix fixes[3000];
 static int nfix;
-struct call { int at; struct sym* f; };
+struct call { int at; struct sym* f; const char* src; int line; };
 static struct call calls[3000];
 static int ncall;
 
@@ -436,7 +495,8 @@ static void apply(int op, int lt, int rt) {
 }
 
 static void call(const char* name) {
-    int n = 0;
+    const char* at = pp;
+    int n = 0, l = pl;
     next();                                           // '('
     while (tok != ')') {
         assign(); rv();
@@ -453,10 +513,10 @@ static void call(const char* name) {
     }
     struct sym* f = find(gs, ngs, name);
     if (!f) f = add(gs, &ngs, 600, name, G_FUNC);     // not written yet: it may come further down
-    if (f->kind != G_FUNC) fail("not a function", name);
+    if (f->kind != G_FUNC) fail_at(at, l, "not a function", name);
     e1(0xE8);
     if (ncall >= 3000) fail("program too big", 0);
-    calls[ncall].at = cp; calls[ncall].f = f; ncall++;
+    calls[ncall].at = cp; calls[ncall].f = f; calls[ncall].src = at; calls[ncall].line = l; ncall++;
     e4(0);
     if (n) { es("\x81\xc4", 2); e4(4 * n); }          // add esp, 4n
     ty = f->ty; lv = 0;
@@ -482,7 +542,7 @@ static int sizeof_type(void) {                        // after sizeof
     else if (tok == T_ID) {
         struct sym* s = find(ls, nls, tid);
         if (!s) s = find(gs, ngs, tid);
-        if (!s) fail("unknown name", tid);
+        if (!s) unknown(tid, tp, tl);
         n = s->kind == CONST ? 4 : s->arr ? s->arr * esize(s->ty) : esize(s->ty);
         next();
     } else { fail("sizeof needs a type or a variable", 0); n = 0; }
@@ -509,7 +569,11 @@ static void postfix(void) {
             struct sdef* sd = &sts[ty - STRUCT0];
             struct field* f = 0;
             for (int i = 0; i < sd->nf; i++) if (!strcmp(flds[sd->f0 + i].name, tid)) f = &flds[sd->f0 + i];
-            if (!f) fail("no such field", tid);
+            if (!f) {
+                near_start(tid);
+                for (int i = 0; i < sd->nf; i++) near(tid, flds[sd->f0 + i].name);
+                fail("no such field", tid);
+            }
             next();
             if (f->off) { e1(0x05); e4(f->off); }    // add eax, offset
             if (f->arr) { ty = f->ty + PTR; lv = 0; } else { ty = f->ty; lv = 1; }
@@ -528,12 +592,14 @@ static void primary(void) {
     char name[32];
     strcpy_(name, tid);
     next();
+    const char* at = pp;
+    int l = pl;
     if (tok == '(') { call(name); return; }
     struct sym* s = find(ls, nls, name);
     if (!s) s = find(gs, ngs, name);
-    if (!s) fail("unknown name", name);
+    if (!s) unknown(name, at, l);
     if (s->kind == CONST) { e1(0xB8); e4(s->val); ty = INT; lv = 0; return; }
-    if (s->kind == G_FUNC) fail("functions can only be called", name);
+    if (s->kind == G_FUNC) fail_at(at, l, "functions can only be called", name);
     if (s->kind == L_VAR) { es("\x8d\x85", 2); e4(s->val); }   // lea eax, [ebp + offset]
     else addr_of(s->val >> 24, s->val & 0xFFFFFF);
     if (s->arr) { ty = s->ty + PTR; lv = 0; }         // an array stands for its first element's address
@@ -938,7 +1004,7 @@ static void top(void) {
 }
 
 static void compile(const char* text) {
-    p = text; line = 1;
+    p = text0 = tp = text; line = tl = 1;
     next();
     while (tok != T_EOF) top();
 }
@@ -972,7 +1038,13 @@ int main(int argc, char** argv) {
     if (file > OUT_MAX) { print("cc: the program is too big for a kittix file (64 kb)\n"); return 1; }
     int bss_at = (file + 3) & ~3;
     for (int i = 0; i < ncall; i++) {
-        if (calls[i].f->val < 0) { line = 0; in_lib = 0; fail("function used but never written:", calls[i].f->name); }
+        const char* name = calls[i].f->name;
+        if (calls[i].f->val < 0 && calls[i].f == m) { print(fname); print(": error: there is no main function\n"); return 1; }
+        if (calls[i].f->val < 0) {
+            near_start(name);
+            for (int j = ngs - 1; j >= 0; j--) if (gs[j].kind == G_FUNC && gs[j].val >= 0) near(name, gs[j].name);
+            fail_at(calls[i].src, calls[i].line, "function used but never written:", name);
+        }
         patch(calls[i].at, calls[i].f->val);
     }
     for (int i = 0; i < nfix; i++) {

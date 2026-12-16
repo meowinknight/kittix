@@ -1,13 +1,13 @@
 KREPO 1
-generated=1797457070
+generated=1797457389
 
 name=kittix
-version=1.1.14
+version=1.1.15
 desc=the kittix kernel
 arch=i686
 depends=
-file=system/kittix-1.1.14.bin
-size=484928
-sha256=50416b815328dc9ad32865febf58412655cec3a5924dcb35eff31b9167d02897
+file=system/kittix-1.1.15.bin
+size=489392
+sha256=0605c806e3889c50de0b0bcb4ed4df5c1dee4d6b47d17e36b8adb85b20873bdc
 
-sig=217639888ab9a7ac7379103fbdb08d03452dd50ef501020fb56e69d88746fcf358daaca697ff5996298810e8c0dfd732bc4da40706734abbeaad7d76ebb5bbc5
+sig=da364198fe1202d2cb263cfd17c83ca27167be0d8b465077b9dc0610884a04a5745a56ff67cad528fd9fbd532e06f15475bb547051df9538cdb71bf9ecfb6f22

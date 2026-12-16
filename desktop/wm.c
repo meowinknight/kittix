@@ -7113,8 +7113,14 @@ static void ide_built(struct Win* w, const char* r) {
     if (!ide_on) ide_put(r, (int)strlen(r));
     int pl = (int)strlen(ide_open_path), line = 0;    // "<path>:<line>: error: ..."
     if (strncmp(ide_out, ide_open_path, (size_t)pl) || ide_out[pl] != ':') return;
-    for (const char* p = ide_out + pl + 1; *p >= '0' && *p <= '9' && line < 1000000; p++) line = line * 10 + *p - '0';
-    if (line) { ide_cur = ide_line_start(line - 1); ide_want = ide_focus = 0; ide_errline = line; ide_see(w); }
+    const char* p = ide_out + pl + 1;
+    for (; *p >= '0' && *p <= '9' && line < 1000000; p++) line = line * 10 + *p - '0';
+    int col = *p == ':' ? web_num(p + 1) : 0;
+    if (line) {
+        ide_cur = ide_line_start(line - 1);
+        for (ide_want = 0; ide_want < col - 1 && ide_cur < ide_n && ide_t[ide_cur] != '\n'; ide_want++) ide_cur++;
+        ide_focus = 0; ide_errline = line; ide_see(w);
+    }
 }
 static int ide_match(int p) {                         // is what we look for at p?
     int k = 0;

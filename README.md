@@ -476,6 +476,6 @@ The compiler can compile itself. Its own source is in `/src/cc.c`:
 cd /src
 cc cc.c -o cc1        the compiler builds itself
 ./cc1 cc.c -o cc2     the new compiler builds itself again
-cmp cc1 cc2           same (44456 bytes): it reproduces itself exactly
+cmp cc1 cc2           same (48003 bytes): it reproduces itself exactly
 ./cc2 cctest.c        and the copy works like the original
 ```

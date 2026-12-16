@@ -168,5 +168,8 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 
 | test | result |
 |---|---|
-| `cd /src; cc cc.c -o cc1; ./cc1 cc.c -o cc2; cmp cc1 cc2` | same (44456 bytes) |
+| `cd /src; cc cc.c -o cc1; ./cc1 cc.c -o cc2; cmp cc1 cc2` | same (48003 bytes in 1.1.15) |
 | `./cc2 hello.c -o h3; ./h3` | runs |
+| `./cc2 cctest.c`, run | all ok |
+| errors: an unknown name on the line before, a missing `;`, a misspelt function (did you mean 'print'?), no main | the right line and column, the line shown with a `^` under the place |
+| the same error in the ide | the cursor goes to the line and column |
