@@ -154,6 +154,7 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 |---|---|
 | find and replace: one, all (also with a longer text that contains the old one), undone in one step, capitals count, not found | pass (1.1.12) |
 | tabs: three files, switching keeps text, cursor and undo, opening one that is open goes to its tab, closing with unsaved changes asks, a binary file is refused, the last tab closes the window, build in a second tab | pass (1.1.13) |
+| search in files: results in two files, enter goes from one to the next (opening a tab), click on a result, wheel in the list, nothing found; a build error clicked | pass (1.1.14) |
 
 ### ide and hex viewer (1.0.7)
 

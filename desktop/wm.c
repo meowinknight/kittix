@@ -6869,10 +6869,12 @@ enum { ide_top_h = 34, ide_bar = 60, ide_outh = 96, ide_foot = 22, ide_gut = 48,
 static char* ide_t; static int ide_n, ide_cap;        // the text
 static int ide_cur, ide_top, ide_left, ide_want;      // cursor, first line and column shown, the column up / down aim for
 static char ide_path[100], ide_open_path[100], ide_find[64], ide_repl[64];   // the path box, the file being edited, the find and replace boxes
-static int ide_focus;                                 // keys go to: 0 the text, 1 the path box, 2 the find box, 3 the replace box
+static int ide_focus;                                 // keys go to: 0 the text, 1 the path box, 2 the find box, 3 the replace box, 4 the search box
 static int ide_rep;                                   // find and replace is open (ctrl+h): capitals count then
 static int ide_dirty, ide_sure, ide_run, ide_errline; // ide_sure: asked once about losing changes
-static char ide_out[4096], ide_msg[96]; static int ide_on, ide_user = -1;   // ide_user: whose text this is
+static char ide_gfind[64];                            // searched for in all files (ctrl+g)
+static int ide_otop, ide_ohit = -1;                   // the output: first line shown, the search result gone to last
+static char ide_out[16384], ide_msg[96]; static int ide_on, ide_user = -1;   // ide_user: whose text this is
 static struct { int pos; char c, ins; uint16_t grp; } ide_un[ide_undo_n]; static int ide_un_n; static uint16_t ide_grp;
 
 // the tabs. the one being edited lives in the variables above; the others wait here (ide_go swaps them)
@@ -7076,7 +7078,7 @@ static int ide_save(void) {
     strcpy(ide_msg, "saved");
     return 1;
 }
-static void ide_put(const char* s, int n) { for (int i = 0; i < n && ide_on < (int)sizeof ide_out - 1; i++) ide_out[ide_on++] = s[i]; ide_out[ide_on] = 0; }
+static void ide_put(const char* s, int n) { if (!ide_on) { ide_otop = 0; ide_ohit = -1; } for (int i = 0; i < n && ide_on < (int)sizeof ide_out - 1; i++) ide_out[ide_on++] = s[i]; ide_out[ide_on] = 0; }
 static void ide_build(struct Win* w, int run) {
     int slot = (int)(w - wins);
     if (task_of(slot) >= 0 || !ide_save()) return;
@@ -7157,6 +7159,82 @@ static void ide_replace_all(struct Win* w) {          // one undo step
     sb_str(ide_msg, &m, "replaced "); sb_num(ide_msg, &m, (uint32_t)n); sb_str(ide_msg, &m, big ? ", too many to undo" : ", ctrl+z takes it back");
 }
 
+// -- search in files: every text file in the folder of the open one, and below. the results go where a build's output
+// goes, as "path:line: text"; a click on such a line (a build error too) goes there
+static int ide_sfiles, ide_sfound;
+static void ide_grep(struct FSNode* dir, const char* what) {
+    int l = (int)strlen(what);
+    for (struct FSNode* f = dir->first_child; f; f = f->next_sibling) {
+        if (f->is_dir) { ide_grep(f, what); continue; }
+        if (f->binary || f->len >= ide_max) continue;
+        const char* d = vfs_data(f);
+        if (!d) continue;
+        ide_sfiles++;
+        char p[256];
+        fm_path(f, p, (int)sizeof p);
+        int line = 1, bol = 0, n = (int)f->len;
+        for (int i = 0; i < n; i++) {
+            if (d[i] == '\n') { line++; bol = i + 1; continue; }
+            int k = 0;
+            while (k < l && i + k < n && lc(d[i + k]) == lc(what[k])) k++;
+            if (k < l) continue;
+            int e = i;
+            while (e < n && d[e] != '\n') e++;
+            while (bol < i && (d[bol] == ' ' || d[bol] == '\t')) bol++;
+            if (ide_on + 400 < (int)sizeof ide_out) {  // shortcut: the list stops when the output box is full; the count goes on
+                char num[16]; int q = 0; num[0] = 0;
+                sb_str(num, &q, ":"); sb_num(num, &q, (uint32_t)line); sb_str(num, &q, ": ");
+                ide_put(p, (int)strlen(p)); ide_put(num, q); ide_put(d + bol, e - bol < 100 ? e - bol : 100); ide_put("\n", 1);
+            }
+            ide_sfound++;
+            i = e - 1;                                // once per line
+        }
+        kfree(f->data); f->data = (void*)0;           // not all of them in memory at once
+    }
+}
+static int ide_olines(void) { int n = 0; for (const char* p = ide_out; *p; p++) n += *p == '\n' || !p[1]; return n; }
+static int ide_jump(struct Win* w, int line) {        // goes where line `line` of the output points. 0 = nowhere
+    const char* p = ide_out;
+    char path[100]; int n = 0, at = 0, d = 0;
+    while (line > 0 && *p) if (*p++ == '\n') line--;
+    while (p[n] && p[n] != '\n' && p[n] != ':' && n < 98) { path[n] = p[n]; n++; }
+    path[n] = 0;
+    if (p[n] != ':' || path[0] != '/') return 0;
+    for (n++; p[n + d] >= '0' && p[n + d] <= '9' && d < 7; d++) at = at * 10 + p[n + d] - '0';
+    struct FSNode* f = d ? vfs_lookup(path) : (void*)0;
+    if (!f || f->is_dir || ide_busy()) return 0;
+    static char keep[sizeof ide_out];                 // another tab clears the output, and this list must stay
+    int on = ide_on, top = ide_otop, hit = ide_ohit, foc = ide_focus;
+    memcpy(keep, ide_out, sizeof keep);
+    ide_show(path, f);
+    memcpy(ide_out, keep, sizeof keep); ide_on = on; ide_otop = top; ide_ohit = hit; ide_focus = foc;
+    if (strcmp(ide_open_path, path)) return 0;        // too many tabs
+    ide_cur = ide_line_start(at - 1); ide_want = 0;
+    sel_slot = -1;
+    ide_see(w);
+    return 1;
+}
+static void ide_search(struct Win* w) {               // enter in the search box: looks, then goes from result to result
+    static char last[64];
+    if (!ide_gfind[0]) return;
+    if (ide_ohit < 0 || !ide_on || strcmp(last, ide_gfind)) {
+        if (ide_busy()) return;
+        struct FSNode* f = vfs_lookup(ide_open_path), *dir = f ? f->parent : vfs_lookup(os.home);
+        int m = 0;
+        strcpy(last, ide_gfind);
+        ide_on = 0; ide_out[0] = 0; ide_sfiles = ide_sfound = ide_errline = 0;
+        ide_grep(dir, ide_gfind);
+        ide_msg[0] = 0;
+        sb_num(ide_msg, &m, (uint32_t)ide_sfound); sb_str(ide_msg, &m, ide_sfound == 1 ? " line in " : " lines in "); sb_num(ide_msg, &m, (uint32_t)ide_sfiles); sb_str(ide_msg, &m, " files");
+        if (!ide_sfound) return;
+    }
+    int n = ide_olines();
+    ide_ohit = (ide_ohit + 1) % n;
+    if (ide_ohit < ide_otop || ide_ohit > ide_otop + 4) ide_otop = ide_ohit < 2 ? 0 : ide_ohit - 2;
+    char said[96]; strcpy(said, ide_msg);
+    if (ide_jump(w, ide_ohit)) strcpy(ide_msg, said);
+}
+
 static const char* const ide_btns[3] = { "save", "build", "run" };
 static void ide_btn(const struct Win* w, int i, int* x, int* y) { *x = cl_x(w) + cl_w(w) - 10 - (3 - i) * 72; *y = cl_y(w) + 5; }
 static int ide_word(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
@@ -7221,7 +7299,7 @@ static void draw_ide(struct Win* w) {
             sb_num(num, &k, (uint32_t)line + 1);
             gfx_text_mono(ox + ide_gut - 12 - 8 * k, y, num, line == cl ? 0xC6C6C6 : 0x6A6A6A, gfx_none);
         }
-        if (ide_focus >= 2 && vis && ide_match(i)) { hl = i + (int)strlen(ide_find); hc = i == ide_cur ? 0x9E6A03 : 0x4B3A16; }   // all the matches show
+        if ((ide_focus == 2 || ide_focus == 3) && vis && ide_match(i)) { hl = i + (int)strlen(ide_find); hc = i == ide_cur ? 0x9E6A03 : 0x4B3A16; }   // all the matches show
         if (i < hl && vis && col >= ide_left && col - ide_left < cols) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 8, 16, hc);
         if (i >= sa && i < sb && vis && col >= ide_left) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 8, 16, 0x264F78);
         if (i == ide_cur && vis && !ide_focus && blink && col >= ide_left) gfx_fill(ox + ide_gut + (col - ide_left) * 8, y, 2, 16, col_white);
@@ -7249,9 +7327,12 @@ static void draw_ide(struct Win* w) {
     gfx_fill(ox, py, cw, ide_outh, 0x181818);
     gfx_hline(ox, py, cw, 0x333333);
     gfx_clip_push(ox + 8, py, cw - 16, ide_outh);
-    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+h replace  ctrl+o open  ctrl+w close  ctrl+tab next file", 0x7A7A7A, gfx_none);
-    for (const char* p = ide_out; *p && lines < 5; lines++) {
+    if (!ide_out[0]) gfx_text(ox + 10, py + 8, "ctrl+s save  ctrl+b build  ctrl+r run  ctrl+z undo  ctrl+f find  ctrl+h replace  ctrl+g search files  ctrl+o open  ctrl+w close", 0x7A7A7A, gfx_none);
+    const char* op = ide_out;
+    for (int i = 0; i < ide_otop && *op; ) if (*op++ == '\n') i++;
+    for (const char* p = op; *p && lines < 5; lines++) {
         int k = 0;
+        if (lines + ide_otop == ide_ohit) gfx_fill(ox + 8, py + 5 + lines * 17, cw - 16, 17, 0x264F78);
         while (p[k] && p[k] != '\n' && k < 150) { t[k] = p[k]; k++; }
         t[k] = 0;
         gfx_text_mono(ox + 10, py + 6 + lines * 17, t, ide_errline ? 0xF48771 : 0xC8C8C8, gfx_none);
@@ -7267,6 +7348,7 @@ static void draw_ide(struct Win* w) {
     n = 0; t[0] = 0;
     if (ide_focus == 2) { sb_str(t, &n, "find: "); sb_str(t, &n, ide_find); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, ide_rep ? "(enter: next, tab: replace with)" : "(enter: next, esc: done)"); }
     if (ide_focus == 3) { sb_str(t, &n, "replace with: "); sb_str(t, &n, ide_repl); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, "(enter: this one, ctrl+h: all)"); }
+    if (ide_focus == 4) { sb_str(t, &n, "search in files: "); sb_str(t, &n, ide_gfind); sb_str(t, &n, "_    "); if (!ide_msg[0]) sb_str(t, &n, "(enter: search, again: next)"); }
     sb_str(t, &n, ide_msg);
     gfx_text(ox + 10, sy + 3, t, col_bar_text, gfx_none);
 }
@@ -7294,6 +7376,12 @@ static void ide_press(struct Win* w) {
         }
         return;
     }
+    int oy0 = cl_y(w) + cl_h(w) - ide_foot - ide_outh;
+    if (my >= oy0 && my < oy0 + ide_outh && ide_out[0]) {   // a line of the output that names a place
+        int l = ide_otop + (my - oy0 - 6) / 17;
+        if (l < ide_olines() && ide_jump(w, l) && ide_ohit >= 0) ide_ohit = l;
+        return;
+    }
     int r = my - cl_y(w) - ide_bar - 4;
     if (r < 0 || r / 16 >= ide_rows(w)) return;
     ide_focus = 0;
@@ -7307,6 +7395,7 @@ static void ide_key(struct Win* w, int k) {
     if (k == wk_ctrl_s) { ide_save(); return; }
     if (k == wk_ctrl('b')) { ide_build(w, 0); return; }
     if (k == wk_ctrl('r')) { ide_build(w, 1); return; }
+    if (k == wk_ctrl('g')) { ide_focus = 4; return; }
     if (k == wk_ctrl('w')) { ide_close_tab(w); return; }
     if (k == wk_ctrl_tab) { ide_go((ide_tab + 1) % ide_tabs); return; }
     if (k == wk_ctrl('o')) { ide_focus = 1; ide_path[0] = 0; return; }
@@ -7314,10 +7403,11 @@ static void ide_key(struct Win* w, int k) {
     if (k == wk_ctrl('h')) { if (ide_focus == 3) ide_replace_all(w); else { ide_focus = ide_focus == 2 && ide_find[0] ? 3 : 2; ide_rep = 1; } return; }
     if (k == wk_ctrl('z')) { ide_undo(); ide_want = ide_cur - ide_bol(ide_cur); ide_see(w); return; }
     if (ide_focus) {                                  // typing in the path or the find box
-        char* b = ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_find;
+        char* b = ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_focus == 4 ? ide_gfind : ide_find;
         int l = (int)strlen(b), max = ide_focus == 1 ? 98 : 62;
         if (k == 27) { if (ide_focus == 1) strcpy(ide_path, ide_open_path); ide_focus = 0; }
-        else if (k == '\t') { if (ide_focus >= 2 && ide_rep) ide_focus ^= 1; }
+        else if (k == '\t') { if ((ide_focus == 2 || ide_focus == 3) && ide_rep) ide_focus ^= 1; }
+        else if (k == '\n' && ide_focus == 4) ide_search(w);
         else if (k == '\n' && ide_focus == 3) {        // this one, and on to the next
             if (ide_match(ide_cur)) { ide_grp++; if (!ide_replace(ide_cur)) return; }
             ide_find_next(w, ide_cur);
@@ -7447,7 +7537,7 @@ static char* clip_box(struct Win* w) {                // the text of the one-lin
         case win_term: case win_hex: return w->line;
         case win_files: return w->prompt && w->prompt != pm_delete ? w->pbuf : 0;
         case win_pkgs: return pk_find;
-        case win_ide: return ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_find;
+        case win_ide: return ide_focus == 1 ? ide_path : ide_focus == 3 ? ide_repl : ide_focus == 4 ? ide_gfind : ide_find;
         case win_web: return web_finding ? web_find : web_focus == -1 ? web_addr : web_focus >= 0 && web_focus < web_nctls ? web_fval[web_focus] : 0;
         case win_calc: if (c_err) return 0; c_fmt(c_cur, 0, num); return num;
         default: return 0;
@@ -7688,6 +7778,7 @@ static void wm_wheel(int dz) {
     }
     else if (w->type == win_pkgs) pk_top += dz;       // draw_pkgs keeps it in range
     else if (w->type == win_hex) { int m = ((int)hx_size(w) + 15) / 16 - hx_rows(w); w->scroll += dz * 3; if (w->scroll > m) w->scroll = m; if (w->scroll < 0) w->scroll = 0; }
+    else if (w->type == win_ide && ide_out[0] && my >= cl_y(w) + cl_h(w) - ide_foot - ide_outh) { int m = ide_olines() - 5; ide_otop += dz; if (ide_otop > m) ide_otop = m; if (ide_otop < 0) ide_otop = 0; }
     else if (w->type == win_ide) { int m = ide_line_at(ide_n); ide_top += dz * 3; if (ide_top > m) ide_top = m; if (ide_top < 0) ide_top = 0; }
     else if (w->type == win_photos && !ph_n) return;
     else if (w->type == win_photos && ph_view >= 0) { ph_view = (ph_view + (dz > 0 ? 1 : ph_n - 1)) % ph_n; ph_sel = ph_view; }
