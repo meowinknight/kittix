@@ -20,7 +20,8 @@ files, gets online, compiles its own programs and installs software from its own
 
 how it was tested, and what passed, is in [tests/README.md](tests/README.md); the checklist for
 each objective is in [REPORT.md](REPORT.md). the package format is specified in
-[docs/kpkg.md](docs/kpkg.md). every test ran in qemu (bios and uefi); none of the 1.0 tests ran on
+[docs/kpkg.md](docs/kpkg.md). what comes next is in
+[ROADMAP.md](ROADMAP.md). every test ran in qemu (bios and uefi); none of the 1.0 tests ran on
 physical hardware.
 
 ## Windows (native, no WSL/MSYS2)
