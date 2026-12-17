@@ -167,6 +167,10 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | hex viewer: open by path, by double-click, jump to an offset, bad offset, end of file, click a byte | pass |
 | packages window: scroll to the end, then install clicks the right row | pass |
 
+### browser history (1.1.28)
+
+the code that keeps the list was checked on windows (a page opened again moves to the top, the oldest go when it is full). the rest was compiled, but not run: not in qemu and not on a real pc.
+
 ### setting the clock (1.1.27)
 
 checked on windows with a pretend clock chip: every hour of 2000 to 2099 in its four modes, and ten things that are no date. the rest was compiled, but not run: not in qemu and not on a real pc.

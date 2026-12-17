@@ -3101,7 +3101,7 @@ static void web_cat(char* d, const char* s) { int n = (int)strlen(d); while (*s 
 static void web_resolve(const char* href, char* out) {
     out[0] = 0;
     int sec = !memcmp(web_cur, "https://", 8);        // the page's own scheme, for "//host/..." links
-    if (!memcmp(href, "http://", 7) || !memcmp(href, "https://", 8) || !strncmp(href, "about:help", 10)) web_cat(out, href);
+    if (!memcmp(href, "http://", 7) || !memcmp(href, "https://", 8) || !strncmp(href, "about:help", 10) || (memcmp(web_cur, "http", 4) && !strncmp(href, "about:", 6))) web_cat(out, href);
     else if (href[0] == '/' && href[1] == '/') { strcpy(out, sec ? "https:" : "http:"); web_cat(out, href); }
     else if (!href[0]) return;
     else {
@@ -3161,7 +3161,7 @@ static void web_title_set(struct Win* w) {
 static const char web_start[] =
     "<title>kittix web</title><center><h1>kittix web</h1></center>"
     "<p>type an address or some words to search for in the bar above, then press enter.</p>"
-    "<p><a href=\"about:help\">help with kittix</a></p>"
+    "<p><a href=\"about:help\">help with kittix</a>, <a href=\"about:history\">history</a></p>"
     "<p>http:// and https:// sites open directly; https certificates are checked against mozilla's list "
     "of trusted authorities. searches go to duckduckgo (its version without javascript).</p>"
     "<ul><li><a href=\"https://html.duckduckgo.com/html/\">duckduckgo</a> - search the web"
@@ -3240,15 +3240,45 @@ static void web_bm_toggle(void) {
     kfree(t);
 }
 
-static void web_show_start(void) {
-    web_js_on = web_doc_on = 0;
-    int n = (int)sizeof web_start - 1;
-    memcpy(web_page, web_start, (uint32_t)n);
-    struct FSNode* f = vfs_lookup(web_bm_file);
+// ~/history.txt: like the bookmarks, the newest page first. each page is in it once
+static const char web_past_file[] = "~/history.txt";
+enum { web_past_max = 32768 };
+static int web_past_put(char* t, int n, int max, const char* url, const char* title) {   // t has the old lines and room for max -> the new length
+    static char l[2 * web_url_max + 2];
+    int at = web_bm_line(t, url), k = 0;
+    if (at >= 0) {
+        int e = at; while (e < n && t[e] != '\n') e++;
+        if (e < n) e++;
+        memmove(t + at, t + e, (uint32_t)(n - e)); n -= e - at;
+    }
+    for (const char* c = url; *c && k < web_url_max; c++) l[k++] = *c;
+    l[k++] = ' ';
+    for (const char* c = title[0] ? title : url; *c && k < 2 * web_url_max; c++) l[k++] = *c == '\n' ? ' ' : *c;
+    l[k++] = '\n';
+    if (n + k > max) { n = max - k; while (n > 0 && t[n - 1] != '\n') n--; }   // the oldest go
+    memmove(t + k, t, (uint32_t)n); memcpy(t, l, (uint32_t)k);
+    return n + k;
+}
+static void web_past_add(void) {
+    if (memcmp(web_cur, "http", 4)) return;
+    struct FSNode* f = vfs_lookup(web_past_file);
+    if (!f) { vfs_touch(web_past_file); f = vfs_lookup(web_past_file); }
+    char* t = f && !f->is_dir && vfs_can_write(f) ? (char*)kmalloc(web_past_max + 1) : 0;
+    if (!t) return;
+    const char* d = vfs_data(f);
+    int n = d ? (int)strlen(d) : 0;
+    if (n > web_past_max) n = web_past_max;
+    memcpy(t, d, (uint32_t)n); t[n] = 0;
+    n = web_past_put(t, n, web_past_max, web_cur, web_title);
+    vfs_write(f, t, (uint32_t)n);
+    kfree(t);
+}
+static int web_list(int n, const char* file, const char* head) {   // a file of "address title" lines -> links in web_page, from n on
+    struct FSNode* f = vfs_lookup(file);
     const char* marks = f && !f->is_dir ? vfs_data(f) : 0;
     if (marks && marks[0]) {
         #define PUT(str) do { const char* s_ = str; while (*s_) web_page[n++] = *s_++; } while (0)
-        PUT("<h3>bookmarks</h3><ul>");
+        PUT(head); PUT("<ul>");
         for (const char* p = marks; *p && n < 200000; ) {   // the address goes in twice when there is no title
             const char* e = p; while (*e && *e != ' ' && *e != '\n') e++;
             const char* a = p, *b = e, *end = e; while (*end && *end != '\n') end++;
@@ -3263,6 +3293,13 @@ static void web_show_start(void) {
         PUT("</ul>");
         #undef PUT
     }
+    return n;
+}
+static void web_show_start(void) {
+    web_js_on = web_doc_on = 0;
+    int n = (int)sizeof web_start - 1;
+    memcpy(web_page, web_start, (uint32_t)n);
+    n = web_list(n, web_bm_file, "<h3>bookmarks</h3>");
     web_html(web_page, n);
     web_cur[0] = 0; web_set_addr(""); web_scroll = web_want = 0; web_frag[0] = 0;
     strcpy(web_status, "ready");
@@ -3316,6 +3353,16 @@ static void web_go(struct Win* w, const char* url, int push) {
     inv_win(w);
     web_img_next = web_nimgs; web_sheet_next = web_nsheets;   // stop loading this page's images and stylesheets
     strcpy(web_fetch_url, u);
+    if (!strcmp(u, "about:history") || !strcmp(u, "about:clear-history")) {
+        struct FSNode* f = u[6] == 'c' ? vfs_lookup(web_past_file) : 0;
+        if (f && !f->is_dir) vfs_write(f, "", 0);
+        strcpy(web_page, "<title>history</title><h1>history</h1><p><a href=\"about:clear-history\">forget all of it</a></p>");
+        int len = web_list((int)strlen(web_page), web_past_file, "");
+        web_page[len] = 0;
+        web_body_on = 0;
+        web_done(w, len, "");
+        return;
+    }
     if (!strcmp(u, "about:help")) {                   // part of the desktop's package; tools/help_page.py makes it from README.md
         int len = sys3(SYS_READFILE, (int)"/usr/share/kittix.html", (int)web_page, web_page_cap - 1);
         web_page[len > 0 ? len : 0] = 0;
@@ -3389,6 +3436,7 @@ static void web_done(struct Win* w, int len, const char* err) {
         if (len > 8 && ((m[0] == 0xFF && m[1] == 0xD8) || !memcmp(m + 1, "PNG", 3))) { strcpy(web_page, "<body style=\"text-align:center\"><img src=\""); web_cat(web_page, u); strcpy(web_page + strlen(web_page), "\">"); len = (int)strlen(web_page); }
         else if (zeros) { strcpy(web_page, "<h2>this is a file, not a web page</h2><p>the browser can't show it.</p>"); len = (int)strlen(web_page); }
         web_js_start(len);                            // renders it, then runs its scripts
+        web_past_add();
     }
     web_scroll = 0;
     web_settle(w);

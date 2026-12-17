@@ -208,7 +208,8 @@ and directly inside (`ul > li`), and `var()` works; rules with `+`, `~` or other
 `@media` sees the width of the window when the page was loaded. western european letters show; other scripts show as `?`.
 cookies are kept until kittix restarts and only go back to the site that set them.
 the buttons left of the address are back, forward, reload, the start page (it lists your bookmarks) and
-bookmark (kept in `~/bookmarks.txt`). ctrl+f finds words in the page (enter = next), ctrl+l goes to the
+bookmark (kept in `~/bookmarks.txt`). `about:history`, also a link on the start page, lists the pages you opened, the newest first
+(kept in `~/history.txt`, about 32 kb of them), and can forget them. ctrl+f finds words in the page (enter = next), ctrl+l goes to the
 address, ctrl+r reloads, ctrl+d bookmarks. forms work: click a field (or press tab) and type, enter or a button sends it; checkboxes,
 radio buttons and dropdowns. plain http:// sends form data unencrypted;
 https:// encrypts it.
