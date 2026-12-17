@@ -167,6 +167,10 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | hex viewer: open by path, by double-click, jump to an offset, bad offset, end of file, click a byte | pass |
 | packages window: scroll to the end, then install clicks the right row | pass |
 
+### network that went quiet (1.1.29)
+
+compiled, but not run: not in qemu and not on a real pc. the report it answers ("dns server did not answer" some time after the start) was not reproduced.
+
 ### browser history (1.1.28)
 
 the code that keeps the list was checked on windows (a page opened again moves to the top, the oldest go when it is full). the rest was compiled, but not run: not in qemu and not on a real pc.

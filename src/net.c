@@ -439,10 +439,12 @@ static void handle(uint8_t* f, uint32_t len) {
 
 // handles everything that arrived, until `done` is set or `ticks` pass. 1 = done
 // handles the next frame that arrived. 0 = there was none
+static uint32_t rx_count;                            // frames that arrived
 static int rx_one(void) {
     if (nic_kind == NIC_RTL8125) {
         uint32_t o = rtl_rx[rx_cur].opts1;
         if (o & RTL_OWN) return 0;
+        rx_count++;
         if ((o & (3u << 28)) == (3u << 28) && !(o & (1u << 21)) && (o & 0x3FFF) > 4)   // whole frame, no error
             handle(rx_buf[rx_cur], (o & 0x3FFF) - 4);                                  // minus the crc
         rtl_rx_give(rx_cur);
@@ -451,6 +453,7 @@ static int rx_one(void) {
     }
     struct rx_desc* r = &rx_ring[rx_cur];
     if (!(r->status & 1)) return 0;
+    rx_count++;
     if ((r->status & 2) && !r->errors) handle(rx_buf[rx_cur], r->len);   // whole frame, no errors
     r->status = 0;
     ew(0x2818, (uint32_t)rx_cur);                 // hand the buffer back to the card
@@ -575,7 +578,9 @@ static const uint8_t* route(uint32_t dst, uint32_t* hop) {
 // name -> address through the dns server dhcp gave us (then 1.1.1.1 and 8.8.8.8 if it stays quiet).
 // answers are kept for as long as they say (30 s to 10 min), so a page's images ask only once. 0 = failed
 static struct { char name[64]; uint32_t ip, until; } dns_cache[16];
-static uint32_t resolve(const char* name) {
+static int dns_silent;                                // 1: nobody answered at all
+static uint32_t resolve_once(const char* name) {
+    dns_silent = 0;
     int nl = (int)strlen(name);
     for (int i = 0; i < 16; i++)
         if (dns_cache[i].ip && dns_cache[i].until - pit_ticks < 0x80000000u && !strcmp(dns_cache[i].name, name)) return dns_cache[i].ip;
@@ -623,7 +628,21 @@ static uint32_t resolve(const char* name) {
     }
     dns_port = 0;
     net_err = routed ? "the dns server did not answer" : "the router does not answer";
+    dns_silent = 1;
     return 0;
+}
+// silence can also mean that the card stopped, our address ran out or the cable is in another network:
+// set everything up again and ask once more
+static uint32_t resolve(const char* name) {
+    uint32_t ip = resolve_once(name);
+    if (ip || !dns_silent) return ip;
+    net_ready = 0;
+    memset(arp_tab, 0, sizeof arp_tab);
+    if (!net_up(0)) return 0;
+    uint32_t before = rx_count;
+    ip = resolve_once(name);
+    if (!ip && dns_silent && rx_count == before) net_err = "the network card receives nothing, even after a restart";
+    return ip;
 }
 
 void cmd_ping(const char* args) {
@@ -685,7 +704,7 @@ static int tcp_connect(uint32_t ip, uint16_t port) {
     uint32_t hop;
     memset(&tc, 0, sizeof tc);
     const uint8_t* mac = route(ip, &hop);
-    if (!mac) { net_err = "the router does not answer"; return 0; }
+    if (!mac) { memset(dns_cache, 0, sizeof dns_cache); net_err = "the router does not answer"; return 0; }   // the next try asks dns, which repairs
     memcpy(tc.mac, mac, 6);
     tc.ip = ip; tc.rport = port; tc.lport = (uint16_t)(49152 + (pit_ticks * 7919u) % 16000);
     uint32_t isn = pit_ticks * 2654435761u;
@@ -696,7 +715,11 @@ static int tcp_connect(uint32_t ip, uint16_t port) {
         tc.snd_nxt = isn + 1;
         poll_until(&tc.synack, 2 * PIT_HZ);
     }
-    if (!tc.synack) { tc.open = 0; net_err = tc.rst ? "connection refused" : "the server does not answer"; return 0; }
+    if (!tc.synack) {
+        if (!tc.rst) memset(dns_cache, 0, sizeof dns_cache);   // as above
+        tc.open = 0; net_err = tc.rst ? "connection refused" : "the server does not answer";
+        return 0;
+    }
     tc.snd_una = tc.snd_nxt;
     tc.open = 2;
     tcp_seg(16, 0, 0);                                // ack: connected
