@@ -213,6 +213,11 @@ address, ctrl+r reloads, ctrl+d bookmarks. forms work: click a field (or press t
 radio buttons and dropdowns. plain http:// sends form data unencrypted;
 https:// encrypts it.
 
+### date and time
+
+`date` shows the pc's clock and `sudo date 2026-12-17 14:30` sets it (other systems on the pc use the same clock). the
+desktop can show another time zone: control center > information.
+
 ### restart and shut down
 
 applications > restart and > shut down, or `reboot` and `shutdown` in a terminal. both save everything to kittix storage first

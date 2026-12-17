@@ -107,7 +107,7 @@ int  kfs_save(int force);          // 1 = saved, unchanged, or no storage; 0 = f
 int  kfs_on(int disk, uint32_t start);
 void cmd_mkkfs(const char* args);
 void cmd_sync(const char* args);
-#define KITTIX_VERSION "1.1.26"
+#define KITTIX_VERSION "1.1.27"
 uint32_t kfs_room(void);                        // kfs.c: bytes the storage can still take (0xFFFFFFFF = no storage)
 extern char kfs_warning[128];                   // kfs.c: a storage problem found at boot ("" = none)
 int  is_command(const char* name);              // kernel.c: a built-in shell command
@@ -132,6 +132,7 @@ void  kfree(void* p);
 void* memmove(void* dst, const void* src, size_t n);
 extern uint32_t vfs_version;                // goes up with every change to the files
 long long now_ms(void);                     // milliseconds since 1970 (cmos clock once, then the timer)
+int  clock_set(const char* t);   // "2026-12-17 14:30"; 0 = not a date
 void clock_read(int* hour, int* min, int* day, int* month, int* year);
 unsigned long long udiv64(unsigned long long n, unsigned long long d, unsigned long long* r);
 int   vfs_reserve(struct FSNode* n, uint32_t len);   // room for len bytes (+ the 0). 0 = out of memory

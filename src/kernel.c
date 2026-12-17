@@ -1558,7 +1558,7 @@ struct Command {
     int requires_sudo;
     void (*handler)(const char* args);
 };
-#define COMMAND_COUNT 35
+#define COMMAND_COUNT 36
 extern struct Command command_table[COMMAND_COUNT];
 
 // Holds the text piped in from the previous pipeline stage (e.g. `ls | grep foo`).
@@ -2002,6 +2002,16 @@ void cmd_keyboard(const char* args) {                // /etc/keyboard keeps the 
     if (!f && etc) f = vfs_create(etc, "keyboard", 0);
     if (!f || f->is_dir || !vfs_write(f, args, strlen(args))) print("keyboard: changed, but it could not be saved\n");
 }
+static void print_2(int v) { if (v < 10) print("0"); print_uint((uint32_t)v); }
+void cmd_date(const char* args) {
+    if (args[0]) {
+        if (!users[current_user].is_superuser) { print("date: only a superuser can set the clock (sudo date ...)\n"); return; }
+        if (!clock_set(args)) { print("date: write it like this: sudo date 2026-12-17 14:30\n"); return; }
+    }
+    int h, m, d, mo, y;
+    clock_read(&h, &m, &d, &mo, &y);
+    print_uint((uint32_t)y); print("-"); print_2(mo); print("-"); print_2(d); print(" "); print_2(h); print(":"); print_2(m); print("\n");
+}
 void cmd_whoami(const char* args) {
     (void)args;
     print(users[current_user].name);
@@ -2118,6 +2128,10 @@ struct Command command_table[COMMAND_COUNT] = {
                                                                 { "shutdown", "turn the computer off",
                                                                     "shutdown - saves everything to kittix storage (if there is one) and turns the computer off.\n"
                                                                     "shutdown now - turns it off even when saving fails.", 0, cmd_shutdown },
+                                                                { "date", "show or set the date and time",
+                                                                    "date                          shows the pc's clock.\n"
+                                                                    "sudo date 2026-12-17 14:30    sets it. other systems on this pc use the same clock.\n"
+                                                                    "The desktop adds its time zone (control center > information) to it.", 0, cmd_date },
                                                                 { "whoami", "print the current user",
                                                                     "whoami - prints the name of the current user, and whether they're a superuser.", 0, cmd_whoami },
                                                                     { "users", "list all users",
