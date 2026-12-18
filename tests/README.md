@@ -167,6 +167,22 @@ qemu-system-x86_64 -m 2G -vga std -drive if=pflash,format=raw,readonly=on,file=e
 | hex viewer: open by path, by double-click, jump to an offset, bad offset, end of file, click a byte | pass |
 | packages window: scroll to the end, then install clicks the right row | pass |
 
+### 2.0: what 1.1.21 to 1.1.29 added, run in qemu
+
+those versions were released compiled but not run (their notes below say so). before 2.0 they were run in qemu (bios, e1000):
+
+| test | result |
+|---|---|
+| control center: the startup, display (accent colours) and information (time zone) pages draw | pass |
+| purple accent clicked: selections and the menu turn purple; time zone + three times: the panel clock is 1:30 ahead of `date`; startup: file manager ticked. all three in `/etc/wm.conf` | pass |
+| `date`, `sudo date 2027-02-28 23:59` (shown at once, panel too), `sudo date 2027-02-29 10:00` refused | pass |
+| `keyboard`; `sudo keyboard de`: y and z swap, `/` types `-`; `sudo keyboard uk` in the text shell: `\` types `#` | pass |
+| `about:help`: the chapter list, a chapter link jumps to its chapter | pass |
+| example.com, then `about:history` lists it; "forget all of it" empties it | pass |
+| applications menu: help, restart and shut down are there; shut down turns qemu off (acpi) | pass |
+| `reboot` in the text shell restarts | pass |
+| not tested: the dns repair of 1.1.29 (it needs a network that stops answering), turning off on uefi, a real pc | |
+
 ### network that went quiet (1.1.29)
 
 compiled, but not run: not in qemu and not on a real pc. the report it answers ("dns server did not answer" some time after the start) was not reproduced.

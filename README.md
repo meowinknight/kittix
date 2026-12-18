@@ -2,6 +2,14 @@
 
 Small 32-bit x86 hobby OS (multiboot kernel, optional Limine ISO).
 
+## Kittix 2.0
+
+2.0 finishes the first two stages of [ROADMAP.md](ROADMAP.md). the desktop got a clipboard, drag and drop,
+file search, remembered windows and icons, shortcuts you choose, screenshots and better notifications; the ide got
+tabs, find and replace, completion, projects, a terminal, search in files and clearer compiler errors; and there
+are `git`, help inside kittix (`about:help`), browser history, keyboard layouts, setting the clock, a time zone,
+accent colours, startup applications, mouse acceleration, and restart and shut down. tested in qemu, not on a real pc.
+
 ## Kittix 1.0
 
 kittix 1.0 is a small operating system that boots on its own, runs a graphical desktop, keeps your
